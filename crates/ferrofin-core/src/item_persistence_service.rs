@@ -6071,19 +6071,28 @@ async fn carry_version_link(
 /// caller's transaction: `false` when the old id is not stored or the new
 /// one is.
 async fn move_one(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     m: &ItemRekey,
     references: &[RekeyReference],
     kind: RekeyKind,
 ) -> Result<bool, sqlx::Error> {
     let (from, to) = (guid_to_db(m.from), guid_to_db(m.to));
-    let stored: Vec<(String, bool, String)> = sqlx::query_as(
-        r#"SELECT "Id", "IsLocked", "Type" FROM "BaseItems" WHERE "Id" IN (?1, ?2)"#,
-    )
-    .bind(&from)
-    .bind(&to)
-    .fetch_all(&mut *conn)
-    .await?;
+    let mut read =
+        Sql::new(r#"SELECT "Id", "IsLocked", "Type" FROM "BaseItems" WHERE "Id" IN (?1, ?2)"#);
+    read.bind(Value::Text(from.clone()));
+    read.bind(Value::Text(to.clone()));
+    let stored: Vec<(String, bool, String)> = conn
+        .fetch_all(&read)
+        .await?
+        .iter()
+        .filter_map(|row| {
+            Some((
+                row.text("Id")?.to_owned(),
+                row.integer("IsLocked").is_some_and(|value| value != 0),
+                row.text("Type")?.to_owned(),
+            ))
+        })
+        .collect();
     let Some((_, locked, old_type)) = stored.iter().find(|(id, ..)| *id == from) else {
         return Ok(false);
     };
@@ -6097,87 +6106,81 @@ async fn move_one(
         || crate::intro_skipper_repository::listable_type(&m.type_name);
     // Rows without a foreign key can outlive an item an older scan pruned:
     // whatever is still keyed by the unstored new id is stale.
-    for sql in [
+    for text in [
         r#"DELETE FROM "MediaSegments" WHERE "ItemId" = ?1"#,
         r#"DELETE FROM "TrickplayInfos" WHERE "ItemId" = ?1"#,
     ] {
-        sqlx::query(sql).bind(&to).execute(&mut *conn).await?;
+        let mut sql = Sql::new(text);
+        sql.bind(Value::Text(to.clone()));
+        conn.execute(&sql).await?;
     }
-    // The Intro Skipper's rows (lowercase ids, some inside JSON lists; no
-    // foreign key reaches them): segments, exclusions, season state.
     crate::intro_skipper_repository::move_item_rows(conn, m.from, m.to, listed).await?;
     for (table, column, _) in references {
-        let sql = format!(r#"UPDATE "{table}" SET "{column}" = ?1 WHERE "{column}" = ?2"#);
-        sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(&to)
-            .bind(&from)
-            .execute(&mut *conn)
-            .await?;
+        let mut sql = Sql::new(format!(
+            r#"UPDATE "{table}" SET "{column}" = ?1 WHERE "{column}" = ?2"#
+        ));
+        sql.bind(Value::Text(to.clone()));
+        sql.bind(Value::Text(from.clone()));
+        conn.execute(&sql).await?;
     }
     // Paths stored under a folder named after the item follow its rename.
     for (old, new) in &m.dirs {
         for (table, column) in REKEY_PATH_COLUMNS {
-            let sql = format!(
+            let mut sql = Sql::new(format!(
                 r#"UPDATE "{table}" SET "{column}" = ?2 || substr("{column}", length(?1) + 1)
                    WHERE "ItemId" = ?3 AND substr("{column}", 1, length(?1) + 1) = ?1 || ?4"#
-            );
-            sqlx::query(sqlx::AssertSqlSafe(sql))
-                .bind(old)
-                .bind(new)
-                .bind(&to)
-                .bind(std::path::MAIN_SEPARATOR_STR)
-                .execute(&mut *conn)
-                .await?;
+            ));
+            sql.bind(Value::Text(old.clone()));
+            sql.bind(Value::Text(new.clone()));
+            sql.bind(Value::Text(to.clone()));
+            sql.bind(Value::Text(std::path::MAIN_SEPARATOR_STR.to_owned()));
+            conn.execute(&sql).await?;
         }
     }
     // The item's own user-data row is keyed by its id as well
     // (`UserDataManager`'s guid row, lowercase hyphenated).
     keep_one_of_renamed_keys(conn, &to, (&m.from.to_string(), &m.to.to_string())).await?;
-    sqlx::query(
+    let mut sql = Sql::new(
         r#"UPDATE "UserData" SET "CustomDataKey" = ?1
            WHERE "ItemId" = ?2 AND "CustomDataKey" = ?3"#,
-    )
-    .bind(m.to.to_string())
-    .bind(&to)
-    .bind(m.from.to_string())
-    .execute(&mut *conn)
-    .await?;
+    );
+    sql.bind(Value::Text(m.to.to_string()));
+    sql.bind(Value::Text(to.clone()));
+    sql.bind(Value::Text(m.from.to_string()));
+    conn.execute(&sql).await?;
     // The row takes its new kind and — when that changes what it is — is
     // refreshed as one on the next pass (`DateLastRefreshed` cleared).
     // `IsMovie` is false for every kind the scan plans, a `Movie` too
     // (upstream writes it for Live TV programs only); an older scan's
     // `Movie` stored true.
     let changed = kind == RekeyKind::Changed;
-    sqlx::query(
+    let mut sql = Sql::new(
         r#"UPDATE "BaseItems" SET "Id" = ?1, "Type" = ?2, "IsMovie" = 0,
            "DateLastRefreshed" = CASE WHEN ?4 THEN NULL ELSE "DateLastRefreshed" END
            WHERE "Id" = ?3"#,
-    )
-    .bind(&to)
-    .bind(&m.type_name)
-    .bind(&from)
-    .bind(changed)
-    .execute(&mut *conn)
-    .await?;
+    );
+    sql.bind(Value::Text(to.clone()));
+    sql.bind(Value::Text(m.type_name.clone()));
+    sql.bind(Value::Text(from.clone()));
+    sql.bind(Value::Integer(i64::from(changed)));
+    conn.execute(&sql).await?;
     // A merged version keyed by the old id's presentation key follows it;
     // the item's own key is derived anew when the scan saves it.
-    sqlx::query(
+    let mut sql = Sql::new(
         r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = ?1
            WHERE "PresentationUniqueKey" = ?2"#,
-    )
-    .bind(m.to.simple().to_string())
-    .bind(m.from.simple().to_string())
-    .execute(&mut *conn)
-    .await?;
+    );
+    sql.bind(Value::Text(m.to.simple().to_string()));
+    sql.bind(Value::Text(m.from.simple().to_string()));
+    conn.execute(&sql).await?;
     // Provider ids name a match for the old kind (a movie's TMDB id is no
     // episode's): the new kind's first refresh matches it afresh. A locked
     // item refreshes nothing, so it keeps what the user set; an item whose
     // kind changed only in representation keeps them too.
     if changed && !locked {
-        sqlx::query(r#"DELETE FROM "BaseItemProviders" WHERE "ItemId" = ?1"#)
-            .bind(&to)
-            .execute(&mut *conn)
-            .await?;
+        let mut sql = Sql::new(r#"DELETE FROM "BaseItemProviders" WHERE "ItemId" = ?1"#);
+        sql.bind(Value::Text(to));
+        conn.execute(&sql).await?;
     }
     Ok(true)
 }
