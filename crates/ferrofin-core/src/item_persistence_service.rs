@@ -5449,27 +5449,53 @@ pub(crate) async fn rekey_rows_at(
     // boot repair runs this beside the previous version (CONTRIBUTING.md,
     // "Migrations and one-shot repairs").
     let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
+        .begin()
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     // Every reference moves inside the one transaction; the foreign
     // keys are checked once, at its end, against the moved rows.
-    sqlx::query("PRAGMA defer_foreign_keys = ON")
-        .execute(&mut *tx)
+    let defer = match tx.dialect() {
+        DbDialect::Sqlite => "PRAGMA defer_foreign_keys = ON",
+        DbDialect::Postgres => "SET CONSTRAINTS ALL DEFERRED",
+    };
+    tx.execute(&Sql::new(defer))
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     // Read off the schema, so a table added later moves too.
-    let mut references: Vec<RekeyReference> = sqlx::query_as(
-        r#"SELECT m."name", p."from", upper(p."on_delete") = 'CASCADE'
-           FROM "sqlite_master" m
-           JOIN pragma_foreign_key_list(m."name") p
-           WHERE m."type" = 'table' AND p."table" = 'BaseItems' COLLATE NOCASE
-             AND (p."to" IS NULL OR p."to" = 'Id' COLLATE NOCASE)"#,
-    )
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(db_err)?;
+    let references_sql = match tx.dialect() {
+        DbDialect::Sqlite => {
+            r#"SELECT m."name" AS "name", p."from" AS "from",
+                      upper(p."on_delete") = 'CASCADE' AS "cascades"
+               FROM "sqlite_master" m
+               JOIN pragma_foreign_key_list(m."name") p
+               WHERE m."type" = 'table' AND p."table" = 'BaseItems' COLLATE NOCASE
+                 AND (p."to" IS NULL OR p."to" = 'Id' COLLATE NOCASE)"#
+        }
+        DbDialect::Postgres => {
+            r#"SELECT c.relname AS "name", a.attname AS "from",
+                      (con.confdeltype = 'c') AS "cascades"
+               FROM pg_constraint con
+               JOIN pg_class c ON c.oid = con.conrelid
+               JOIN pg_class t ON t.oid = con.confrelid
+               JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = con.conkey[1]
+               WHERE con.contype = 'f' AND t.relname = 'BaseItems'
+                 AND con.confkey[1] = (SELECT attnum FROM pg_attribute
+                                       WHERE attrelid = t.oid AND attname = 'Id')"#
+        }
+    };
+    let mut references: Vec<RekeyReference> = tx
+        .fetch_all(&Sql::new(references_sql))
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .iter()
+        .filter_map(|row| {
+            Some((
+                row.text("name")?.to_owned(),
+                row.text("from")?.to_owned(),
+                row.integer("cascades").is_some_and(|value| value != 0),
+            ))
+        })
+        .collect();
     references.extend(
         REKEY_LOOSE_REFERENCES
             .iter()
@@ -5479,10 +5505,9 @@ pub(crate) async fn rekey_rows_at(
     for (i, m) in moves.iter().enumerate() {
         // One savepoint per move: a move that fails is undone alone and
         // reported unmade, and the rest go ahead.
-        sqlx::query("SAVEPOINT rekey_move")
-            .execute(&mut *tx)
+        tx.execute(&Sql::new("SAVEPOINT rekey_move"))
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         match rekey_one_at(
             &mut tx,
             m,
@@ -5493,10 +5518,9 @@ pub(crate) async fn rekey_rows_at(
         .await
         {
             Ok(made) => {
-                sqlx::query("RELEASE rekey_move")
-                    .execute(&mut *tx)
+                tx.execute(&Sql::new("RELEASE rekey_move"))
                     .await
-                    .map_err(db_err)?;
+                    .map_err(|e| ServiceError::Backend(e.to_string()))?;
                 if made {
                     done.push(m.clone());
                 }
@@ -5508,18 +5532,18 @@ pub(crate) async fn rekey_rows_at(
                     to = %m.to,
                     "could not move an item to its new kind's id; it keeps the old one"
                 );
-                sqlx::query("ROLLBACK TO rekey_move")
-                    .execute(&mut *tx)
+                tx.execute(&Sql::new("ROLLBACK TO rekey_move"))
                     .await
-                    .map_err(db_err)?;
-                sqlx::query("RELEASE rekey_move")
-                    .execute(&mut *tx)
+                    .map_err(|e| ServiceError::Backend(e.to_string()))?;
+                tx.execute(&Sql::new("RELEASE rekey_move"))
                     .await
-                    .map_err(db_err)?;
+                    .map_err(|e| ServiceError::Backend(e.to_string()))?;
             }
         }
     }
-    tx.commit().await.map_err(db_err)?;
+    tx.commit()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     if !done.is_empty() {
         // Ids and kinds changed, and merged rows went with their cascades: the cached library
         // set may name any of them.
@@ -5611,7 +5635,7 @@ const REKEY_PATH_COLUMNS: [(&str, &str); 3] = [
 /// not stored). A stored target among the merged rows folds into `from`
 /// first, which then moves to its id.
 async fn rekey_one(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     m: &ItemRekey,
     references: &[RekeyReference],
     kind: RekeyKind,
@@ -5638,7 +5662,7 @@ async fn rekey_one(
 /// when the move lists rows to fold into it — its users' rows brought into
 /// agreement ([`agree_user_data`]).
 async fn rekey_one_at(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     m: &ItemRekey,
     path: Option<&str>,
     references: &[RekeyReference],
