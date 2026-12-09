@@ -181,4 +181,44 @@ mod tests {
         let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| db.pool()));
         assert!(refused.is_err(), "pool() must refuse a PostgreSQL handle");
     }
+
+    #[tokio::test]
+    async fn postgres_schema_is_set_on_every_pooled_connection() {
+        use sqlx::{Connection, PgConnection};
+        let Ok(url) = std::env::var("FERROFIN_TEST_DATABASE_URL") else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL probe");
+            return;
+        };
+        let mut admin = PgConnection::connect(&url).await.expect("admin connection");
+        let schema = format!("pool_{}", std::process::id());
+        for statement in [
+            format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"),
+            format!("CREATE SCHEMA \"{schema}\""),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(statement))
+                .execute(&mut admin)
+                .await
+                .expect("admin statement");
+        }
+        let db = crate::Database::connect_postgres_in_schema(&url, &schema)
+            .await
+            .expect("postgres handle");
+        let pool = db.postgres_pool().expect("pool");
+        // Three concurrent reads force separate pooled connections.
+        let (a, b, c) = tokio::join!(
+            sqlx::query_scalar::<_, Option<String>>("SELECT current_schema()").fetch_one(pool),
+            sqlx::query_scalar::<_, Option<String>>("SELECT current_schema()").fetch_one(pool),
+            sqlx::query_scalar::<_, Option<String>>("SELECT current_schema()").fetch_one(pool),
+        );
+        for result in [a, b, c] {
+            assert_eq!(result.expect("query").as_deref(), Some(schema.as_str()));
+        }
+        drop(db);
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA \"{schema}\" CASCADE"
+        )))
+        .execute(&mut admin)
+        .await
+        .ok();
+    }
 }

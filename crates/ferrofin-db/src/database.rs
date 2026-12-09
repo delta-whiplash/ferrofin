@@ -3,8 +3,8 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
-use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::{AssertSqlSafe, SqlitePool};
 
 use crate::entities::display_preferences::HomeSectionEntity;
 use crate::error::Result;
@@ -340,8 +340,31 @@ impl Database {
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the pool cannot be
     /// opened.
     pub async fn connect_postgres(url: &str) -> Result<Self> {
+        Self::connect_postgres_in_schema(url, "public").await
+    }
+
+    /// Opens a PostgreSQL-backed handle whose every pooled connection runs
+    /// with `search_path` set to `schema` (then `public`). Tests use one
+    /// schema each so they can run in parallel against one server.
+    ///
+    /// The schema must exist already.
+    ///
+    /// # Errors
+    /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the pool cannot be
+    /// opened.
+    pub async fn connect_postgres_in_schema(url: &str, schema: &str) -> Result<Self> {
+        let statement = format!("SET search_path TO \"{schema}\", public");
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(default_pool_size())
+            .after_connect(move |connection, _meta| {
+                let statement = statement.clone();
+                Box::pin(async move {
+                    sqlx::query(AssertSqlSafe(statement))
+                        .execute(&mut *connection)
+                        .await?;
+                    Ok(())
+                })
+            })
             .connect(url)
             .await?;
         let mut database = Self::connect_in_memory().await?;
