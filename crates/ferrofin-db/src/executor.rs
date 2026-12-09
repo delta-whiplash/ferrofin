@@ -423,6 +423,32 @@ impl DbExec for PgConnection {
 }
 
 #[async_trait::async_trait]
+impl DbExec for PoolConnection<Sqlite> {
+    fn dialect(&self) -> DbDialect {
+        DbDialect::Sqlite
+    }
+    async fn execute(&mut self, sql: &Sql) -> Result<u64, ExecError> {
+        sqlite_execute(self, sql).await
+    }
+    async fn fetch_all(&mut self, sql: &Sql) -> Result<Vec<DbRow>, ExecError> {
+        sqlite_fetch_all(self, sql).await
+    }
+}
+
+#[async_trait::async_trait]
+impl DbExec for PoolConnection<Postgres> {
+    fn dialect(&self) -> DbDialect {
+        DbDialect::Postgres
+    }
+    async fn execute(&mut self, sql: &Sql) -> Result<u64, ExecError> {
+        postgres_execute(self, sql).await
+    }
+    async fn fetch_all(&mut self, sql: &Sql) -> Result<Vec<DbRow>, ExecError> {
+        postgres_fetch_all(self, sql).await
+    }
+}
+
+#[async_trait::async_trait]
 impl DbExec for sqlx::Transaction<'_, Sqlite> {
     fn dialect(&self) -> DbDialect {
         DbDialect::Sqlite

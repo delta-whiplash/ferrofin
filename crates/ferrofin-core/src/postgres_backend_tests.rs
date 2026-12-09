@@ -334,6 +334,73 @@ async fn exercise_people_rows(db: &Database) {
     assert_eq!(rows.len(), 3, "Élodie and élodie are two rows");
 }
 
+/// Materializes a person item through the ported function.
+async fn exercise_person_items(db: &Database) {
+    use ferrofin_db::entities::base_items::PeopleEntity;
+
+    use crate::people_repository::FerrofinPeopleRepository;
+
+    let mut connection = db.acquire().await.expect("acquire");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "PeopleBaseItemMap""#))
+        .await
+        .expect("clear map");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "Peoples""#))
+        .await
+        .expect("clear peoples");
+    connection
+        .execute(&Sql::new(
+            r#"DELETE FROM "BaseItems" WHERE "Id" = 'person-1'"#,
+        ))
+        .await
+        .expect("clear item");
+
+    let repository = FerrofinPeopleRepository::new(db.clone());
+    let person = PeopleEntity {
+        name: "Alice".to_owned(),
+        person_type: Some("Actor".to_owned()),
+        ..PeopleEntity::default()
+    };
+    let items = repository
+        .person_items_for_write(&mut connection, &[&person], &["person-1".to_owned()])
+        .await
+        .expect("person items");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].0, "person-1");
+
+    let rows = connection
+        .fetch_all(&Sql::new(
+            r#"SELECT "Type", "Name", "SortName" FROM "BaseItems" WHERE "Id" = 'person-1'"#,
+        ))
+        .await
+        .expect("select");
+    assert_eq!(rows.len(), 1, "one person item");
+    assert!(
+        rows[0]
+            .text("Type")
+            .is_some_and(|kind| kind.ends_with("Person")),
+        "{:?}",
+        rows[0].text("Type")
+    );
+    assert_eq!(rows[0].text("Name"), Some("Alice"));
+    assert_eq!(rows[0].text("SortName"), Some("Alice"));
+}
+
+#[tokio::test]
+async fn person_items_for_write_materializes_a_person_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_person_items(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_person_items(&test.db).await;
+    test.cleanup().await;
+}
+
 #[tokio::test]
 async fn peoples_rows_dedup_case_insensitively_on_both_backends() {
     let sqlite = Database::connect_in_memory().await.expect("sqlite");

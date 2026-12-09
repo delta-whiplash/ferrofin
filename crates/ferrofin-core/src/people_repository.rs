@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet};
 use async_trait::async_trait;
 use ferrofin_db::Database;
 use ferrofin_db::backend::DbDialect;
-use ferrofin_db::dialect::{Sql, json_array_each};
+use ferrofin_db::dialect::{Sql, insert_or_ignore, json_array_each};
 use ferrofin_db::entities::base_items::PeopleEntity;
 use ferrofin_db::executor::DbExec;
 use ferrofin_db::store::{datetime_to_db, guid_to_db, opt_datetime_to_db};
@@ -48,7 +48,7 @@ use sqlx::QueryBuilder;
 fn person_sort_name(name: &str) -> String {
     crate::kinds::sort_name_for(BaseItemKind::Person, name)
 }
-use sqlx::{Sqlite, SqliteConnection};
+use sqlx::Sqlite;
 use uuid::Uuid;
 
 use ferrofin_traits::error::ServiceError;
@@ -366,7 +366,7 @@ impl FerrofinPeopleRepository {
     /// them matched (every name deriving one id shares its clean name).
     async fn stored_person_item_ids(
         &self,
-        conn: &mut SqliteConnection,
+        conn: &mut dyn DbExec,
         names: &[&str],
     ) -> Result<Vec<Option<String>>, ServiceError> {
         // Each name's derived ids, in the order they win.
@@ -385,14 +385,20 @@ impl FerrofinPeopleRepository {
         let ids: Vec<&String> = candidates.iter().flatten().collect();
         let mut stored: HashSet<String> = HashSet::new();
         for binds in ferrofin_db::padded_in_chunks(&ids) {
-            let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(
-                person_items_by_ids_sql(binds.len()),
-            ))
-            .bind(PERSON_TYPE_NAME);
+            let mut sql = Sql::new(person_items_by_ids_sql(binds.len()));
+            sql.bind(Value::Text(PERSON_TYPE_NAME.to_owned()));
             for id in binds {
-                query = query.bind(*id);
+                sql.bind(Value::Text((*id).clone()));
             }
-            stored.extend(query.fetch_all(&mut *conn).await.map_err(db_err)?);
+            for row in conn
+                .fetch_all(&sql)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?
+            {
+                if let Some(id) = row.text("Id") {
+                    stored.insert(id.to_owned());
+                }
+            }
         }
         let mut found: Vec<Option<String>> = candidates
             .iter()
@@ -408,14 +414,22 @@ impl FerrofinPeopleRepository {
         // `(CleanName, Name, Id)`, each clean name's rows by `SortName`, `Id`.
         let mut rows: Vec<(String, Option<String>, String)> = Vec::new();
         for binds in ferrofin_db::padded_in_chunks(&missing) {
-            let mut query = sqlx::query_as::<_, (String, Option<String>, String)>(
-                sqlx::AssertSqlSafe(person_items_by_clean_names_sql(binds.len())),
-            )
-            .bind(PERSON_TYPE_NAME);
+            let mut sql = Sql::new(person_items_by_clean_names_sql(binds.len()));
+            sql.bind(Value::Text(PERSON_TYPE_NAME.to_owned()));
             for clean in binds {
-                query = query.bind(clean.as_str());
+                sql.bind(Value::Text(clean.clone()));
             }
-            rows.extend(query.fetch_all(&mut *conn).await.map_err(db_err)?);
+            for row in conn
+                .fetch_all(&sql)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?
+            {
+                rows.push((
+                    row.text("CleanName").unwrap_or_default().to_owned(),
+                    row.text("Name").map(str::to_owned),
+                    row.text("Id").unwrap_or_default().to_owned(),
+                ));
+            }
         }
         if rows.is_empty() {
             return Ok(found);
@@ -812,9 +826,9 @@ impl FerrofinPeopleRepository {
     ///
     /// [`person_item_id_for_write`]: Self::person_item_id_for_write
     /// [`insert_person_item`]: Self::insert_person_item
-    async fn person_items_for_write(
+    pub(crate) async fn person_items_for_write(
         &self,
-        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        conn: &mut dyn DbExec,
         persons: &[&PeopleEntity],
         people_ids: &[String],
     ) -> Result<Vec<(String, Option<String>)>, ServiceError> {
@@ -823,7 +837,7 @@ impl FerrofinPeopleRepository {
         // the identity seam wired, as `person_item_id_for_write` looks only
         // then; unwired, a person's item is its `Peoples` row id.
         let stored_ids = if self.identity.is_some() {
-            self.stored_person_item_ids(tx, &names).await?
+            self.stored_person_item_ids(conn, &names).await?
         } else {
             vec![None; names.len()]
         };
@@ -838,7 +852,7 @@ impl FerrofinPeopleRepository {
             })
             .collect();
         // Which of them are stored, and their biographies.
-        let mut stored = overviews_by_ids(tx, &candidates).await?;
+        let mut stored = overviews_by_ids(conn, &candidates).await?;
         // In list order, as one person at a time: an item created here is
         // stored for the persons after it.
         let type_name = stored_type_name(BaseItemKind::Person);
@@ -858,25 +872,30 @@ impl FerrofinPeopleRepository {
             for chunk in
                 ferrofin_db::power_of_two_chunks(&created, ferrofin_db::BATCH_BIND_CHUNK / columns)
             {
-                let sql = format!(
-                    "{PERSON_ITEM_INSERT}{}",
+                let body = format!(
+                    "{}{}",
+                    PERSON_ITEM_INSERT.trim_start_matches("INSERT OR IGNORE "),
                     vec![PERSON_ITEM_ROW; chunk.len()].join(", ")
                 );
-                let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+                let mut sql = Sql::new(insert_or_ignore(&body, conn.dialect()));
                 for (id, name, clean) in chunk {
-                    query = query
-                        .bind(id)
-                        .bind(type_name)
-                        .bind(*name)
-                        .bind(clean)
-                        .bind(person_sort_name(name))
-                        .bind(person_presentation_key(id, name))
-                        .bind(self.person_stored_path(name))
-                        .bind(&now)
-                        .bind(&now)
-                        .bind(&now);
+                    sql.bind(Value::Text(id.clone()));
+                    sql.bind(Value::Text(type_name.to_owned()));
+                    sql.bind(Value::Text((*name).to_owned()));
+                    sql.bind(Value::Text(clean.clone()));
+                    sql.bind(Value::Text(person_sort_name(name)));
+                    sql.bind(Value::Text(person_presentation_key(id, name)));
+                    match self.person_stored_path(name) {
+                        Some(path) => sql.bind(Value::Text(path)),
+                        None => sql.bind_typed(Value::Null, "text"),
+                    };
+                    sql.bind(Value::Text(now.clone()));
+                    sql.bind(Value::Text(now.clone()));
+                    sql.bind(Value::Text(now.clone()));
                 }
-                query.execute(&mut **tx).await.map_err(db_err)?;
+                conn.execute(&sql)
+                    .await
+                    .map_err(|e| ServiceError::Backend(e.to_string()))?;
             }
         }
         Ok(items)
@@ -1219,18 +1238,24 @@ fn overviews_by_ids_sql(count: usize) -> String {
 /// it has no biography, no entry when it is not stored), in one statement up
 /// to 256 ids (gl-1181).
 async fn overviews_by_ids(
-    conn: &mut SqliteConnection,
+    conn: &mut dyn DbExec,
     ids: &[String],
 ) -> Result<HashMap<String, Option<String>>, ServiceError> {
     let mut stored = HashMap::with_capacity(ids.len());
     for binds in ferrofin_db::padded_in_chunks(ids) {
-        let mut query = sqlx::query_as::<_, (String, Option<String>)>(sqlx::AssertSqlSafe(
-            overviews_by_ids_sql(binds.len()),
-        ));
+        let mut sql = Sql::new(overviews_by_ids_sql(binds.len()));
         for id in binds {
-            query = query.bind(id);
+            sql.bind(Value::Text((*id).clone()));
         }
-        stored.extend(query.fetch_all(&mut *conn).await.map_err(db_err)?);
+        for row in conn
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+        {
+            if let Some(id) = row.text("Id") {
+                stored.insert(id.to_owned(), row.text("Overview").map(str::to_owned));
+            }
+        }
     }
     Ok(stored)
 }
