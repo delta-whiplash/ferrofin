@@ -571,6 +571,7 @@ async fn exercise_intro_skipper_writes(db: &Database) {
     use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction};
     use ferrofin_model::json::enums::JsonEnum as _;
     use ferrofin_traits::intro_skipper::IntroSkipperStore as _;
+    use ferrofin_traits::intro_skipper::StoredSegment;
 
     use crate::intro_skipper_repository::FerrofinIntroSkipperStore;
 
@@ -642,6 +643,23 @@ async fn exercise_intro_skipper_writes(db: &Database) {
     );
     let states = store.season_states(season).await.expect("states");
     assert!(states[&mode].episode_ids.is_empty());
+
+    // update_timestamp reads the item's rows and writes in one transaction.
+    let inserted = store
+        .update_timestamp(StoredSegment {
+            item_id: episode,
+            mode,
+            start: 20.0,
+            end: 30.0,
+            is_user_provided: true,
+            config_hash: String::new(),
+        })
+        .await
+        .expect("update timestamp");
+    assert!(inserted);
+    let segments = store.segments(episode).await.expect("segments");
+    assert_eq!(segments.len(), 1);
+    assert!(segments[0].is_user_provided);
 }
 
 #[tokio::test]

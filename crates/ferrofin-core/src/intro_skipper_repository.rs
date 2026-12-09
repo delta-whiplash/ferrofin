@@ -183,18 +183,21 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         // Reads before it writes: lock first (see `Database::writer`).
         let mut tx = self
             .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
+            .begin()
             .await
-            .map_err(db_err)?;
-        let existing: Vec<SegmentRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut select = Sql::new(format!(
             r#"SELECT {SEGMENT_COLUMNS} FROM "FerrofinIntroSkipperSegments" WHERE "ItemId" = ?1"#
-        )))
-        .bind(segment.item_id.to_string())
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        let existing: Vec<StoredSegment> = existing.into_iter().filter_map(to_segment).collect();
+        ));
+        select.bind(Value::Text(segment.item_id.to_string()));
+        let existing: Vec<StoredSegment> = tx
+            .fetch_all(&select)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .filter_map(segment_row)
+            .filter_map(to_segment)
+            .collect();
         match decide_update(
             &existing,
             segment.mode,
@@ -204,32 +207,34 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         ) {
             UpdateDecision::Skip => return Ok(false),
             UpdateDecision::Replace => {
-                sqlx::query(
+                let mut delete = Sql::new(
                     r#"DELETE FROM "FerrofinIntroSkipperSegments" WHERE "ItemId" = ?1 AND "Type" = ?2"#,
-                )
-                .bind(segment.item_id.to_string())
-                .bind(segment.mode.value())
-                .execute(&mut *tx)
-                .await
-                .map_err(db_err)?;
+                );
+                delete.bind(Value::Text(segment.item_id.to_string()));
+                delete.bind(Value::Integer(i64::from(segment.mode.value())));
+                tx.execute(&delete)
+                    .await
+                    .map_err(|e| ServiceError::Backend(e.to_string()))?;
             }
             UpdateDecision::Insert => {}
         }
-        sqlx::query(
+        let mut insert = Sql::new(
             r#"INSERT INTO "FerrofinIntroSkipperSegments"
                ("ItemId", "Type", "Start", "End", "IsUserProvided", "ConfigHash")
                VALUES (?1, ?2, ?3, ?4, ?5, ?6)"#,
-        )
-        .bind(segment.item_id.to_string())
-        .bind(segment.mode.value())
-        .bind(segment.start)
-        .bind(segment.end)
-        .bind(segment.is_user_provided)
-        .bind(&segment.config_hash)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)?;
+        );
+        insert.bind(Value::Text(segment.item_id.to_string()));
+        insert.bind(Value::Integer(i64::from(segment.mode.value())));
+        insert.bind(Value::Real(segment.start));
+        insert.bind(Value::Real(segment.end));
+        insert.bind(Value::Integer(i64::from(segment.is_user_provided)));
+        insert.bind(Value::Text(segment.config_hash.clone()));
+        tx.execute(&insert)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(true)
     }
 
