@@ -2160,7 +2160,11 @@ impl PeopleRepository for FerrofinPeopleRepository {
             .into_iter()
             .map(|credit| (credit.key, credit.role))
             .collect();
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
 
         // Clear this item's credit rows first. Doing a write as the transaction's
         // first statement takes SQLite's write lock upfront, so a concurrent writer
@@ -2168,13 +2172,16 @@ impl PeopleRepository for FerrofinPeopleRepository {
         // read snapshot and trip `SQLITE_BUSY_SNAPSHOT` (which busy_timeout won't
         // retry). The map is rebuilt below, then the persons it credited that
         // no item credits any more are deleted (upstream's `droppedCredits`).
-        let unmapped: Vec<String> = sqlx::query_scalar(
-            r#"DELETE FROM "PeopleBaseItemMap" WHERE "ItemId" = ?1 RETURNING "PeopleId""#,
-        )
-        .bind(guid_to_db(item_id))
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        let mut clear_credits =
+            Sql::new(r#"DELETE FROM "PeopleBaseItemMap" WHERE "ItemId" = ?1 RETURNING "PeopleId""#);
+        clear_credits.bind(Value::Text(guid_to_db(item_id)));
+        let unmapped: Vec<String> = tx
+            .fetch_all(&clear_credits)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .filter_map(|row| row.text("PeopleId").map(str::to_owned))
+            .collect();
 
         // Ensure a Peoples row exists for each (case-insensitive name + type),
         // reusing an existing id where present so credits share one person row.
@@ -2211,7 +2218,9 @@ impl PeopleRepository for FerrofinPeopleRepository {
 
         insert_credit_rows(&mut tx, item_id, &people_ids, &deduped, &stored_roles).await?;
         delete_credits_without_mapping(&mut tx, &unmapped).await?;
-        tx.commit().await.map_err(db_err)?;
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         self.create_person_directories(&deduped).await;
         Ok(written)
     }
