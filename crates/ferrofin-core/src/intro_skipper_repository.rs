@@ -25,8 +25,6 @@ use ferrofin_traits::intro_skipper::{
 };
 use uuid::Uuid;
 
-use crate::db_error::db_err;
-
 /// The database-backed [`IntroSkipperStore`].
 #[derive(Clone)]
 pub struct FerrofinIntroSkipperStore {
@@ -115,18 +113,28 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         &self,
         season_id: Uuid,
     ) -> Result<HashMap<AnalysisMode, AnalyzerAction>, ServiceError> {
-        let rows: Vec<(i32, i32)> = sqlx::query_as(
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(
             r#"SELECT "Type", "Action" FROM "FerrofinIntroSkipperSeasonStates"
                WHERE "SeasonId" = ?1"#,
-        )
-        .bind(season_id.to_string())
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
+        );
+        sql.bind(Value::Text(season_id.to_string()));
+        let rows = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         // Any stored integer round-trips: C# keeps undefined enum values too.
         Ok(rows
-            .into_iter()
-            .map(|(mode, action)| {
+            .iter()
+            .map(|row| {
+                let mode =
+                    i32::try_from(row.integer("Type").unwrap_or_default()).unwrap_or_default();
+                let action =
+                    i32::try_from(row.integer("Action").unwrap_or_default()).unwrap_or_default();
                 (
                     AnalysisMode::from_discriminant(mode),
                     AnalyzerAction::from_discriminant(action),
@@ -302,16 +310,26 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         &self,
         item_id: Uuid,
     ) -> Result<Vec<StoredSegment>, ServiceError> {
-        let rows: Vec<SegmentRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(format!(
             r#"SELECT {SEGMENT_COLUMNS} FROM "FerrofinIntroSkipperSegments"
                WHERE "ItemId" = ?1 AND NOT EXISTS (
                    SELECT 1 FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" = ?1)"#
-        )))
-        .bind(item_id.to_string())
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
-        Ok(rows.into_iter().filter_map(to_segment).collect())
+        ));
+        sql.bind(Value::Text(item_id.to_string()));
+        let rows = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        Ok(rows
+            .iter()
+            .filter_map(segment_row)
+            .filter_map(to_segment)
+            .collect())
     }
 
     async fn delete_timestamp(
@@ -571,20 +589,30 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         modes: Option<&[AnalysisMode]>,
     ) -> Result<(), ServiceError> {
         let modes: Option<Vec<i32>> = modes.map(|m| m.iter().map(|mode| mode.value()).collect());
-        sqlx::query(
+        let mut connection = self
+            .db
+            .acquire_writer()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let dialect = connection.dialect();
+        let mut sql = Sql::new(format!(
             r#"UPDATE "FerrofinIntroSkipperSeasonStates" SET "EpisodeIds" = '[]'
-               WHERE "SeasonId" = ?1 AND (?2 IS NULL OR "Type" IN (SELECT value FROM json_each(?2)))"#,
-        )
-        .bind(season_id.to_string())
-        .bind(
-            modes
-                .map(|m| serde_json::to_string(&m))
-                .transpose()
-                .map_err(|e| ServiceError::backend(e.to_string()))?,
-        )
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
+               WHERE "SeasonId" = ?1 AND (?2 IS NULL OR "Type" IN ({}))"#,
+            json_array_values("?2", dialect, "bigint")
+        ));
+        sql.bind(Value::Text(season_id.to_string()));
+        match modes
+            .map(|m| serde_json::to_string(&m))
+            .transpose()
+            .map_err(|e| ServiceError::backend(e.to_string()))?
+        {
+            Some(modes) => sql.bind(Value::Text(modes)),
+            None => sql.bind_typed(Value::Null, "text"),
+        };
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(())
     }
 
