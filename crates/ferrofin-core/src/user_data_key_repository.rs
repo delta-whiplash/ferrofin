@@ -2,13 +2,16 @@
 //! The caller supplies a connection so recovery can resolve keys inside its
 //! write transaction, after metadata and provider IDs have been persisted.
 
+use ferrofin_db::backend::DbDialect;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::executor::{DbExec, DbRow};
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::transfer::Value;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::error::ServiceError;
 use uuid::Uuid;
 
-use crate::db_error::db_err;
 use crate::item_type_lookup::kind_from_type_name;
 use crate::user_data_keys::{KeySource, retention_keys, user_data_keys, uses_provider_ids};
 
@@ -90,7 +93,7 @@ pub(crate) fn extra_type_name(disc: i32) -> Option<&'static str> {
 
 /// Reads an item's identity through the same batch resolver used by scan recovery.
 pub(crate) async fn load_keys(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     item_id: Uuid,
 ) -> Result<Option<Vec<String>>, ServiceError> {
     Ok(load_keys_for_items(conn, &[guid_to_db(item_id)])
@@ -101,7 +104,7 @@ pub(crate) async fn load_keys(
 
 /// Resolves one page, including series metadata, without per-item SQL calls.
 pub(crate) async fn load_keys_for_items(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     ids: &[String],
 ) -> Result<Vec<(String, Vec<String>)>, ServiceError> {
     Ok(load_identities(conn, ids)
@@ -170,7 +173,7 @@ pub(crate) struct StoredIdentity {
 /// Each item's keys and retention keys, by its stored id, from one read: the items, the series a
 /// season or an episode names, and the parents one without a series walks ([`KEY_ROWS_SQL`]).
 pub(crate) async fn load_identities(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     ids: &[String],
 ) -> Result<Vec<StoredIdentity>, ServiceError> {
     let rows = key_rows(conn, ids).await?;
@@ -268,27 +271,80 @@ type RawKeyRow = (
     Option<String>,
 );
 
+/// Binds a kind's stored type name, NULL when it has none.
+fn bind_type(sql: &mut Sql, kind: BaseItemKind) {
+    match kind.stored_type_name() {
+        Some(name) => {
+            sql.bind(Value::Text(name.to_owned()));
+        }
+        None => {
+            sql.bind_typed(Value::Null, "text");
+        }
+    }
+}
+
+/// Maps one neutral row into [`RawKeyRow`], by column name.
+fn key_row(row: &DbRow) -> Option<RawKeyRow> {
+    Some((
+        row.text("Id")?.to_owned(),
+        row.text("Type")?.to_owned(),
+        row.integer("IndexNumber"),
+        row.integer("ParentIndexNumber"),
+        row.text("Name").map(str::to_owned),
+        row.text("Album").map(str::to_owned),
+        row.text("AlbumArtists").map(str::to_owned),
+        row.text("SeriesId").map(str::to_owned),
+        row.integer("ExtraType")
+            .and_then(|value| i32::try_from(value).ok()),
+        row.integer("RunTimeTicks"),
+        row.text("EpisodeTitle").map(str::to_owned),
+        row.integer("IsSeries").is_some_and(|value| value != 0),
+        row.text("ParentId").map(str::to_owned),
+        row.text("ProviderId").map(str::to_owned),
+        row.text("ProviderValue").map(str::to_owned),
+    ))
+}
 #[allow(
     clippy::too_many_lines,
     reason = "one repository boundary loads compact identity rows and providers together"
 )]
 async fn key_rows(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     ids: &[String],
 ) -> Result<std::collections::HashMap<String, KeyRow>, ServiceError> {
     if ids.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
     let json = serde_json::to_string(ids).map_err(|e| ServiceError::Backend(e.to_string()))?;
-    let raw: Vec<RawKeyRow> = sqlx::query_as(KEY_ROWS_SQL)
-        .bind(&json)
-        .bind(BaseItemKind::Episode.stored_type_name())
-        .bind(BaseItemKind::Season.stored_type_name())
-        .bind(guid_to_db(Uuid::nil()))
-        .bind(BaseItemKind::Series.stored_type_name())
-        .fetch_all(&mut *conn)
+    let text = match conn.dialect() {
+        DbDialect::Sqlite => KEY_ROWS_SQL.to_owned(),
+        DbDialect::Postgres => KEY_ROWS_SQL
+            .replace(
+                "SELECT value FROM json_each(?1)",
+                "SELECT value::text FROM jsonb_array_elements_text(?1::jsonb)",
+            )
+            .replace(
+                "json_each(?1) AS seed",
+                "jsonb_array_elements_text(?1::jsonb) AS seed(value)",
+            )
+            // PostgreSQL's CROSS JOIN takes no ON clause; JOIN does.
+            .replace("CROSS JOIN", "JOIN"),
+    };
+    let mut sql = Sql::new(text);
+    sql.bind(Value::Text(json));
+    bind_type(&mut sql, BaseItemKind::Episode);
+    bind_type(&mut sql, BaseItemKind::Season);
+    sql.bind(Value::Text(guid_to_db(Uuid::nil())));
+    bind_type(&mut sql, BaseItemKind::Series);
+    let rows = conn
+        .fetch_all(&sql)
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let raw: Vec<RawKeyRow> = rows
+        .iter()
+        .map(key_row)
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| ServiceError::Backend("a key row lost its Id or Type".to_owned()))?;
     // One row per (item, provider), with the providers joined in the same read: only kinds keyed
     // by their provider ids keep them.
     let mut providers: std::collections::HashMap<String, Vec<(String, String)>> =

@@ -866,6 +866,69 @@ async fn exercise_rekey(db: &Database) {
     assert_eq!(list, vec![to.to_string()], "one entry, no duplicate");
 }
 
+/// The identity keys of a seeded episode, resolved through the ported chain.
+async fn exercise_load_keys(db: &Database) -> Option<Vec<String>> {
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_model::data::BaseItemKind;
+
+    use crate::item_type_lookup::stored_type_name;
+    use crate::user_data_key_repository::load_keys;
+
+    // Fixed ids: both backends must resolve the same rows.
+    let series = uuid::Uuid::from_u128(0x5000);
+    let episode = uuid::Uuid::from_u128(0x5001);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    for id in [series, episode] {
+        let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?"#);
+        clear.bind(Value::Text(guid_to_db(id)));
+        connection.execute(&clear).await.expect("clear");
+    }
+    // The series first, then the episode that names it.
+    for (id, kind, parent, series_id) in [
+        (series, BaseItemKind::Series, None, None),
+        (episode, BaseItemKind::Episode, Some(series), Some(series)),
+    ] {
+        let mut insert = Sql::new(
+            r#"INSERT INTO "BaseItems"
+               ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+                "IsSeries", "IsVirtualItem", "Type", "ParentId", "SeriesId")
+               VALUES (?, 0, 0, 0, 0, 0, 0, 0, ?, ?, ?)"#,
+        );
+        insert.bind(Value::Text(guid_to_db(id))).bind(Value::Text(
+            stored_type_name(kind).unwrap_or_default().to_owned(),
+        ));
+        match parent {
+            Some(parent) => insert.bind(Value::Text(guid_to_db(parent))),
+            None => insert.bind_typed(Value::Null, "text"),
+        };
+        match series_id {
+            Some(series) => insert.bind(Value::Text(guid_to_db(series))),
+            None => insert.bind_typed(Value::Null, "text"),
+        };
+        connection.execute(&insert).await.expect("item");
+    }
+    drop(connection);
+
+    let mut connection = db.acquire().await.expect("acquire");
+    load_keys(&mut connection, episode).await.expect("keys")
+}
+
+#[tokio::test]
+async fn load_keys_agrees_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let expected = exercise_load_keys(&sqlite).await.expect("sqlite keys");
+    assert!(!expected.is_empty(), "the reference resolves no key");
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let actual = exercise_load_keys(&test.db).await.expect("postgres keys");
+    test.cleanup().await;
+    assert_eq!(expected, actual, "the key resolver agrees on both backends");
+}
+
 /// The ancestor rows of `item`, sorted.
 async fn ancestors(db: &Database, item: uuid::Uuid) -> Vec<String> {
     use ferrofin_db::store::guid_to_db;
