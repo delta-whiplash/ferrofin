@@ -5781,7 +5781,7 @@ async fn merge_one(
                     let key = postgres_primary_key(conn, table).await?;
                     let conflict: Vec<String> = key
                         .iter()
-                        .map(|column| format!(r#"x."{column}" = "{table}"."{column}""#))
+                        .map(|column| format!(r#"x."{column}" = t."{column}""#))
                         .collect();
                     statements.push(format!(
                         r#"DELETE FROM "{table}" AS t WHERE t."{column}" = ?2
@@ -6239,7 +6239,7 @@ async fn move_one(
     let changed = kind == RekeyKind::Changed;
     let mut sql = Sql::new(
         r#"UPDATE "BaseItems" SET "Id" = ?1, "Type" = ?2, "IsMovie" = 0,
-           "DateLastRefreshed" = CASE WHEN ?4 THEN NULL ELSE "DateLastRefreshed" END
+           "DateLastRefreshed" = CASE WHEN ?4 <> 0 THEN NULL ELSE "DateLastRefreshed" END
            WHERE "Id" = ?3"#,
     );
     sql.bind(Value::Text(to.clone()));

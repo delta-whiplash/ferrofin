@@ -1296,6 +1296,89 @@ async fn seed_user(connection: &mut DbConnection, id: uuid::Uuid) {
     connection.execute(&insert).await.expect("user");
 }
 
+/// A fold through the public re-key: two stored rows for one item end as one.
+async fn exercise_rekey_fold(db: &Database) -> Vec<String> {
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_model::data::BaseItemKind;
+    use ferrofin_traits::persistence::{ItemPersistenceService as _, ItemRekey};
+
+    use crate::item_persistence_service::FerrofinItemPersistenceService;
+    use crate::item_type_lookup::stored_type_name;
+
+    let from = uuid::Uuid::from_u128(0xE000);
+    let to = uuid::Uuid::from_u128(0xE001);
+    let type_name = stored_type_name(BaseItemKind::Movie)
+        .unwrap_or_default()
+        .to_owned();
+    let mut connection = db.acquire_writer().await.expect("writer");
+    for id in [from, to] {
+        let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?"#);
+        clear.bind(Value::Text(guid_to_db(id)));
+        connection.execute(&clear).await.expect("clear");
+        let mut insert = Sql::new(
+            r#"INSERT INTO "BaseItems"
+               ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+                "IsSeries", "IsVirtualItem", "Type", "Name")
+               VALUES (?, 0, 0, 0, 0, 0, 0, 0, ?, ?)"#,
+        );
+        insert
+            .bind(Value::Text(guid_to_db(id)))
+            .bind(Value::Text(type_name.clone()))
+            .bind(Value::Text(format!("item-{}", id.simple())));
+        connection.execute(&insert).await.expect("item");
+    }
+    drop(connection);
+
+    let service = FerrofinItemPersistenceService::new(db.clone());
+    let done = service
+        .rekey_items(&[ItemRekey {
+            from,
+            to,
+            type_name,
+            dirs: Vec::new(),
+            merged: vec![to],
+            extra: false,
+        }])
+        .await
+        .expect("rekey");
+    assert_eq!(done.len(), 1, "the move was made");
+
+    let mut connection = db.acquire().await.expect("acquire");
+    let mut select = Sql::new(r#"SELECT "Id" FROM "BaseItems" WHERE "Id" IN (?, ?) ORDER BY "Id""#);
+    select
+        .bind(Value::Text(guid_to_db(from)))
+        .bind(Value::Text(guid_to_db(to)));
+    connection
+        .fetch_all(&select)
+        .await
+        .expect("read")
+        .iter()
+        .map(|row| row.text("Id").unwrap_or_default().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn rekey_fold_runs_on_both_backends() {
+    use ferrofin_db::store::guid_to_db;
+
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let expected = exercise_rekey_fold(&sqlite).await;
+    assert_eq!(
+        expected,
+        vec![guid_to_db(uuid::Uuid::from_u128(0xE001))],
+        "the two rows are one, under the target id"
+    );
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let actual = exercise_rekey_fold(&test.db).await;
+    test.cleanup().await;
+    assert_eq!(expected, actual);
+}
+
 /// Folds a loser item's user-data into the target: each user keeps the row
 /// that wins (later play, then more plays), on either backend.
 #[allow(clippy::too_many_lines)] // one linear scenario over the store
