@@ -299,9 +299,9 @@ impl FerrofinPeopleRepository {
 
     /// Keep a previous Ferrofin ID when it exists. No primary key or reference
     /// is rewritten merely because the Unicode mapping has been corrected.
-    async fn resolved_person_item_id(
+    pub(crate) async fn resolved_person_item_id(
         &self,
-        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        conn: &mut dyn DbExec,
         name: &str,
     ) -> Result<Option<String>, ServiceError> {
         let Some(current) = self.person_item_id(name) else {
@@ -315,14 +315,18 @@ impl FerrofinPeopleRepository {
             item_type_lookup::previous_by_name_item_id(mode, BaseItemKind::Person, &path)
                 .map(guid_to_db);
         if let Some(previous) = previous.filter(|previous| previous != &current) {
-            let exists: bool = sqlx::query_scalar(
-                r#"SELECT EXISTS(SELECT 1 FROM "BaseItems" WHERE "Id" = ?1 AND "Type" = ?2)"#,
-            )
-            .bind(&previous)
-            .bind(PERSON_TYPE_NAME)
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(db_err)?;
+            let mut sql = Sql::new(
+                r#"SELECT EXISTS(SELECT 1 FROM "BaseItems" WHERE "Id" = ?1 AND "Type" = ?2) AS "Exists""#,
+            );
+            sql.bind(Value::Text(previous.clone()));
+            sql.bind(Value::Text(PERSON_TYPE_NAME.to_owned()));
+            let exists = conn
+                .fetch_all(&sql)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?
+                .first()
+                .and_then(|row| row.integer("Exists"))
+                .is_some_and(|exists| exists != 0);
             if exists {
                 return Ok(Some(previous));
             }

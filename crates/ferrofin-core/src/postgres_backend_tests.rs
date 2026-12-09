@@ -387,6 +387,84 @@ async fn exercise_person_items(db: &Database) {
     assert_eq!(rows[0].text("SortName"), Some("Alice"));
 }
 
+/// The by-name identity resolution: an older derived id is returned only when
+/// its item row exists.
+async fn exercise_resolved_person(db: &Database) {
+    use crate::item_type_lookup::{self, IdDerivation};
+    use crate::people_repository::FerrofinPeopleRepository;
+    use ferrofin_model::data::BaseItemKind;
+
+    const PERSON_TYPE: &str = "MediaBrowser.Controller.Entities.Person";
+    let temporary = tempfile::tempdir().expect("tempdir");
+    let program_data = temporary.path().to_string_lossy().into_owned();
+    let root = temporary
+        .path()
+        .join("metadata/People")
+        .to_string_lossy()
+        .into_owned();
+    let mode = IdDerivation::Jellyfin {
+        program_data_path: Some(program_data),
+    };
+    let repository =
+        FerrofinPeopleRepository::new(db.clone()).with_identity(mode.clone(), root.clone());
+    let name = "İlhan";
+    let path = item_type_lookup::person_path(&root, name);
+    let previous = item_type_lookup::previous_by_name_item_id(&mode, BaseItemKind::Person, &path)
+        .map(ferrofin_db::store::guid_to_db)
+        .expect("a previous id");
+
+    let mut connection = db.acquire().await.expect("acquire");
+    let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?"#);
+    clear.bind(Value::Text(previous.clone()));
+    connection.execute(&clear).await.expect("clear");
+
+    let resolved = repository
+        .resolved_person_item_id(&mut connection, name)
+        .await
+        .expect("resolved");
+    assert!(resolved.is_some());
+    assert_ne!(
+        resolved.as_deref(),
+        Some(previous.as_str()),
+        "a missing row is not returned"
+    );
+
+    let mut insert = Sql::new(
+        r#"INSERT INTO "BaseItems"
+           ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+            "IsSeries", "IsVirtualItem", "Type")
+           VALUES (?, 0, 0, 0, 0, 0, 0, 0, ?)"#,
+    );
+    insert
+        .bind(Value::Text(previous.clone()))
+        .bind(Value::Text(PERSON_TYPE.to_owned()));
+    connection.execute(&insert).await.expect("item");
+
+    let resolved = repository
+        .resolved_person_item_id(&mut connection, name)
+        .await
+        .expect("resolved");
+    assert_eq!(
+        resolved.as_deref(),
+        Some(previous.as_str()),
+        "the stored row wins"
+    );
+}
+
+#[tokio::test]
+async fn resolved_person_item_id_reads_a_row_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_resolved_person(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_resolved_person(&test.db).await;
+    test.cleanup().await;
+}
+
 #[tokio::test]
 async fn person_items_for_write_materializes_a_person_on_both_backends() {
     let sqlite = Database::connect_in_memory().await.expect("sqlite");
