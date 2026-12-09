@@ -925,14 +925,14 @@ async fn exercise_import_playlist(db: &Database) -> (Option<String>, bool, i64) 
     let mut count =
         Sql::new(r#"SELECT count(*) AS "N" FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?"#);
     count.bind(Value::Text(guid_to_db(playlist)));
-    let shares = connection
+    let share_count = connection
         .fetch_all(&count)
         .await
         .expect("count")
         .first()
         .and_then(|row| row.integer("N"))
         .unwrap_or_default();
-    (owner, open_access, shares)
+    (owner, open_access, share_count)
 }
 
 #[tokio::test]
