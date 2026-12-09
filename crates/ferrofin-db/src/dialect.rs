@@ -6,6 +6,9 @@
 
 use std::fmt::Write as _;
 
+use crate::backend::DbDialect;
+use crate::transfer::Value;
+
 /// Rewrites SQLite's `?` and `?NNN` placeholders to PostgreSQL's `$1`, `$2`, …
 ///
 /// A bare `?` takes the next index; `?NNN` takes `NNN` and moves the counter
@@ -103,7 +106,9 @@ pub fn postgres_placeholders(sql: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::postgres_placeholders;
+    use super::{Sql, insert_or_ignore, json_array_each, nocase, postgres_placeholders};
+    use crate::backend::DbDialect;
+    use crate::transfer::Value;
 
     #[test]
     fn bare_placeholders_are_numbered_in_order() {
@@ -158,5 +163,151 @@ mod tests {
             postgres_placeholders("SELECT 'héllo 🌍', ?"),
             "SELECT 'héllo 🌍', $1"
         );
+    }
+    #[test]
+    fn sql_renders_placeholders_per_dialect() {
+        let mut sql = Sql::new("SELECT * FROM \"T\" WHERE \"A\" = ? AND \"B\" = ?");
+        sql.bind(Value::Integer(1));
+        sql.bind(Value::Text("x".to_owned()));
+        assert_eq!(
+            sql.render(DbDialect::Sqlite),
+            "SELECT * FROM \"T\" WHERE \"A\" = ? AND \"B\" = ?"
+        );
+        assert_eq!(
+            sql.render(DbDialect::Postgres),
+            "SELECT * FROM \"T\" WHERE \"A\" = $1 AND \"B\" = $2"
+        );
+        assert_eq!(sql.binds().len(), 2);
+        assert_eq!(sql.text(), sql.render(DbDialect::Sqlite));
+    }
+
+    #[test]
+    fn nocase_is_ascii_only_on_both_dialects() {
+        assert_eq!(
+            nocase("\"Name\"", DbDialect::Sqlite),
+            "\"Name\" COLLATE NOCASE"
+        );
+        // The PostgreSQL form folds A-Z and nothing else: É, İ and ß stay.
+        let pg = nocase("\"Name\"", DbDialect::Postgres);
+        assert!(pg.starts_with("translate("), "{pg}");
+        assert!(pg.contains("'ABCDEFGHIJKLMNOPQRSTUVWXYZ'"), "{pg}");
+        assert!(!pg.contains("lower("), "{pg}");
+    }
+
+    #[test]
+    fn json_and_insert_fragments() {
+        assert_eq!(json_array_each("?1", DbDialect::Sqlite), "json_each(?1)");
+        // Fragments keep SQLite's placeholder spelling; Sql::render rewrites it.
+        assert_eq!(
+            json_array_each("?1", DbDialect::Postgres),
+            "jsonb_array_elements(?1::jsonb)"
+        );
+        assert_eq!(
+            insert_or_ignore("INTO \"T\" (\"A\") VALUES (?)", DbDialect::Sqlite),
+            "INSERT OR IGNORE INTO \"T\" (\"A\") VALUES (?)"
+        );
+        assert_eq!(
+            insert_or_ignore("INTO \"T\" (\"A\") VALUES ($1)", DbDialect::Postgres),
+            "INSERT INTO \"T\" (\"A\") VALUES ($1) ON CONFLICT DO NOTHING"
+        );
+    }
+}
+
+/// A statement under construction: SQLite-spelled text and its bound values.
+///
+/// Rendering for PostgreSQL rewrites only the placeholders; a construct whose
+/// *shape* differs takes a fragment from this module instead.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Sql {
+    text: String,
+    binds: Vec<Value>,
+}
+
+impl Sql {
+    /// Starts with `text`.
+    #[must_use]
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            binds: Vec::new(),
+        }
+    }
+
+    /// Appends `fragment`.
+    pub fn push(&mut self, fragment: impl AsRef<str>) -> &mut Self {
+        self.text.push_str(fragment.as_ref());
+        self
+    }
+
+    /// Appends one bound value.
+    pub fn bind(&mut self, value: Value) -> &mut Self {
+        self.binds.push(value);
+        self
+    }
+
+    /// The SQLite-spelled text.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The bound values, in placeholder order.
+    #[must_use]
+    pub fn binds(&self) -> &[Value] {
+        &self.binds
+    }
+
+    /// The text as `dialect` spells it.
+    #[must_use]
+    pub fn render(&self, dialect: DbDialect) -> String {
+        match dialect {
+            DbDialect::Sqlite => self.text.clone(),
+            DbDialect::Postgres => postgres_placeholders(&self.text),
+        }
+    }
+
+    /// The text and its values.
+    #[must_use]
+    pub fn into_parts(self) -> (String, Vec<Value>) {
+        (self.text, self.binds)
+    }
+}
+
+/// The ASCII-only case-insensitive form of `column`.
+///
+/// SQLite's `NOCASE` folds `A-Z` only. PostgreSQL's `lower` follows the
+/// database's locale, so it is not used: `translate` spells the same ASCII
+/// folding out and cannot depend on the locale (`PG-10`).
+#[must_use]
+pub fn nocase(column: &str, dialect: DbDialect) -> String {
+    match dialect {
+        DbDialect::Sqlite => format!("{column} COLLATE NOCASE"),
+        DbDialect::Postgres => format!(
+            "translate({column}, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')"
+        ),
+    }
+}
+
+/// The row expansion of a JSON array bind, as a `value` column.
+///
+/// SQLite uses `json_each` (which also walks objects), PostgreSQL
+/// `jsonb_array_elements`, whose column is also named `value`. The placeholder
+/// keeps SQLite's spelling: [`Sql::render`] rewrites it.
+#[must_use]
+pub fn json_array_each(placeholder: &str, dialect: DbDialect) -> String {
+    match dialect {
+        DbDialect::Sqlite => format!("json_each({placeholder})"),
+        DbDialect::Postgres => format!("jsonb_array_elements({placeholder}::jsonb)"),
+    }
+}
+
+/// An insert that ignores a conflicting row.
+///
+/// `body` is everything after the verb: `INTO "T" ("A") VALUES (?)`.
+#[must_use]
+pub fn insert_or_ignore(body: &str, dialect: DbDialect) -> String {
+    match dialect {
+        DbDialect::Sqlite => format!("INSERT OR IGNORE {body}"),
+        DbDialect::Postgres => format!("INSERT {body} ON CONFLICT DO NOTHING"),
     }
 }
