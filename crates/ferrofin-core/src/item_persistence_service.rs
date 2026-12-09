@@ -17,8 +17,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::executor::DbExec;
 use ferrofin_db::store::{datetime_to_db, guid_to_db, opt_datetime_to_db};
+use ferrofin_db::transfer::Value;
 use sqlx::Sqlite;
 use uuid::Uuid;
 
@@ -2411,18 +2414,18 @@ impl FerrofinItemPersistenceService {
 
     /// Records the one-shot repair `key` as done, inside the repair's own
     /// transaction so a failed pass retries on the next boot.
-    async fn mark_repair_done_in(
-        tx: &mut sqlx::Transaction<'_, Sqlite>,
+    pub(crate) async fn mark_repair_done_in(
+        conn: &mut dyn DbExec,
         key: &str,
     ) -> Result<(), ServiceError> {
-        sqlx::query(
+        let mut sql = Sql::new(
             r#"INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, '1')
                ON CONFLICT("Key") DO UPDATE SET "Value" = '1'"#,
-        )
-        .bind(key)
-        .execute(&mut **tx)
-        .await
-        .map_err(db_err)?;
+        );
+        sql.bind(Value::Text(key.to_owned()));
+        conn.execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(())
     }
 

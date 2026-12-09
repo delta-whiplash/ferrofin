@@ -866,6 +866,47 @@ async fn exercise_rekey(db: &Database) {
     assert_eq!(list, vec![to.to_string()], "one entry, no duplicate");
 }
 
+/// A repair marker written twice is one row, through either backend.
+async fn exercise_mark_repair_done(db: &Database) {
+    use crate::item_persistence_service::FerrofinItemPersistenceService;
+
+    let mut connection = db.acquire_writer().await.expect("writer");
+    connection
+        .execute(&Sql::new(
+            r#"DELETE FROM "FerrofinMeta" WHERE "Key" = 'qa_repair'"#,
+        ))
+        .await
+        .expect("clear");
+    FerrofinItemPersistenceService::mark_repair_done_in(&mut connection, "qa_repair")
+        .await
+        .expect("first");
+    FerrofinItemPersistenceService::mark_repair_done_in(&mut connection, "qa_repair")
+        .await
+        .expect("second");
+    let rows = connection
+        .fetch_all(&Sql::new(
+            r#"SELECT "Value" FROM "FerrofinMeta" WHERE "Key" = 'qa_repair'"#,
+        ))
+        .await
+        .expect("read");
+    assert_eq!(rows.len(), 1, "the upsert is idempotent");
+    assert_eq!(rows[0].text("Value"), Some("1"));
+}
+
+#[tokio::test]
+async fn mark_repair_done_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_mark_repair_done(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_mark_repair_done(&test.db).await;
+    test.cleanup().await;
+}
+
 #[tokio::test]
 async fn intro_skipper_rekey_runs_on_both_backends() {
     let sqlite = Database::connect_in_memory().await.expect("sqlite");
