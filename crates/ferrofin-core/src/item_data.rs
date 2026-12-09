@@ -764,24 +764,26 @@ pub(crate) async fn sync_saved_playlist_in(
 /// ([`sync_saved_playlist_in`]). A playlist with that row, or no playlist, is
 /// a no-op.
 pub(crate) async fn import_playlist_meta_if_missing_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     playlist: Uuid,
 ) -> Result<(), ServiceError> {
     let [playlist_type, _] = container_type_names();
     let container_db = guid_to_db(playlist);
-    let pending: Option<Option<String>> = sqlx::query_scalar(
+    let mut read = Sql::new(
         r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1 AND "Type" = ?2
            AND NOT EXISTS (SELECT 1 FROM "FerrofinPlaylists" WHERE "PlaylistId" = ?1)"#,
-    )
-    .bind(&container_db)
-    .bind(playlist_type)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(db_err)?;
-    let Some(data) = pending else {
+    );
+    read.bind(DbValue::Text(container_db.clone()));
+    read.bind(DbValue::Text(playlist_type.to_owned()));
+    let rows = conn
+        .fetch_all(&read)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let Some(row) = rows.first() else {
         return Ok(());
     };
-    import_playlist_meta(conn, &container_db, &parse_data(data.as_deref())).await
+    let data = row.text("Data");
+    import_playlist_meta(conn, &container_db, &parse_data(data)).await
 }
 
 /// A playlist's owner, open access and shares (C# `Playlist.OwnerUserId`,
@@ -996,23 +998,24 @@ pub(crate) async fn share_playlist_in(
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub(crate) async fn add_listed_shares_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     playlist_db: &str,
     shares: &[(Uuid, bool)],
 ) -> Result<(), ServiceError> {
     for &(user, can_edit) in shares {
-        sqlx::query(
+        let mut sql = Sql::new(
             r#"INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit")
                VALUES (?1, ?2, ?3)
                ON CONFLICT("PlaylistId", "UserId") DO UPDATE
-               SET "CanEdit" = "CanEdit" OR excluded."CanEdit""#,
-        )
-        .bind(playlist_db)
-        .bind(guid_to_db(user))
-        .bind(can_edit)
-        .execute(&mut *conn)
-        .await
-        .map_err(db_err)?;
+               SET "CanEdit" = CASE WHEN "FerrofinPlaylistShares"."CanEdit" <> 0
+                    OR excluded."CanEdit" <> 0 THEN 1 ELSE 0 END"#,
+        );
+        sql.bind(DbValue::Text(playlist_db.to_owned()));
+        sql.bind(DbValue::Text(guid_to_db(user)));
+        sql.bind(DbValue::Integer(i64::from(can_edit)));
+        conn.execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
     }
     Ok(())
 }
@@ -1409,54 +1412,54 @@ pub(crate) async fn item_by_path(
 /// the `OwnerUserId` / `OpenAccess` / `Shares` keys of its `Data` JSON — the
 /// fields 12.0 still serialises there, so the JSON is current on every path.
 pub(crate) async fn import_playlist_meta(
-    tx: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     container_db: &str,
     map: &Map<String, Value>,
 ) -> Result<(), ServiceError> {
-    {
-        let owner = map
-            .get("OwnerUserId")
-            .and_then(Value::as_str)
-            .and_then(|s| Uuid::parse_str(s).ok());
-        let open_access = map
-            .get("OpenAccess")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        sqlx::query(
-            r#"INSERT INTO "FerrofinPlaylists" ("PlaylistId", "OwnerUserId", "OpenAccess")
-               VALUES (?1, ?2, ?3)
-               ON CONFLICT("PlaylistId") DO UPDATE
-               SET "OwnerUserId" = excluded."OwnerUserId",
-                   "OpenAccess" = excluded."OpenAccess""#,
-        )
-        .bind(container_db)
-        .bind(owner.map(guid_to_db))
-        .bind(open_access)
-        .execute(&mut *tx)
+    let owner = map
+        .get("OwnerUserId")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let open_access = map
+        .get("OpenAccess")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut upsert = Sql::new(
+        r#"INSERT INTO "FerrofinPlaylists" ("PlaylistId", "OwnerUserId", "OpenAccess")
+           VALUES (?1, ?2, ?3)
+           ON CONFLICT("PlaylistId") DO UPDATE
+           SET "OwnerUserId" = excluded."OwnerUserId",
+               "OpenAccess" = excluded."OpenAccess""#,
+    );
+    upsert.bind(DbValue::Text(container_db.to_owned()));
+    match owner.map(guid_to_db) {
+        Some(owner) => upsert.bind(DbValue::Text(owner)),
+        None => upsert.bind_typed(DbValue::Null, "text"),
+    };
+    upsert.bind(DbValue::Integer(i64::from(open_access)));
+    conn.execute(&upsert)
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
 
-        let shares: Vec<ShareJson> = map
-            .get("Shares")
-            .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-        sqlx::query(r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1"#)
-            .bind(container_db)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-        let shares: Vec<(Uuid, bool)> = shares
-            .iter()
-            .filter_map(|share| {
-                Uuid::parse_str(&share.user_id)
-                    .ok()
-                    .map(|user| (user, share.can_edit))
-            })
-            .collect();
-        add_listed_shares_in(tx, container_db, &shares).await?;
-    }
-    Ok(())
+    let shares: Vec<ShareJson> = map
+        .get("Shares")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let mut delete = Sql::new(r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1"#);
+    delete.bind(DbValue::Text(container_db.to_owned()));
+    conn.execute(&delete)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let shares: Vec<(Uuid, bool)> = shares
+        .iter()
+        .filter_map(|share| {
+            Uuid::parse_str(&share.user_id)
+                .ok()
+                .map(|user| (user, share.can_edit))
+        })
+        .collect();
+    add_listed_shares_in(conn, container_db, &shares).await
 }
 
 /// Test-only: records `owner` as the owner of `playlist` in

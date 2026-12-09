@@ -866,6 +866,93 @@ async fn exercise_rekey(db: &Database) {
     assert_eq!(list, vec![to.to_string()], "one entry, no duplicate");
 }
 
+/// The permissions in `Data` are imported once into the tables, on either
+/// backend.
+async fn exercise_import_playlist(db: &Database) -> (Option<String>, bool, i64) {
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_model::data::BaseItemKind;
+
+    use crate::item_data::import_playlist_meta_if_missing_in;
+    use crate::item_type_lookup::stored_type_name;
+
+    let playlist = uuid::Uuid::from_u128(0xA000);
+    let owner = uuid::Uuid::from_u128(0xA001);
+    let shared = uuid::Uuid::from_u128(0xA002);
+    let data = serde_json::json!({
+        "OwnerUserId": owner.to_string(),
+        "OpenAccess": true,
+        "Shares": [{"UserId": shared.to_string(), "CanEdit": true}],
+    })
+    .to_string();
+
+    let mut connection = db.acquire_writer().await.expect("writer");
+    let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?"#);
+    clear.bind(Value::Text(guid_to_db(playlist)));
+    connection.execute(&clear).await.expect("clear");
+    let mut insert = Sql::new(
+        r#"INSERT INTO "BaseItems"
+           ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+            "IsSeries", "IsVirtualItem", "Type", "Data")
+           VALUES (?, 0, 0, 0, 0, 0, 0, 0, ?, ?)"#,
+    );
+    insert
+        .bind(Value::Text(guid_to_db(playlist)))
+        .bind(Value::Text(
+            stored_type_name(BaseItemKind::Playlist)
+                .unwrap_or_default()
+                .to_owned(),
+        ))
+        .bind(Value::Text(data));
+    connection.execute(&insert).await.expect("playlist");
+    import_playlist_meta_if_missing_in(&mut connection, playlist)
+        .await
+        .expect("import");
+    // The row exists now, so a second import is a no-op.
+    import_playlist_meta_if_missing_in(&mut connection, playlist)
+        .await
+        .expect("import again");
+
+    let mut select = Sql::new(
+        r#"SELECT "OwnerUserId", "OpenAccess" FROM "FerrofinPlaylists" WHERE "PlaylistId" = ?"#,
+    );
+    select.bind(Value::Text(guid_to_db(playlist)));
+    let rows = connection.fetch_all(&select).await.expect("read");
+    let owner = rows[0].text("OwnerUserId").map(str::to_owned);
+    let open_access = rows[0]
+        .integer("OpenAccess")
+        .is_some_and(|value| value != 0);
+
+    let mut count =
+        Sql::new(r#"SELECT count(*) AS "N" FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?"#);
+    count.bind(Value::Text(guid_to_db(playlist)));
+    let shares = connection
+        .fetch_all(&count)
+        .await
+        .expect("count")
+        .first()
+        .and_then(|row| row.integer("N"))
+        .unwrap_or_default();
+    (owner, open_access, shares)
+}
+
+#[tokio::test]
+async fn playlist_permissions_import_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let expected = exercise_import_playlist(&sqlite).await;
+    assert!(expected.0.is_some(), "the owner was imported");
+    assert!(expected.1, "open access was imported");
+    assert_eq!(expected.2, 1, "one share, imported once");
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let actual = exercise_import_playlist(&test.db).await;
+    test.cleanup().await;
+    assert_eq!(expected, actual);
+}
+
 /// The playlist's `Data` is re-derived from the permission tables, with the
 /// shares in a stable order on both backends.
 async fn exercise_sync_playlist(db: &Database) -> serde_json::Value {
