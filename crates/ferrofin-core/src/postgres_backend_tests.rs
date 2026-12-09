@@ -451,6 +451,92 @@ async fn exercise_resolved_person(db: &Database) {
     );
 }
 
+/// Runs the whole `update_people` transaction on whichever backend `db` is:
+/// credits are written, people rows created, and the item's map rebuilt.
+async fn exercise_update_people(db: &Database) {
+    use ferrofin_db::entities::base_items::PeopleEntity;
+    use ferrofin_traits::persistence::PeopleRepository as _;
+
+    use crate::people_repository::FerrofinPeopleRepository;
+
+    let item = "11111111-1111-1111-1111-111111111111";
+    let mut connection = db.acquire().await.expect("acquire");
+    for table in ["PeopleBaseItemMap", "Peoples"] {
+        connection
+            .execute(&Sql::new(format!("DELETE FROM \"{table}\"")))
+            .await
+            .expect("clear");
+    }
+    connection
+        .execute(&Sql::new(format!(
+            r#"DELETE FROM "BaseItems" WHERE "Id" = '{item}'"#
+        )))
+        .await
+        .expect("clear item");
+    let mut insert = Sql::new(
+        r#"INSERT INTO "BaseItems"
+           ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+            "IsSeries", "IsVirtualItem", "Type")
+           VALUES (?, 0, 0, 0, 0, 0, 0, 0, ?)"#,
+    );
+    insert
+        .bind(Value::Text(item.to_owned()))
+        .bind(Value::Text("Movie".to_owned()));
+    connection.execute(&insert).await.expect("item");
+    drop(connection);
+
+    let repository = FerrofinPeopleRepository::new(db.clone());
+    let people = vec![
+        PeopleEntity {
+            name: "Alice".to_owned(),
+            person_type: Some("Actor".to_owned()),
+            role: Some("Hero".to_owned()),
+            sort_order: Some(1),
+            ..PeopleEntity::default()
+        },
+        PeopleEntity {
+            name: "Bob".to_owned(),
+            person_type: Some("Director".to_owned()),
+            ..PeopleEntity::default()
+        },
+    ];
+    let written = repository
+        .update_people(uuid::Uuid::parse_str(item).expect("uuid"), &people)
+        .await
+        .expect("update people");
+    assert_eq!(written.len(), 2);
+
+    let mut connection = db.acquire().await.expect("acquire");
+    let credits = connection
+        .fetch_all(&Sql::new(
+            r#"SELECT "Role" FROM "PeopleBaseItemMap" ORDER BY "ListOrder""#,
+        ))
+        .await
+        .expect("credits");
+    assert_eq!(credits.len(), 2, "one credit per person");
+    assert_eq!(credits[0].text("Role"), Some("Hero"));
+    let persons = connection
+        .fetch_all(&Sql::new(r#"SELECT "Name" FROM "Peoples" ORDER BY "Name""#))
+        .await
+        .expect("people");
+    let names: Vec<&str> = persons.iter().filter_map(|row| row.text("Name")).collect();
+    assert_eq!(names, vec!["Alice", "Bob"]);
+}
+
+#[tokio::test]
+async fn update_people_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_update_people(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_update_people(&test.db).await;
+    test.cleanup().await;
+}
+
 #[tokio::test]
 async fn resolved_person_item_id_reads_a_row_on_both_backends() {
     let sqlite = Database::connect_in_memory().await.expect("sqlite");

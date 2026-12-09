@@ -1786,15 +1786,35 @@ impl FerrofinPeopleRepository {
             String,
             Option<i64>,
             Option<i64>,
-        )> = sqlx::query_as(
-            r#"SELECT p."Name", p."PersonType", m."Role", m."PeopleId", m."ListOrder", m."SortOrder"
-               FROM "PeopleBaseItemMap" m
-               JOIN "Peoples" p ON p."Id" = m."PeopleId" WHERE m."ItemId" = ?1"#,
-        )
-        .bind(guid_to_db(item_id))
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
+        )> = {
+            let mut connection = self
+                .db
+                .acquire()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            let mut sql = Sql::new(
+                r#"SELECT p."Name", p."PersonType", m."Role", m."PeopleId", m."ListOrder", m."SortOrder"
+                   FROM "PeopleBaseItemMap" m
+                   JOIN "Peoples" p ON p."Id" = m."PeopleId" WHERE m."ItemId" = ?1"#,
+            );
+            sql.bind(Value::Text(guid_to_db(item_id)));
+            connection
+                .fetch_all(&sql)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?
+                .iter()
+                .map(|row| {
+                    (
+                        row.text("Name").unwrap_or_default().to_owned(),
+                        row.text("PersonType").map(str::to_owned),
+                        row.text("Role").map(str::to_owned),
+                        row.text("PeopleId").unwrap_or_default().to_owned(),
+                        row.integer("ListOrder"),
+                        row.integer("SortOrder"),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
         Ok(stored
             .into_iter()
             .map(
@@ -1839,7 +1859,11 @@ impl FerrofinPeopleRepository {
         if persons.is_empty() {
             return Ok(Some(Vec::new()));
         }
-        let mut conn = self.db.pool().acquire().await.map_err(db_err)?;
+        let mut conn = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         let item_ids: Option<Vec<String>> = if self.identity.is_some() {
             let names: Vec<&str> = persons.iter().map(|person| person.name.trim()).collect();
             self.stored_person_item_ids(&mut conn, &names)
