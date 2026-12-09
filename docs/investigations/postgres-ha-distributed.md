@@ -14,6 +14,20 @@ The goal is three changes in order:
 3. Distributed transcoding across the replicas, still PostgreSQL-only and with
    the transcode cache on a `ReadWriteMany` PVC.
 
+## Contribution shape
+
+The three stages live independently and are three pull requests upstream,
+against `release/v1.6.0`:
+
+- **PR A**: PostgreSQL parity and the round trip (`PG-*`, `RT-*`).
+- **PR B**: HA in the database, `PostgreSQL` only (`HA-*`).
+- **PR C**: distributed transcoding, `PostgreSQL` and state-in-DB only
+  (`DT-*`).
+
+On the contributor's fork each stage may be split further (`pr1`, `pr2`, …)
+for review; upstream, each stage is one pull request, so a stage never waits
+for the next one. The quality requirements (`Q-*`) apply to every PR.
+
 Prior art was read for ideas only, not code: [grpc-ffmpeg](https://github.com/CrystalNET-org/grpc-ffmpeg)
 and its [Jellyfin plugin](https://github.com/CrystalNET-org/Jellyfin.Plugin.GrpcFfmpeg)
 (GPL-3.0), [scaleplex](https://github.com/Varashi/scaleplex) (GPL-3.0) and
