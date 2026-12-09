@@ -671,6 +671,29 @@ async fn exercise_intro_skipper_writes(db: &Database) {
     assert!(states[&mode].episode_ids.contains(&episode));
     assert_eq!(states[&mode].config_hash, "hash");
 
+    // remove_episode_ids drops one episode from the list.
+    store
+        .remove_episode_ids(Some(season), Some(mode), &[episode])
+        .await
+        .expect("remove ids");
+    assert!(
+        !store.season_states(season).await.expect("states")[&mode]
+            .episode_ids
+            .contains(&episode)
+    );
+
+    // forget_items drops it from every list.
+    store
+        .set_episode_ids(season, mode, &[episode], "hash")
+        .await
+        .expect("episode ids again");
+    store.forget_items(&[episode]).await.expect("forget items");
+    assert!(
+        store.season_states(season).await.expect("states")[&mode]
+            .episode_ids
+            .is_empty()
+    );
+
     // retain_seasons keeps the named season and drops every other one.
     store.retain_seasons(&[season]).await.expect("retain");
     assert!(

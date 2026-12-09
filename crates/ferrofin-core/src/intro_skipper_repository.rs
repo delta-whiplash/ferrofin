@@ -10,7 +10,9 @@ use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
-use ferrofin_db::dialect::{Sql, insert_or_ignore, json_array_each, json_array_values};
+use ferrofin_db::dialect::{
+    Sql, insert_or_ignore, json_array_each, json_array_values, json_list_has, json_list_without,
+};
 use ferrofin_db::executor::DbRow;
 use ferrofin_db::transfer::Value;
 use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction};
@@ -534,19 +536,31 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         mode: Option<AnalysisMode>,
         episode_ids: &[Uuid],
     ) -> Result<(), ServiceError> {
-        sqlx::query(
+        let mut connection = self
+            .db
+            .acquire_writer()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let dialect = connection.dialect();
+        let mut sql = Sql::new(format!(
             r#"UPDATE "FerrofinIntroSkipperSeasonStates"
-               SET "EpisodeIds" = (
-                   SELECT coalesce(json_group_array(e.value), '[]') FROM json_each("EpisodeIds") e
-                   WHERE e.value NOT IN (SELECT value FROM json_each(?3)))
+               SET "EpisodeIds" = {}
                WHERE (?1 IS NULL OR "SeasonId" = ?1) AND (?2 IS NULL OR "Type" = ?2)"#,
-        )
-        .bind(season_id.map(|s| s.to_string()))
-        .bind(mode.map(AnalysisMode::value))
-        .bind(json_ids(episode_ids)?)
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
+            json_list_without(r#""EpisodeIds""#, "?3", dialect)
+        ));
+        match season_id {
+            Some(id) => sql.bind(Value::Text(id.to_string())),
+            None => sql.bind_typed(Value::Null, "text"),
+        };
+        match mode {
+            Some(mode) => sql.bind(Value::Integer(i64::from(mode.value()))),
+            None => sql.bind_typed(Value::Null, "bigint"),
+        };
+        sql.bind(Value::Text(json_ids(episode_ids)?));
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(())
     }
 
@@ -684,28 +698,36 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         let ids = json_ids(item_ids)?;
         // One transaction, as `reset_season`: never left analysed without
         // its segments, nor with them but out of the lists.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        sqlx::query(
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let dialect = tx.dialect();
+        let mut delete = Sql::new(format!(
             r#"DELETE FROM "FerrofinIntroSkipperSegments"
-               WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND "IsUserProvided" = 0"#,
-        )
-        .bind(&ids)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        sqlx::query(
+               WHERE "ItemId" IN ({}) AND "IsUserProvided" = 0"#,
+            json_array_values("?1", dialect, "text")
+        ));
+        delete.bind(Value::Text(ids.clone()));
+        tx.execute(&delete)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+
+        let mut update = Sql::new(format!(
             r#"UPDATE "FerrofinIntroSkipperSeasonStates"
-               SET "EpisodeIds" = (
-                   SELECT coalesce(json_group_array(e.value), '[]') FROM json_each("EpisodeIds") e
-                   WHERE e.value NOT IN (SELECT value FROM json_each(?1)))
-               WHERE EXISTS (SELECT 1 FROM json_each("EpisodeIds") e
-                             WHERE e.value IN (SELECT value FROM json_each(?1)))"#,
-        )
-        .bind(&ids)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)
+               SET "EpisodeIds" = {}
+               WHERE {}"#,
+            json_list_without(r#""EpisodeIds""#, "?1", dialect),
+            json_list_has(r#""EpisodeIds""#, "?1", dialect)
+        ));
+        update.bind(Value::Text(ids.clone()));
+        tx.execute(&update)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))
     }
 }
 

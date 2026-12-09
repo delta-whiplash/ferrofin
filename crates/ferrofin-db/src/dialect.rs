@@ -107,7 +107,8 @@ pub fn postgres_placeholders(sql: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Sql, insert_or_ignore, json_array_each, json_array_values, nocase, postgres_placeholders,
+        Sql, insert_or_ignore, json_array_each, json_array_values, json_list_has,
+        json_list_without, nocase, postgres_placeholders,
     };
     use crate::backend::DbDialect;
     use crate::transfer::Value;
@@ -223,6 +224,19 @@ mod tests {
         assert_eq!(
             json_array_values("?1", DbDialect::Postgres, "bigint"),
             "SELECT value::bigint FROM jsonb_array_elements_text(?1::jsonb)"
+        );
+    }
+    #[test]
+    fn json_list_fragments_keep_each_dialect() {
+        assert!(json_list_without("\"Ids\"", "?1", DbDialect::Sqlite).contains("json_each"));
+        assert!(
+            json_list_without("\"Ids\"", "?1", DbDialect::Postgres)
+                .contains("jsonb_array_elements_text")
+        );
+        assert!(json_list_has("\"Ids\"", "?1", DbDialect::Sqlite).starts_with("EXISTS"));
+        assert!(
+            json_list_has("\"Ids\"", "?1", DbDialect::Postgres)
+                .contains("jsonb_array_elements_text")
         );
     }
 }
@@ -352,6 +366,38 @@ pub fn json_array_values(placeholder: &str, dialect: DbDialect, pg_type: &str) -
         DbDialect::Postgres => {
             format!("SELECT value::{pg_type} FROM jsonb_array_elements_text({placeholder}::jsonb)")
         }
+    }
+}
+
+/// The JSON array stored in `column` without the elements of the JSON array
+/// bind `placeholder`, as JSON text.
+#[must_use]
+pub fn json_list_without(column: &str, placeholder: &str, dialect: DbDialect) -> String {
+    match dialect {
+        DbDialect::Sqlite => format!(
+            "(SELECT coalesce(json_group_array(e.value), '[]') FROM json_each({column}) e \
+             WHERE e.value NOT IN (SELECT value FROM json_each({placeholder})))"
+        ),
+        DbDialect::Postgres => format!(
+            "coalesce((SELECT json_agg(e.value) FROM jsonb_array_elements_text({column}::jsonb) AS e(value) \
+             WHERE e.value NOT IN (SELECT value FROM jsonb_array_elements_text({placeholder}::jsonb))), '[]'::json)"
+        ),
+    }
+}
+
+/// Whether the JSON array stored in `column` shares an element with the JSON
+/// array bind `placeholder`.
+#[must_use]
+pub fn json_list_has(column: &str, placeholder: &str, dialect: DbDialect) -> String {
+    match dialect {
+        DbDialect::Sqlite => format!(
+            "EXISTS (SELECT 1 FROM json_each({column}) e \
+             WHERE e.value IN (SELECT value FROM json_each({placeholder})))"
+        ),
+        DbDialect::Postgres => format!(
+            "EXISTS (SELECT 1 FROM jsonb_array_elements_text({column}::jsonb) AS e(value) \
+             WHERE e.value IN (SELECT value FROM jsonb_array_elements_text({placeholder}::jsonb)))"
+        ),
     }
 }
 
