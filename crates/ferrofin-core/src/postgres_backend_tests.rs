@@ -866,6 +866,55 @@ async fn exercise_rekey(db: &Database) {
     assert_eq!(list, vec![to.to_string()], "one entry, no duplicate");
 }
 
+/// A saved item row is written and read back on either backend.
+async fn exercise_save_item(db: &Database) -> (Option<String>, Option<String>) {
+    use ferrofin_db::entities::base_items::BaseItemEntity;
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_model::data::BaseItemKind;
+    use ferrofin_traits::persistence::ItemPersistenceService as _;
+
+    use crate::item_persistence_service::FerrofinItemPersistenceService;
+    use crate::item_type_lookup::stored_type_name;
+
+    let id = uuid::Uuid::from_u128(0xB000);
+    let service = FerrofinItemPersistenceService::new(db.clone());
+    let item = BaseItemEntity {
+        id: guid_to_db(id),
+        type_: stored_type_name(BaseItemKind::Movie)
+            .unwrap_or_default()
+            .to_owned(),
+        name: Some("Saved Item".to_owned()),
+        ..BaseItemEntity::default()
+    };
+    service.save_items(&[item]).await.expect("save");
+
+    let mut connection = db.acquire().await.expect("acquire");
+    let mut select = Sql::new(r#"SELECT "Name", "Type" FROM "BaseItems" WHERE "Id" = ?"#);
+    select.bind(Value::Text(guid_to_db(id)));
+    let rows = connection.fetch_all(&select).await.expect("read");
+    assert_eq!(rows.len(), 1, "the row was saved");
+    (
+        rows[0].text("Name").map(str::to_owned),
+        rows[0].text("Type").map(str::to_owned),
+    )
+}
+
+#[tokio::test]
+async fn save_item_upserts_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let expected = exercise_save_item(&sqlite).await;
+    assert_eq!(expected.0.as_deref(), Some("Saved Item"));
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let actual = exercise_save_item(&test.db).await;
+    test.cleanup().await;
+    assert_eq!(expected, actual);
+}
+
 /// The permissions in `Data` are imported once into the tables, on either
 /// backend.
 async fn exercise_import_playlist(db: &Database) -> (Option<String>, bool, i64) {

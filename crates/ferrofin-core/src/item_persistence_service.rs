@@ -2484,7 +2484,7 @@ impl FerrofinItemPersistenceService {
         sql: &'static str,
         scan: bool,
     ) -> Result<(), ServiceError> {
-        let mut query = sqlx::query(sql);
+        let mut statement = Sql::new(sql);
         for (name, value) in written_columns(item) {
             let value = match (name, value) {
                 ("Path", Column::Text(Some(path))) => {
@@ -2492,24 +2492,35 @@ impl FerrofinItemPersistenceService {
                 }
                 (_, value) => value,
             };
-            query = match value {
-                Column::Text(v) => query.bind(v),
-                Column::Int(v) => query.bind(v),
-                Column::Real(v) => query.bind(v),
-                Column::Bool(v) => query.bind(v),
+            match value {
+                Column::Text(Some(value)) => statement.bind(Value::Text(value)),
+                Column::Text(None) => statement.bind_typed(Value::Null, "text"),
+                Column::Int(Some(value)) => statement.bind(Value::Integer(value)),
+                Column::Int(None) => statement.bind_typed(Value::Null, "bigint"),
+                Column::Real(Some(value)) => statement.bind(Value::Real(value)),
+                Column::Real(None) => statement.bind_typed(Value::Null, "double precision"),
+                Column::Bool(value) => statement.bind(Value::Integer(i64::from(value))),
             };
         }
-        query = query.bind(datetime_to_db(chrono::Utc::now()));
+        statement.bind(Value::Text(datetime_to_db(chrono::Utc::now())));
         if scan {
-            query = query.bind(crate::item_data::date_modified_follows_save(item));
+            statement.bind(Value::Integer(i64::from(
+                crate::item_data::date_modified_follows_save(item),
+            )));
         }
         let playlist = Uuid::parse_str(&item.id).ok().filter(|_| {
             crate::item_type_lookup::kind_from_type_name(&item.type_)
                 == Some(BaseItemKind::Playlist)
         });
         if let Some(playlist) = playlist {
-            let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-            query.execute(&mut *tx).await.map_err(db_err)?;
+            let mut tx = self
+                .db
+                .begin()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            tx.execute(&statement)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
             if scan {
                 // `PlaylistResolver`'s playlist is saved with its owner and
                 // open access, so a scanned one is never without the row
@@ -2518,9 +2529,19 @@ impl FerrofinItemPersistenceService {
                 crate::item_data::import_playlist_meta_if_missing_in(&mut tx, playlist).await?;
             }
             crate::item_data::sync_saved_playlist_in(&mut tx, playlist).await?;
-            tx.commit().await.map_err(db_err)?;
+            tx.commit()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
         } else {
-            query.execute(self.db.writer()).await.map_err(db_err)?;
+            let mut connection = self
+                .db
+                .acquire_writer()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            connection
+                .execute(&statement)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
         }
         note_written(
             &self.db,
