@@ -269,6 +269,25 @@ These are proposals for the owner to accept or reject, not settled choices.
 
 - **Backend as an enum, not `sqlx::Any`.** `DbPool { Sqlite(SqlitePool), Postgres(PgPool) }`
   keeps the types honest; `Any` loses type information. This extends `pr1`.
+- **The provider seam follows Jellyfin's, without its DI machinery.** Upstream
+  has `IJellyfinDatabaseProvider` with one implementation,
+  `SqliteDatabaseProvider`, and keeps everything SQLite-specific inside the
+  provider project (`PragmaConnectionInterceptor`, `Migrations`,
+  `ValueConverters`, `DoNotUseReturningClauseConvention`); application code
+  names `JellyfinDbContext`, never a provider type. Ferrofin keeps that split:
+  `ferrofin-db` is the provider, `DatabaseBackend`/`DbDialect` is the seam, and
+  application code will name a neutral `DbConnection`/`DbTransaction`, never
+  `SqliteConnection`. An enum over two variants, not a trait hierarchy:
+  Ferrofin prefers plain values and free functions, and the set is closed (no
+  runtime plugin loading).
+- **EF translates LINQ; Ferrofin translates SQL.** Because there is no ORM, the
+  query translation EF did for free is explicit: one SQLite-spelled statement
+  per site plus [`ferrofin_db::dialect`] fragments, with every ported site
+  tested on both backends.
+- **Typed binds.** A neutral bind of NULL must carry the target PostgreSQL
+  type: PostgreSQL fixes a parameter's type at parse time, so `None::<i64>`
+  bound to a text column is an error. The executor carries the type with the
+  value (the copy tool already does this with `NULL::type`).
 - **The PostgreSQL schema is derived, not hand-written.** A translator reads the
   final SQLite schema and emits PostgreSQL DDL; a golden test pins the output
   and the translator version. One source of truth, so a new Jellyfin migration
