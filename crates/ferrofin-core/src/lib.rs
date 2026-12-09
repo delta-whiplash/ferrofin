@@ -240,6 +240,8 @@ mod playback_sessions_repository;
 pub mod plugin_config_adoption;
 pub mod plugin_manager;
 pub mod plugin_offered_item_repository;
+#[cfg(test)]
+mod postgres_backend_tests;
 mod query_restrictions;
 pub mod quick_connect_manager;
 use ferrofin_providers::refresh_plan;
