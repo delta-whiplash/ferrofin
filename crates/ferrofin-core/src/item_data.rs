@@ -35,7 +35,10 @@
 //! byte-for-byte, so they survive Ferrofin's writes.
 
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
+use ferrofin_db::executor::DbExec;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::transfer::Value as DbValue;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::error::ServiceError;
 use serde::{Deserialize, Serialize};
@@ -686,20 +689,22 @@ pub async fn sync_container_data(db: &Database, container: Uuid) -> Result<(), S
 /// own sync, where it would leave `Data` disagreeing with the tables (see the
 /// module doc for why the copy must stay exact).
 pub(crate) async fn sync_container_data_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     container: Uuid,
 ) -> Result<(), ServiceError> {
     let [playlist_type, _] = container_type_names();
     let container_db = guid_to_db(container);
-    let Some((type_, data)): Option<(String, Option<String>)> =
-        sqlx::query_as(r#"SELECT "Type", "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
-            .bind(&container_db)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(db_err)?
-    else {
+    let mut read = Sql::new(r#"SELECT "Type", "Data" FROM "BaseItems" WHERE "Id" = ?1"#);
+    read.bind(DbValue::Text(container_db.clone()));
+    let stored = conn
+        .fetch_all(&read)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let Some(row) = stored.first() else {
         return Ok(());
     };
+    let type_ = row.text("Type").unwrap_or_default().to_owned();
+    let data = row.text("Data").map(str::to_owned);
     if !container_type_names().contains(&type_.as_str()) {
         return Ok(());
     }
@@ -717,12 +722,12 @@ pub(crate) async fn sync_container_data_in(
         sync_playlist_meta(conn, &container_db, &mut map).await?;
     }
 
-    sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
-        .bind(&container_db)
-        .bind(data_to_string(&map)?)
-        .execute(&mut *conn)
+    let mut update = Sql::new(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#);
+    update.bind(DbValue::Text(container_db));
+    update.bind(DbValue::Text(data_to_string(&map)?));
+    conn.execute(&update)
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 
@@ -735,16 +740,17 @@ pub(crate) async fn sync_container_data_in(
 /// its permissions (visibility reads them there), so it keeps what the save
 /// wrote.
 pub(crate) async fn sync_saved_playlist_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     playlist: Uuid,
 ) -> Result<(), ServiceError> {
-    let has_row: Option<i64> =
-        sqlx::query_scalar(r#"SELECT 1 FROM "FerrofinPlaylists" WHERE "PlaylistId" = ?1"#)
-            .bind(guid_to_db(playlist))
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(db_err)?;
-    if has_row.is_none() {
+    let mut read =
+        Sql::new(r#"SELECT 1 AS "Present" FROM "FerrofinPlaylists" WHERE "PlaylistId" = ?1"#);
+    read.bind(DbValue::Text(guid_to_db(playlist)));
+    let rows = conn
+        .fetch_all(&read)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    if rows.is_empty() {
         return Ok(());
     }
     sync_container_data_in(conn, playlist).await
@@ -1104,35 +1110,44 @@ pub(crate) async fn merge_playlist_shares_in(
 /// Folds a playlist's owner / open-access / shares permission rows into its
 /// parsed `Data` object (the `OwnerUserId` / `OpenAccess` / `Shares` keys).
 async fn sync_playlist_meta(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     container_db: &str,
     map: &mut Map<String, Value>,
 ) -> Result<(), ServiceError> {
-    let meta: Option<(Option<String>, bool)> = sqlx::query_as(
+    let mut read = Sql::new(
         r#"SELECT "OwnerUserId", "OpenAccess" FROM "FerrofinPlaylists" WHERE "PlaylistId" = ?1"#,
-    )
-    .bind(container_db)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(db_err)?;
-    if let Some((owner, open_access)) = meta {
-        if let Some(owner_id) = owner.as_deref().and_then(|o| Uuid::parse_str(o).ok()) {
+    );
+    read.bind(DbValue::Text(container_db.to_owned()));
+    if let Some(row) = conn
+        .fetch_all(&read)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .first()
+    {
+        let owner = row.text("OwnerUserId");
+        let open_access = row.integer("OpenAccess").is_some_and(|value| value != 0);
+        if let Some(owner_id) = owner.and_then(|o| Uuid::parse_str(o).ok()) {
             map.insert("OwnerUserId".to_owned(), Value::String(json_guid(owner_id)));
         }
         map.insert("OpenAccess".to_owned(), Value::Bool(open_access));
     }
-    let shares: Vec<(String, bool)> = sqlx::query_as(
+    // By `UserId`, not `rowid`: PostgreSQL has no rowid, and a share is
+    // (user, can-edit), so a stable key keeps both backends identical. Pending
+    // the owner's review (docs/investigations/postgres-ha-distributed.md).
+    let mut read = Sql::new(
         r#"SELECT "UserId", "CanEdit" FROM "FerrofinPlaylistShares"
-           WHERE "PlaylistId" = ?1 ORDER BY rowid"#,
-    )
-    .bind(container_db)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(db_err)?;
-    let shares: Vec<ShareJson> = shares
-        .into_iter()
-        .filter_map(|(user, can_edit)| {
-            Uuid::parse_str(&user).ok().map(|u| ShareJson {
+           WHERE "PlaylistId" = ?1 ORDER BY "UserId""#,
+    );
+    read.bind(DbValue::Text(container_db.to_owned()));
+    let shares: Vec<ShareJson> = conn
+        .fetch_all(&read)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .iter()
+        .filter_map(|row| {
+            let user = row.text("UserId")?;
+            let can_edit = row.integer("CanEdit").is_some_and(|value| value != 0);
+            Uuid::parse_str(user).ok().map(|u| ShareJson {
                 user_id: json_guid(u),
                 can_edit,
             })

@@ -866,6 +866,86 @@ async fn exercise_rekey(db: &Database) {
     assert_eq!(list, vec![to.to_string()], "one entry, no duplicate");
 }
 
+/// The playlist's `Data` is re-derived from the permission tables, with the
+/// shares in a stable order on both backends.
+async fn exercise_sync_playlist(db: &Database) -> serde_json::Value {
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_model::data::BaseItemKind;
+
+    use crate::item_data::sync_container_data_in;
+    use crate::item_type_lookup::stored_type_name;
+
+    let playlist = uuid::Uuid::from_u128(0x9000);
+    let first = uuid::Uuid::from_u128(0x9001);
+    let last = uuid::Uuid::from_u128(0x9002);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?"#);
+    clear.bind(Value::Text(guid_to_db(playlist)));
+    connection.execute(&clear).await.expect("clear");
+    // The playlist row, holding a stale copy of the keys.
+    let mut insert = Sql::new(
+        r#"INSERT INTO "BaseItems"
+           ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+            "IsSeries", "IsVirtualItem", "Type", "Data")
+           VALUES (?, 0, 0, 0, 0, 0, 0, 0, ?, ?)"#,
+    );
+    insert
+        .bind(Value::Text(guid_to_db(playlist)))
+        .bind(Value::Text(
+            stored_type_name(BaseItemKind::Playlist)
+                .unwrap_or_default()
+                .to_owned(),
+        ))
+        .bind(Value::Text(
+            r#"{"Shares":[{"UserId":"stale","CanEdit":false}]}"#.to_owned(),
+        ));
+    connection.execute(&insert).await.expect("playlist");
+    // Two shares, inserted in reverse order of their ids.
+    for (user, can_edit) in [(last, 1_i64), (first, 0_i64)] {
+        let mut insert = Sql::new(
+            r#"INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit")
+               VALUES (?, ?, ?)"#,
+        );
+        insert
+            .bind(Value::Text(guid_to_db(playlist)))
+            .bind(Value::Text(guid_to_db(user)))
+            .bind(Value::Integer(can_edit));
+        connection.execute(&insert).await.expect("share");
+    }
+    drop(connection);
+
+    let mut connection = db.acquire_writer().await.expect("writer");
+    sync_container_data_in(&mut connection, playlist)
+        .await
+        .expect("sync");
+    let mut select = Sql::new(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?"#);
+    select.bind(Value::Text(guid_to_db(playlist)));
+    let rows = connection.fetch_all(&select).await.expect("read");
+    serde_json::from_str(rows[0].text("Data").unwrap_or_default()).expect("json")
+}
+
+#[tokio::test]
+async fn playlist_data_syncs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let expected = exercise_sync_playlist(&sqlite).await;
+    let shares = expected["Shares"].as_array().expect("shares");
+    assert_eq!(shares.len(), 2);
+    let ids: Vec<&str> = shares
+        .iter()
+        .map(|share| share["UserId"].as_str().unwrap_or_default())
+        .collect();
+    assert!(ids[0] < ids[1], "stable order by UserId: {ids:?}");
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let actual = exercise_sync_playlist(&test.db).await;
+    test.cleanup().await;
+    assert_eq!(expected, actual);
+}
+
 /// Provider ids are replaced wholesale, blanks dropped, on either backend.
 async fn exercise_provider_ids(db: &Database) -> Vec<(String, String)> {
     use ferrofin_db::store::guid_to_db;
