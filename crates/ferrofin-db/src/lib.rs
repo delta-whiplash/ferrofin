@@ -12,6 +12,7 @@
 pub mod art;
 pub mod backend;
 pub mod database;
+pub mod dialect;
 pub mod entities;
 pub mod enums;
 pub mod error;
