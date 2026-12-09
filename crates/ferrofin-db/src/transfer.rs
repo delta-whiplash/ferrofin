@@ -286,3 +286,136 @@ fn read_postgres(
         other => return Err(TransferError::StorageClass(other.to_owned())),
     })
 }
+
+/// The `sqlite_sequence` high-water marks (table -> last id), empty when the
+/// database has no `AUTOINCREMENT` table.
+///
+/// # Errors
+/// Propagates a sqlx error from the query.
+pub async fn sqlite_sequences(
+    pool: &SqlitePool,
+) -> Result<std::collections::BTreeMap<String, i64>, sqlx::Error> {
+    let exists: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'",
+    )
+    .fetch_one(pool)
+    .await?;
+    if exists == 0 {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let rows: Vec<(String, i64)> =
+        sqlx::query_as("SELECT name, seq FROM sqlite_sequence ORDER BY name")
+            .fetch_all(pool)
+            .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Sets every PostgreSQL identity sequence to the larger of the SQLite
+/// high-water mark for its table and the column's maximum, so a later insert
+/// never reuses an id SQLite had already handed out (PG-17).
+///
+/// # Errors
+/// Propagates a sqlx error from the statements.
+pub async fn set_postgres_sequences(
+    conn: &mut PgConnection,
+    schema: &crate::pg_schema::Schema,
+    high_water: &std::collections::BTreeMap<String, i64>,
+) -> Result<(), sqlx::Error> {
+    for (table, shape) in &schema.tables {
+        for (name, column) in &shape.columns {
+            if !column.identity {
+                continue;
+            }
+            // `setval` rejects 0: an empty table whose high-water mark is 0 is
+            // `setval(1, is_called => false)`, whose next value is 1.
+            let statement = format!(
+                "WITH m AS (SELECT max(\"{name}\") AS v FROM \"{table}\"), \
+                      s AS (SELECT GREATEST(COALESCE((SELECT v FROM m), 0), COALESCE($3::bigint, 0)) AS v) \
+                 SELECT setval( \
+                   pg_get_serial_sequence($1, $2)::regclass, \
+                   GREATEST((SELECT v FROM s), 1), \
+                   (SELECT v FROM s) > 0)"
+            );
+            sqlx::query(AssertSqlSafe(statement))
+                .bind(format!("\"{table}\""))
+                .bind(name)
+                .bind(high_water.get(table).copied())
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// The `last_value` of every PostgreSQL identity sequence (table -> value),
+/// the carrier a round trip reads back (PG-17).
+///
+/// # Errors
+/// Propagates a sqlx error from the queries.
+pub async fn postgres_sequences(
+    conn: &mut PgConnection,
+    schema: &crate::pg_schema::Schema,
+) -> Result<std::collections::BTreeMap<String, i64>, sqlx::Error> {
+    let mut out = std::collections::BTreeMap::new();
+    for (table, shape) in &schema.tables {
+        for (name, column) in &shape.columns {
+            if !column.identity {
+                continue;
+            }
+            let sequence: Option<String> =
+                sqlx::query_scalar("SELECT pg_get_serial_sequence($1, $2)")
+                    .bind(format!("\"{table}\""))
+                    .bind(name)
+                    .fetch_one(&mut *conn)
+                    .await?;
+            let Some(sequence) = sequence else {
+                continue;
+            };
+            // `is_called = false` means the next value is `last_value` itself,
+            // so the high-water mark it carries is one less (0 for setval(1, false)).
+            let last: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT (CASE WHEN is_called THEN last_value ELSE last_value - 1 END)::bigint \
+                 FROM {sequence}"
+            )))
+            .fetch_one(&mut *conn)
+            .await?;
+            out.insert(table.clone(), last);
+        }
+    }
+    Ok(out)
+}
+
+/// Writes `sqlite_sequence` high-water marks back, updating an existing row and
+/// inserting a missing one (PG-17).
+///
+/// # Errors
+/// Propagates a sqlx error from the statements.
+pub async fn restore_sqlite_sequences(
+    pool: &SqlitePool,
+    sequences: &std::collections::BTreeMap<String, i64>,
+) -> Result<(), sqlx::Error> {
+    let exists: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'",
+    )
+    .fetch_one(pool)
+    .await?;
+    if exists == 0 {
+        return Ok(());
+    }
+    for (table, seq) in sequences {
+        let updated = sqlx::query("UPDATE sqlite_sequence SET seq = ? WHERE name = ?")
+            .bind(seq)
+            .bind(table)
+            .execute(pool)
+            .await?
+            .rows_affected();
+        if updated == 0 {
+            sqlx::query("INSERT INTO sqlite_sequence(name, seq) VALUES (?, ?)")
+                .bind(table)
+                .bind(seq)
+                .execute(pool)
+                .await?;
+        }
+    }
+    Ok(())
+}

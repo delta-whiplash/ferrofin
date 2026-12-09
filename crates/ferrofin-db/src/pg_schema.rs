@@ -430,10 +430,10 @@ pub async fn read_sqlite(pool: &SqlitePool) -> Result<Schema, sqlx::Error> {
     Ok(schema)
 }
 
-/// The PostgreSQL DDL for `schema`, one statement per element: tables first,
-/// then their foreign keys, then the indexes.
+/// The `CREATE TABLE` statements for `schema`, without foreign keys or indexes,
+/// so rows can be copied before constraints exist.
 #[must_use]
-pub fn translate(schema: &Schema) -> Vec<String> {
+pub fn translate_tables(schema: &Schema) -> Vec<String> {
     let mut statements = Vec::new();
     for (name, table) in &schema.tables {
         let mut lines = Vec::new();
@@ -468,6 +468,13 @@ pub fn translate(schema: &Schema) -> Vec<String> {
             lines.join(",\n")
         ));
     }
+    statements
+}
+
+/// The `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY` statements for `schema`.
+#[must_use]
+pub fn translate_foreign_keys(schema: &Schema) -> Vec<String> {
+    let mut statements = Vec::new();
     for (name, table) in &schema.tables {
         for fk in &table.foreign_keys {
             let mut statement = format!(
@@ -484,6 +491,13 @@ pub fn translate(schema: &Schema) -> Vec<String> {
             statements.push(statement);
         }
     }
+    statements
+}
+
+/// The `CREATE INDEX` statements for `schema`.
+#[must_use]
+pub fn translate_indexes(schema: &Schema) -> Vec<String> {
+    let mut statements = Vec::new();
     for (name, index) in &schema.indexes {
         let unique = if index.unique { "UNIQUE " } else { "" };
         statements.push(format!(
@@ -491,6 +505,16 @@ pub fn translate(schema: &Schema) -> Vec<String> {
             index.table, index.definition
         ));
     }
+    statements
+}
+
+/// The complete PostgreSQL DDL for `schema`: tables, then foreign keys, then
+/// indexes. The conformance test pins this string.
+#[must_use]
+pub fn translate(schema: &Schema) -> Vec<String> {
+    let mut statements = translate_tables(schema);
+    statements.extend(translate_foreign_keys(schema));
+    statements.extend(translate_indexes(schema));
     statements
 }
 

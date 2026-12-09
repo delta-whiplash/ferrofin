@@ -9,15 +9,19 @@
 //! no live database is ever committed.
 //!
 //! The second test also needs `FERROFIN_TEST_DATABASE_URL` (a disposable
-//! PostgreSQL) and a superuser role, because it sets
-//! `session_replication_role` while copying.
+//! PostgreSQL). It copies like a production tool would: tables first, rows,
+//! sequences, then foreign keys and indexes, so no elevated role is needed.
 
 use std::collections::BTreeMap;
 
 use ferrofin_db::Database;
-use ferrofin_db::pg_schema::{read_sqlite, translate};
+use ferrofin_db::pg_schema::{
+    read_sqlite, translate_foreign_keys, translate_indexes, translate_tables,
+};
 use ferrofin_db::transfer::{
-    Value, copy_table_to_postgres, copy_table_to_sqlite, sqlite_row_values, table_digest,
+    Value, copy_table_to_postgres, copy_table_to_sqlite, postgres_sequences,
+    restore_sqlite_sequences, set_postgres_sequences, sqlite_row_values, sqlite_sequences,
+    table_digest,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, SqlitePool};
@@ -131,20 +135,14 @@ async fn a_real_database_round_trips_through_postgres() {
     let mut conn = PgConnection::connect(&url).await.expect("connect postgres");
     let schema = format!("live_{}", std::process::id());
     fresh_schema(&mut conn, &schema).await;
-    for statement in translate(&model) {
+    for statement in translate_tables(&model) {
         sqlx::query(AssertSqlSafe(statement))
             .execute(&mut conn)
             .await
             .unwrap_or_else(|error| panic!("{error}"));
     }
-
-    // The DDL carries foreign keys; a copy into an empty schema inserts in
-    // arbitrary table order, so the triggers are bypassed for the copy. This is
-    // a test-only privilege.
-    sqlx::query("SET session_replication_role = replica")
-        .execute(&mut conn)
-        .await
-        .expect("session_replication_role (superuser)");
+    // Tables exist without foreign keys, so rows copy in any order, with no
+    // elevated role.
     for (table, shape) in &model.tables {
         let columns: Vec<(&str, &str)> = shape
             .columns
@@ -155,10 +153,19 @@ async fn a_real_database_round_trips_through_postgres() {
             .await
             .unwrap_or_else(|error| panic!("{table}: {error}"));
     }
-    sqlx::query("SET session_replication_role = origin")
-        .execute(&mut conn)
+    let source_sequences = sqlite_sequences(db.pool()).await.expect("source sequences");
+    set_postgres_sequences(&mut conn, &model, &source_sequences)
         .await
-        .ok();
+        .expect("set sequences");
+    for statement in translate_foreign_keys(&model)
+        .into_iter()
+        .chain(translate_indexes(&model))
+    {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut conn)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
 
     // The destination is the same migrated database with every row deleted, so
     // its schema (including Jellyfin's extra tables) is exactly the source's.
@@ -210,39 +217,22 @@ async fn a_real_database_round_trips_through_postgres() {
     );
 
     // sqlite_sequence holds a high-water mark that can exceed max(id) after
-    // deletes; restore the source's marks and compare (PG-17).
-    let sequences: BTreeMap<String, i64> =
-        sqlx::query_as("SELECT name, seq FROM sqlite_sequence ORDER BY name")
-            .fetch_all(db.pool())
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-    for (name, seq) in &sequences {
-        let updated = sqlx::query("UPDATE sqlite_sequence SET seq = ? WHERE name = ?")
-            .bind(seq)
-            .bind(name)
-            .execute(&dest)
-            .await
-            .expect("update sequence")
-            .rows_affected();
-        if updated == 0 {
-            sqlx::query("INSERT INTO sqlite_sequence(name, seq) VALUES (?, ?)")
-                .bind(name)
-                .bind(seq)
-                .execute(&dest)
-                .await
-                .expect("insert sequence");
-        }
-    }
-    let dest_sequences: BTreeMap<String, i64> =
-        sqlx::query_as("SELECT name, seq FROM sqlite_sequence ORDER BY name")
-            .fetch_all(&dest)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-    assert_eq!(sequences, dest_sequences, "sqlite_sequence differs");
+    // deletes. It travelled through the PostgreSQL sequences (PG-17); read it
+    // back there and restore only the tables the source had.
+    let carried: BTreeMap<String, i64> = postgres_sequences(&mut conn, &model)
+        .await
+        .expect("read back sequences")
+        .into_iter()
+        .filter(|(table, _)| source_sequences.contains_key(table))
+        .collect();
+    restore_sqlite_sequences(&dest, &carried)
+        .await
+        .expect("restore sequences");
+    assert_eq!(
+        source_sequences,
+        sqlite_sequences(&dest).await.expect("dest sequences"),
+        "sqlite_sequence differs"
+    );
 
     sqlx::query(AssertSqlSafe(format!("DROP SCHEMA \"{schema}\" CASCADE")))
         .execute(&mut conn)
