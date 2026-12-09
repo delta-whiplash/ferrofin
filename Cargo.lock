@@ -1546,6 +1546,7 @@ dependencies = [
 name = "ferrofin-db"
 version = "0.4.1"
 dependencies = [
+ "async-trait",
  "chrono",
  "ferrofin-model",
  "ferrofin-util",
