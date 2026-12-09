@@ -488,6 +488,10 @@ pub fn translate_foreign_keys(schema: &Schema) -> Vec<String> {
             if !fk.on_delete.eq_ignore_ascii_case("NO ACTION") {
                 let _ = write!(statement, " ON DELETE {}", fk.on_delete);
             }
+            // Immediate by default, deferred on demand: the re-key moves rows
+            // between the two sides of a key inside one transaction, as
+            // SQLite's `PRAGMA defer_foreign_keys` allows.
+            statement.push_str(" DEFERRABLE INITIALLY IMMEDIATE");
             statements.push(statement);
         }
     }

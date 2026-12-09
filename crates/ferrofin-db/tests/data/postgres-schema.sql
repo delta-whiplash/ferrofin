@@ -683,77 +683,77 @@ CREATE TABLE "Users" (
     PRIMARY KEY ("Id")
 );
 
-ALTER TABLE "AccessSchedules" ADD CONSTRAINT "AccessSchedules_UserId_fkey" FOREIGN KEY ("UserId") REFERENCES "Users" ("Id") ON DELETE CASCADE;
+ALTER TABLE "AccessSchedules" ADD CONSTRAINT "AccessSchedules_UserId_fkey" FOREIGN KEY ("UserId") REFERENCES "Users" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "AncestorIds" ADD CONSTRAINT "AncestorIds_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE;
+ALTER TABLE "AncestorIds" ADD CONSTRAINT "AncestorIds_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "AncestorIds" ADD CONSTRAINT "AncestorIds_ParentItemId_fkey" FOREIGN KEY ("ParentItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE;
+ALTER TABLE "AncestorIds" ADD CONSTRAINT "AncestorIds_ParentItemId_fkey" FOREIGN KEY ("ParentItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "AttachmentStreamInfos" ADD CONSTRAINT "AttachmentStreamInfos_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE;
+ALTER TABLE "AttachmentStreamInfos" ADD CONSTRAINT "AttachmentStreamInfos_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "BaseItemImageInfos" ADD CONSTRAINT "BaseItemImageInfos_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE;
+ALTER TABLE "BaseItemImageInfos" ADD CONSTRAINT "BaseItemImageInfos_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "BaseItemMetadataFields" ADD CONSTRAINT "BaseItemMetadataFields_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE;
+ALTER TABLE "BaseItemMetadataFields" ADD CONSTRAINT "BaseItemMetadataFields_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "BaseItemProviders" ADD CONSTRAINT "BaseItemProviders_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE;
+ALTER TABLE "BaseItemProviders" ADD CONSTRAINT "BaseItemProviders_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "BaseItemTrailerTypes" ADD CONSTRAINT "BaseItemTrailerTypes_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE;
+ALTER TABLE "BaseItemTrailerTypes" ADD CONSTRAINT "BaseItemTrailerTypes_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "BaseItems" ADD CONSTRAINT "BaseItems_OwnerId_fkey" FOREIGN KEY ("OwnerId") REFERENCES "BaseItems" ("Id");
+ALTER TABLE "BaseItems" ADD CONSTRAINT "BaseItems_OwnerId_fkey" FOREIGN KEY ("OwnerId") REFERENCES "BaseItems" ("Id") DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "BaseItems" ADD CONSTRAINT "BaseItems_ParentId_fkey" FOREIGN KEY ("ParentId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE;
+ALTER TABLE "BaseItems" ADD CONSTRAINT "BaseItems_ParentId_fkey" FOREIGN KEY ("ParentId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "Chapters" ADD CONSTRAINT "Chapters_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE;
+ALTER TABLE "Chapters" ADD CONSTRAINT "Chapters_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "Devices" ADD CONSTRAINT "Devices_UserId_fkey" FOREIGN KEY ("UserId") REFERENCES "Users" ("Id") ON DELETE CASCADE;
+ALTER TABLE "Devices" ADD CONSTRAINT "Devices_UserId_fkey" FOREIGN KEY ("UserId") REFERENCES "Users" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "DisplayPreferences" ADD CONSTRAINT "DisplayPreferences_UserId_fkey" FOREIGN KEY ("UserId") REFERENCES "Users" ("Id") ON DELETE CASCADE;
+ALTER TABLE "DisplayPreferences" ADD CONSTRAINT "DisplayPreferences_UserId_fkey" FOREIGN KEY ("UserId") REFERENCES "Users" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "FerrofinExternalIdentities" ADD CONSTRAINT "FerrofinExternalIdentities_UserId_fkey" FOREIGN KEY ("UserId") REFERENCES "Users" ("Id") ON DELETE CASCADE;
+ALTER TABLE "FerrofinExternalIdentities" ADD CONSTRAINT "FerrofinExternalIdentities_UserId_fkey" FOREIGN KEY ("UserId") REFERENCES "Users" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "FerrofinLiveTvPrograms" ADD CONSTRAINT "FerrofinLiveTvPrograms_ChannelId_fkey" FOREIGN KEY ("ChannelId") REFERENCES "FerrofinLiveTvChannels" ("Id") ON DELETE CASCADE;
+ALTER TABLE "FerrofinLiveTvPrograms" ADD CONSTRAINT "FerrofinLiveTvPrograms_ChannelId_fkey" FOREIGN KEY ("ChannelId") REFERENCES "FerrofinLiveTvChannels" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "FerrofinPendingChildMetadata" ADD CONSTRAINT "FerrofinPendingChildMetadata_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE;
+ALTER TABLE "FerrofinPendingChildMetadata" ADD CONSTRAINT "FerrofinPendingChildMetadata_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "FerrofinPlaylistShares" ADD CONSTRAINT "FerrofinPlaylistShares_PlaylistId_fkey" FOREIGN KEY ("PlaylistId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE;
+ALTER TABLE "FerrofinPlaylistShares" ADD CONSTRAINT "FerrofinPlaylistShares_PlaylistId_fkey" FOREIGN KEY ("PlaylistId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "FerrofinPlaylists" ADD CONSTRAINT "FerrofinPlaylists_PlaylistId_fkey" FOREIGN KEY ("PlaylistId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE;
+ALTER TABLE "FerrofinPlaylists" ADD CONSTRAINT "FerrofinPlaylists_PlaylistId_fkey" FOREIGN KEY ("PlaylistId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "FerrofinPluginOfferedItems" ADD CONSTRAINT "FerrofinPluginOfferedItems_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE;
+ALTER TABLE "FerrofinPluginOfferedItems" ADD CONSTRAINT "FerrofinPluginOfferedItems_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "FerrofinUserDataRetentionKeys" ADD CONSTRAINT "FerrofinUserDataRetentionKeys_SnapshotId_fkey" FOREIGN KEY ("SnapshotId") REFERENCES "FerrofinUserDataRetentionSnapshots" ("SnapshotId") ON DELETE CASCADE;
+ALTER TABLE "FerrofinUserDataRetentionKeys" ADD CONSTRAINT "FerrofinUserDataRetentionKeys_SnapshotId_fkey" FOREIGN KEY ("SnapshotId") REFERENCES "FerrofinUserDataRetentionSnapshots" ("SnapshotId") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "FerrofinUserDataRetentionSnapshots" ADD CONSTRAINT "FerrofinUserDataRetentionSnapshots_UserId_fkey" FOREIGN KEY ("UserId") REFERENCES "Users" ("Id") ON DELETE CASCADE;
+ALTER TABLE "FerrofinUserDataRetentionSnapshots" ADD CONSTRAINT "FerrofinUserDataRetentionSnapshots_UserId_fkey" FOREIGN KEY ("UserId") REFERENCES "Users" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "HomeSection" ADD CONSTRAINT "HomeSection_DisplayPreferencesId_fkey" FOREIGN KEY ("DisplayPreferencesId") REFERENCES "DisplayPreferences" ("Id") ON DELETE CASCADE;
+ALTER TABLE "HomeSection" ADD CONSTRAINT "HomeSection_DisplayPreferencesId_fkey" FOREIGN KEY ("DisplayPreferencesId") REFERENCES "DisplayPreferences" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "ImageInfos" ADD CONSTRAINT "ImageInfos_UserId_fkey" FOREIGN KEY ("UserId") REFERENCES "Users" ("Id") ON DELETE CASCADE;
+ALTER TABLE "ImageInfos" ADD CONSTRAINT "ImageInfos_UserId_fkey" FOREIGN KEY ("UserId") REFERENCES "Users" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "ItemDisplayPreferences" ADD CONSTRAINT "ItemDisplayPreferences_UserId_fkey" FOREIGN KEY ("UserId") REFERENCES "Users" ("Id") ON DELETE CASCADE;
+ALTER TABLE "ItemDisplayPreferences" ADD CONSTRAINT "ItemDisplayPreferences_UserId_fkey" FOREIGN KEY ("UserId") REFERENCES "Users" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "ItemValuesMap" ADD CONSTRAINT "ItemValuesMap_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE;
+ALTER TABLE "ItemValuesMap" ADD CONSTRAINT "ItemValuesMap_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "ItemValuesMap" ADD CONSTRAINT "ItemValuesMap_ItemValueId_fkey" FOREIGN KEY ("ItemValueId") REFERENCES "ItemValues" ("ItemValueId") ON DELETE CASCADE;
+ALTER TABLE "ItemValuesMap" ADD CONSTRAINT "ItemValuesMap_ItemValueId_fkey" FOREIGN KEY ("ItemValueId") REFERENCES "ItemValues" ("ItemValueId") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "KeyframeData" ADD CONSTRAINT "KeyframeData_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE;
+ALTER TABLE "KeyframeData" ADD CONSTRAINT "KeyframeData_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "LinkedChildren" ADD CONSTRAINT "LinkedChildren_ChildId_fkey" FOREIGN KEY ("ChildId") REFERENCES "BaseItems" ("Id");
+ALTER TABLE "LinkedChildren" ADD CONSTRAINT "LinkedChildren_ChildId_fkey" FOREIGN KEY ("ChildId") REFERENCES "BaseItems" ("Id") DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "LinkedChildren" ADD CONSTRAINT "LinkedChildren_ParentId_fkey" FOREIGN KEY ("ParentId") REFERENCES "BaseItems" ("Id");
+ALTER TABLE "LinkedChildren" ADD CONSTRAINT "LinkedChildren_ParentId_fkey" FOREIGN KEY ("ParentId") REFERENCES "BaseItems" ("Id") DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "MediaStreamInfos" ADD CONSTRAINT "MediaStreamInfos_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE;
+ALTER TABLE "MediaStreamInfos" ADD CONSTRAINT "MediaStreamInfos_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "PeopleBaseItemMap" ADD CONSTRAINT "PeopleBaseItemMap_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE;
+ALTER TABLE "PeopleBaseItemMap" ADD CONSTRAINT "PeopleBaseItemMap_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "PeopleBaseItemMap" ADD CONSTRAINT "PeopleBaseItemMap_PeopleId_fkey" FOREIGN KEY ("PeopleId") REFERENCES "Peoples" ("Id") ON DELETE CASCADE;
+ALTER TABLE "PeopleBaseItemMap" ADD CONSTRAINT "PeopleBaseItemMap_PeopleId_fkey" FOREIGN KEY ("PeopleId") REFERENCES "Peoples" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "Permissions" ADD CONSTRAINT "Permissions_UserId_fkey" FOREIGN KEY ("UserId") REFERENCES "Users" ("Id") ON DELETE CASCADE;
+ALTER TABLE "Permissions" ADD CONSTRAINT "Permissions_UserId_fkey" FOREIGN KEY ("UserId") REFERENCES "Users" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "Preferences" ADD CONSTRAINT "Preferences_UserId_fkey" FOREIGN KEY ("UserId") REFERENCES "Users" ("Id") ON DELETE CASCADE;
+ALTER TABLE "Preferences" ADD CONSTRAINT "Preferences_UserId_fkey" FOREIGN KEY ("UserId") REFERENCES "Users" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "UserData" ADD CONSTRAINT "UserData_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE;
+ALTER TABLE "UserData" ADD CONSTRAINT "UserData_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
-ALTER TABLE "UserData" ADD CONSTRAINT "UserData_UserId_fkey" FOREIGN KEY ("UserId") REFERENCES "Users" ("Id") ON DELETE CASCADE;
+ALTER TABLE "UserData" ADD CONSTRAINT "UserData_UserId_fkey" FOREIGN KEY ("UserId") REFERENCES "Users" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
 CREATE INDEX "FerrofinIX_BaseItemImageInfos_ItemId_ImageType" ON "BaseItemImageInfos" ("ItemId", "ImageType");
 
