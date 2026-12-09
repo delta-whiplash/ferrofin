@@ -866,6 +866,78 @@ async fn exercise_rekey(db: &Database) {
     assert_eq!(list, vec![to.to_string()], "one entry, no duplicate");
 }
 
+/// Provider ids are replaced wholesale, blanks dropped, on either backend.
+async fn exercise_provider_ids(db: &Database) -> Vec<(String, String)> {
+    use ferrofin_db::store::guid_to_db;
+
+    use crate::item_persistence_service::write_provider_ids;
+
+    let item = uuid::Uuid::from_u128(0x8000);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?"#);
+    clear.bind(Value::Text(guid_to_db(item)));
+    connection.execute(&clear).await.expect("clear");
+    let mut insert = Sql::new(
+        r#"INSERT INTO "BaseItems"
+           ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+            "IsSeries", "IsVirtualItem", "Type")
+           VALUES (?, 0, 0, 0, 0, 0, 0, 0, 'Movie')"#,
+    );
+    insert.bind(Value::Text(guid_to_db(item)));
+    connection.execute(&insert).await.expect("item");
+
+    let ids = vec![
+        ("Tmdb".to_owned(), "42".to_owned()),
+        (" ".to_owned(), "x".to_owned()),
+        ("Imdb".to_owned(), " ".to_owned()),
+    ];
+    write_provider_ids(&mut connection, item, &ids)
+        .await
+        .expect("first");
+    // A second call replaces the first set.
+    write_provider_ids(
+        &mut connection,
+        item,
+        &[("Tmdb".to_owned(), "43".to_owned())],
+    )
+    .await
+    .expect("second");
+
+    let mut select = Sql::new(
+        r#"SELECT "ProviderId", "ProviderValue" FROM "BaseItemProviders"
+           WHERE "ItemId" = ? ORDER BY "ProviderId""#,
+    );
+    select.bind(Value::Text(guid_to_db(item)));
+    connection
+        .fetch_all(&select)
+        .await
+        .expect("read")
+        .iter()
+        .map(|row| {
+            (
+                row.text("ProviderId").unwrap_or_default().to_owned(),
+                row.text("ProviderValue").unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn write_provider_ids_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let expected = exercise_provider_ids(&sqlite).await;
+    assert_eq!(expected, vec![("Tmdb".to_owned(), "43".to_owned())]);
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let actual = exercise_provider_ids(&test.db).await;
+    test.cleanup().await;
+    assert_eq!(expected, actual);
+}
+
 /// A series' stored name is pushed onto the children that name it as their
 /// series.
 async fn exercise_push_name(db: &Database) {
