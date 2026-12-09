@@ -6007,7 +6007,7 @@ type VersionLink = (Option<String>, Option<String>, Option<String>, Option<i32>)
 /// (`ChildType` 2 and 3: local and linked alternate versions). A link
 /// between the two rows themselves is no link.
 async fn carry_version_link(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     (loser, to): (Uuid, Uuid),
     extra: bool,
     references: &[RekeyReference],
@@ -6017,50 +6017,64 @@ async fn carry_version_link(
         id.as_deref()
             .is_some_and(|id| id.eq_ignore_ascii_case(&from) || id.eq_ignore_ascii_case(&into))
     };
-    let lost: Option<VersionLink> = sqlx::query_as(
-        r#"SELECT "PrimaryVersionId", "PresentationUniqueKey", "OwnerId", "ExtraType"
+    let lost: Option<VersionLink> = {
+        let mut sql = Sql::new(
+            r#"SELECT "PrimaryVersionId", "PresentationUniqueKey", "OwnerId", "ExtraType"
                FROM "BaseItems" WHERE "Id" = ?1"#,
-    )
-    .bind(&from)
-    .fetch_optional(&mut *conn)
-    .await?;
+        );
+        sql.bind(Value::Text(from.clone()));
+        conn.fetch_all(&sql).await?.first().map(|row| {
+            (
+                row.text("PrimaryVersionId").map(str::to_owned),
+                row.text("PresentationUniqueKey").map(str::to_owned),
+                row.text("OwnerId").map(str::to_owned),
+                row.integer("ExtraType")
+                    .and_then(|value| i32::try_from(value).ok()),
+            )
+        })
+    };
     let Some((Some(primary), key, owner, extra_type)) = lost else {
         return Ok(());
     };
     if mine(&Some(primary.clone())) {
         return Ok(());
     }
-    let kept: Option<Option<String>> =
-        sqlx::query_scalar(r#"SELECT "PrimaryVersionId" FROM "BaseItems" WHERE "Id" = ?1"#)
-            .bind(&into)
-            .fetch_optional(&mut *conn)
-            .await?;
-    let kept = kept.flatten();
+    let kept: Option<String> = {
+        let mut sql = Sql::new(r#"SELECT "PrimaryVersionId" FROM "BaseItems" WHERE "Id" = ?1"#);
+        sql.bind(Value::Text(into.clone()));
+        conn.fetch_all(&sql)
+            .await?
+            .first()
+            .and_then(|row| row.text("PrimaryVersionId").map(str::to_owned))
+    };
     if !extra && (kept.is_none() || mine(&kept)) {
         let owned_as_version = extra_type.is_none()
             && owner
                 .as_deref()
                 .is_some_and(|owner| owner.eq_ignore_ascii_case(&primary));
-        sqlx::query(
+        // `?4 <> 0`: SQLite and PostgreSQL agree on the integer test, where a
+        // bare `?4` would need a boolean on PostgreSQL.
+        let mut sql = Sql::new(
             r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?2, "PresentationUniqueKey" = ?3,
-                 "OwnerId" = CASE WHEN ?4 AND "OwnerId" IS NULL AND "ExtraType" IS NULL
+                 "OwnerId" = CASE WHEN ?4 <> 0 AND "OwnerId" IS NULL AND "ExtraType" IS NULL
                                   THEN ?2 ELSE "OwnerId" END
                WHERE "Id" = ?1"#,
-        )
-        .bind(&into)
-        .bind(&primary)
-        .bind(key)
-        .bind(owned_as_version)
-        .execute(&mut *conn)
-        .await?;
+        );
+        sql.bind(Value::Text(into));
+        sql.bind(Value::Text(primary));
+        match key {
+            Some(key) => sql.bind(Value::Text(key)),
+            None => sql.bind_typed(Value::Null, "text"),
+        };
+        sql.bind(Value::Integer(i64::from(owned_as_version)));
+        conn.execute(&sql).await?;
     } else {
         for table in link_tables(references) {
-            let sql =
-                format!(r#"DELETE FROM "{table}" WHERE "ChildId" = ?1 AND "ChildType" IN (2, 3)"#);
-            sqlx::query(sqlx::AssertSqlSafe(sql))
-                .bind(&from)
-                .execute(&mut *conn)
-                .await?;
+            let mut sql = Sql::new(format!(
+                r#"DELETE FROM "{table}" WHERE "ChildId" = ?1 AND "ChildType" IN (2, 3)"#
+            ));
+            sql.bind(Value::Text(from.clone()));
+            conn.execute(&sql).await?;
         }
     }
     Ok(())
