@@ -1177,10 +1177,11 @@ fn delete_credits_without_mapping_sql(dialect: DbDialect) -> Sql {
 
 /// The stored `Peoples` rows (`Id`, `Name`, `PersonType`) whose name matches
 /// one of `count` names (`?1`…) under `COLLATE NOCASE`.
-fn peoples_by_names_sql(count: usize) -> String {
+fn peoples_by_names_sql(count: usize, dialect: DbDialect) -> String {
     format!(
         r#"SELECT "Id", "Name", "PersonType" FROM "Peoples"
-           WHERE "Name" COLLATE NOCASE IN ({})"#,
+           WHERE {} IN ({})"#,
+        ferrofin_db::dialect::nocase(r#""Name""#, dialect),
         ferrofin_db::numbered_placeholders(1..=count)
     )
 }
@@ -1249,23 +1250,32 @@ async fn overviews_by_ids(
 /// mints a duplicate person. See migration 0022. A row this call creates never
 /// matches another person of the list: names equal under `NOCASE` lower-case
 /// alike, so they share a person.
-async fn peoples_rows_for_write(
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+pub(crate) async fn peoples_rows_for_write(
+    conn: &mut dyn DbExec,
     persons: &[&PeopleEntity],
 ) -> Result<Vec<String>, ServiceError> {
+    let dialect = conn.dialect();
     // The lowest stored `Id` per name, folded as `NOCASE` folds it, and type.
     let mut stored: HashMap<(String, Option<String>), String> = HashMap::new();
     let names: Vec<&str> = persons.iter().map(|person| person.name.trim()).collect();
     for binds in ferrofin_db::padded_in_chunks(&names) {
-        let mut query = sqlx::query_as::<_, (String, String, Option<String>)>(sqlx::AssertSqlSafe(
-            peoples_by_names_sql(binds.len()),
-        ));
+        let mut sql = Sql::new(peoples_by_names_sql(binds.len(), dialect));
         for name in binds {
-            query = query.bind(*name);
+            sql.bind(Value::Text((*name).to_owned()));
         }
-        for (id, name, person_type) in query.fetch_all(&mut **tx).await.map_err(db_err)? {
+        for row in conn
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+        {
+            let id = row.text("Id").unwrap_or_default().to_owned();
+            let name = row.text("Name").unwrap_or_default().to_ascii_lowercase();
+            let person_type = match row.get("PersonType") {
+                Some(Value::Text(text)) => Some(text.clone()),
+                _ => None,
+            };
             stored
-                .entry((name.to_ascii_lowercase(), person_type))
+                .entry((name, person_type))
                 .and_modify(|lowest| {
                     if id < *lowest {
                         lowest.clone_from(&id);
@@ -1294,15 +1304,21 @@ async fn peoples_rows_for_write(
     let columns = PEOPLES_COLUMNS.split(',').count();
     for chunk in ferrofin_db::power_of_two_chunks(&created, ferrofin_db::BATCH_BIND_CHUNK / columns)
     {
-        let sql = format!(
+        let mut sql = Sql::new(format!(
             r#"INSERT INTO "Peoples" ({PEOPLES_COLUMNS}) VALUES {}"#,
             ferrofin_db::values_rows(chunk.len(), columns)
-        );
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        ));
         for (id, name, person_type) in chunk {
-            query = query.bind(id).bind(*name).bind(*person_type);
+            sql.bind(Value::Text(id.clone()));
+            sql.bind(Value::Text((*name).to_owned()));
+            match person_type {
+                Some(value) => sql.bind(Value::Text(value.clone())),
+                None => sql.bind_typed(Value::Null, "text"),
+            };
         }
-        query.execute(&mut **tx).await.map_err(db_err)?;
+        conn.execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
     }
     Ok(ids)
 }
@@ -5522,7 +5538,7 @@ mod tests {
         let db = test_db().await;
         for (sql, expected) in [
             (
-                super::peoples_by_names_sql(4),
+                super::peoples_by_names_sql(4, ferrofin_db::backend::DbDialect::Sqlite),
                 "FerrofinIX_Peoples_NameNoCase_Cover",
             ),
             (super::person_items_by_ids_sql(4), "(Id=?)"),

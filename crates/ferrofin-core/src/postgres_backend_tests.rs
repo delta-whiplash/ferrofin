@@ -277,6 +277,77 @@ async fn exercise_insert_credits(db: &Database) {
     assert_eq!(rows[0].integer("SortOrder"), Some(3));
 }
 
+/// The `NOCASE` dedup: an ASCII case difference matches a stored person, a
+/// non-ASCII one does not (SQLite's `NOCASE` folds `A-Z` only).
+async fn exercise_people_rows(db: &Database) {
+    use ferrofin_db::entities::base_items::PeopleEntity;
+
+    use crate::people_repository::peoples_rows_for_write;
+
+    let mut connection = db.acquire().await.expect("acquire");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "PeopleBaseItemMap""#))
+        .await
+        .expect("clear map");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "Peoples""#))
+        .await
+        .expect("clear peoples");
+    for (id, name) in [("stored-alice", "Alice"), ("stored-elodie", "Élodie")] {
+        let mut insert =
+            Sql::new(r#"INSERT INTO "Peoples" ("Id", "Name", "PersonType") VALUES (?, ?, ?)"#);
+        insert
+            .bind(Value::Text(id.to_owned()))
+            .bind(Value::Text(name.to_owned()))
+            .bind(Value::Text("Actor".to_owned()));
+        connection.execute(&insert).await.expect("stored person");
+    }
+
+    let alice = PeopleEntity {
+        name: "alice".to_owned(),
+        person_type: Some("Actor".to_owned()),
+        ..PeopleEntity::default()
+    };
+    let ids = peoples_rows_for_write(&mut connection, &[&alice])
+        .await
+        .expect("ascii lookup");
+    assert_eq!(ids, vec!["stored-alice".to_owned()], "NOCASE matches A-Z");
+
+    let elodie = PeopleEntity {
+        name: "élodie".to_owned(),
+        person_type: Some("Actor".to_owned()),
+        ..PeopleEntity::default()
+    };
+    let ids = peoples_rows_for_write(&mut connection, &[&elodie])
+        .await
+        .expect("non-ascii lookup");
+    assert_ne!(
+        ids,
+        vec!["stored-elodie".to_owned()],
+        "NOCASE is ASCII-only: É is not é"
+    );
+
+    let rows = connection
+        .fetch_all(&Sql::new(r#"SELECT "Id" FROM "Peoples""#))
+        .await
+        .expect("select");
+    assert_eq!(rows.len(), 3, "Élodie and élodie are two rows");
+}
+
+#[tokio::test]
+async fn peoples_rows_dedup_case_insensitively_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_people_rows(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_people_rows(&test.db).await;
+    test.cleanup().await;
+}
+
 #[tokio::test]
 async fn insert_credit_rows_writes_a_credit_on_both_backends() {
     let sqlite = Database::connect_in_memory().await.expect("sqlite");
