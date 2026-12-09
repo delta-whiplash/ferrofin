@@ -754,15 +754,14 @@ pub(crate) async fn stamp_playlist_in(
 
 /// Stores `path` as item `id`'s `Path`, on a connection the caller holds.
 pub(crate) async fn set_item_path_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     id: Uuid,
     path: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
-        .bind(guid_to_db(id))
-        .bind(path)
-        .execute(&mut *conn)
-        .await?;
+    let mut sql = Sql::new(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#);
+    sql.bind(Value::Text(guid_to_db(id)));
+    sql.bind(Value::Text(path.to_owned()));
+    conn.execute(&sql).await?;
     Ok(())
 }
 
@@ -5656,13 +5655,10 @@ async fn rekey_one_at(
 }
 
 /// Whether a `BaseItems` row has the id `id`.
-async fn is_stored(conn: &mut sqlx::SqliteConnection, id: Uuid) -> Result<bool, sqlx::Error> {
-    let stored: Option<String> =
-        sqlx::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Id" = ?1"#)
-            .bind(guid_to_db(id))
-            .fetch_optional(&mut *conn)
-            .await?;
-    Ok(stored.is_some())
+async fn is_stored(conn: &mut dyn DbExec, id: Uuid) -> Result<bool, sqlx::Error> {
+    let mut sql = Sql::new(r#"SELECT "Id" FROM "BaseItems" WHERE "Id" = ?1"#);
+    sql.bind(Value::Text(guid_to_db(id)));
+    Ok(!conn.fetch_all(&sql).await?.is_empty())
 }
 
 /// Folds stored row `loser` into item `to`, inside the caller's transaction
