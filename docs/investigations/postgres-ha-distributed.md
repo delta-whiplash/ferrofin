@@ -409,7 +409,14 @@ the existing gates, and a validation record committed under
 - **RWX performance.** Small HLS segment writes on NFS/CephFS can be slow. The
   gate decides, not an assumption.
 - **`rowid`, `LIKE`, `ORDER BY` and collation** are the deepest semantic gaps and
-  may force PostgreSQL-specific columns.
+  may force PostgreSQL-specific columns. One concrete case decides a
+  migration: `sync_playlist_meta` reads `FerrofinPlaylistShares` with
+  `ORDER BY rowid` and serialises that order into the playlist's `Data`
+  (`Shares`). PostgreSQL has no rowid, so either `FerrofinPlaylistShares`
+  gains an explicit order column (a Ferrofin-owned table, so a migration is
+  allowed) or both backends order by a stable key such as `UserId`, which
+  changes SQLite's current order. `ctid` is not an option (unstable after
+  updates and vacuum).
 - **Owner decisions needed**: the performance budget (`PG-13`), the PostgreSQL
   schema source (`PG-03`), the SQLite multi-pod policy (`HA-17`), and whether
   the HA and distributed work target 1.6.0 or the next line.
