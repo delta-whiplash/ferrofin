@@ -26,6 +26,7 @@ pub mod row_cache;
 mod sqlite_casing;
 pub mod sqlite_random;
 pub mod store;
+pub mod transfer;
 mod wal_checkpoints;
 mod writer_holds;
 

@@ -1,0 +1,288 @@
+//! Row transfer between SQLite and PostgreSQL, with a lossless value domain
+//! (RT-01, RT-02, RT-06).
+//!
+//! The PostgreSQL schema is translated from the SQLite one (see
+//! [`crate::pg_schema`]), so both sides have the same table and column names.
+//! This module copies rows through a canonical [`Value`] model and refuses
+//! anything it cannot store losslessly: a value's SQLite storage class must map
+//! to the PostgreSQL column type one-to-one, so reading the copy back gives the
+//! same storage class. A conversion that would change it (a `REAL` in a
+//! `bigint` column, text in a `bytea` column) is an error naming the table and
+//! column, never a silent cast.
+
+use std::fmt::Write as _;
+
+use sqlx::{AssertSqlSafe, PgConnection, QueryBuilder, Row, SqlitePool, TypeInfo};
+use sqlx::{Postgres, Sqlite};
+
+/// A cell in the canonical model: SQLite's five storage classes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    /// SQL NULL.
+    Null,
+    /// An integer.
+    Integer(i64),
+    /// A floating-point number.
+    Real(f64),
+    /// UTF-8 text.
+    Text(String),
+    /// Bytes.
+    Blob(Vec<u8>),
+}
+
+impl Value {
+    /// A short name for the error message.
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Null => "NULL",
+            Self::Integer(_) => "INTEGER",
+            Self::Real(_) => "REAL",
+            Self::Text(_) => "TEXT",
+            Self::Blob(_) => "BLOB",
+        }
+    }
+}
+
+/// Why a row could not be transferred.
+#[derive(Debug, thiserror::Error)]
+pub enum TransferError {
+    /// A database error.
+    #[error(transparent)]
+    Sqlx(#[from] sqlx::Error),
+    /// A value cannot be stored in the target column without changing its
+    /// storage class.
+    #[error("table `{table}` column `{column}`: cannot store {value} in {target}")]
+    Unrepresentable {
+        /// The table.
+        table: String,
+        /// The column.
+        column: String,
+        /// The value's SQLite storage class.
+        value: &'static str,
+        /// The PostgreSQL type.
+        target: String,
+    },
+    /// SQLite reported a storage class the model does not know.
+    #[error("SQLite returned storage class `{0}`, which is not supported")]
+    StorageClass(String),
+}
+
+/// Reads one SQLite row into the canonical model.
+///
+/// # Errors
+/// A database error, or an unknown storage class.
+pub fn sqlite_row_values(
+    row: &sqlx::sqlite::SqliteRow,
+    columns: usize,
+) -> Result<Vec<Value>, TransferError> {
+    use sqlx::ValueRef;
+    let mut values = Vec::with_capacity(columns);
+    for i in 0..columns {
+        let raw = row.try_get_raw(i)?;
+        if raw.is_null() {
+            values.push(Value::Null);
+            continue;
+        }
+        let name = raw.type_info().name().to_owned();
+        values.push(match name.as_str() {
+            "INTEGER" | "INT" | "BIGINT" => Value::Integer(row.try_get::<i64, _>(i)?),
+            "REAL" | "DOUBLE" | "FLOAT" => Value::Real(row.try_get::<f64, _>(i)?),
+            "TEXT" | "VARCHAR" => Value::Text(row.try_get::<String, _>(i)?),
+            "BLOB" => Value::Blob(row.try_get::<Vec<u8>, _>(i)?),
+            other => return Err(TransferError::StorageClass(other.to_owned())),
+        });
+    }
+    Ok(values)
+}
+
+/// Encodes a value with its tag and length, so no two rows encode the same.
+fn encode(value: &Value, out: &mut Vec<u8>) {
+    match value {
+        Value::Null => out.push(0),
+        Value::Integer(i) => {
+            out.push(1);
+            out.extend_from_slice(&i.to_le_bytes());
+        }
+        Value::Real(f) => {
+            out.push(2);
+            out.extend_from_slice(&f.to_bits().to_le_bytes());
+        }
+        Value::Text(s) => {
+            out.push(3);
+            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        Value::Blob(b) => {
+            out.push(4);
+            out.extend_from_slice(&(b.len() as u64).to_le_bytes());
+            out.extend_from_slice(b);
+        }
+    }
+}
+
+/// A row's canonical bytes.
+#[must_use]
+pub fn row_bytes(values: &[Value]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for value in values {
+        encode(value, &mut out);
+    }
+    out
+}
+
+/// A table's digest: rows encoded, sorted and hashed, so insertion order does
+/// not matter. Order-sensitive tables get their own digest when PG-09 lands.
+#[must_use]
+pub fn table_digest(rows: &[Vec<Value>]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut encoded: Vec<Vec<u8>> = rows.iter().map(|row| row_bytes(row)).collect();
+    encoded.sort_unstable();
+    let mut hasher = Sha256::new();
+    hasher.update((encoded.len() as u64).to_le_bytes());
+    for row in encoded {
+        hasher.update((row.len() as u64).to_le_bytes());
+        hasher.update(&row);
+    }
+    hasher.finalize().iter().fold(String::new(), |mut acc, b| {
+        let _ = write!(acc, "{b:02x}");
+        acc
+    })
+}
+
+/// Copies `table` from SQLite to PostgreSQL, one column at a time with its
+/// target type. `columns` is `(name, PostgreSQL type)`.
+///
+/// # Errors
+/// A database error, or a value the target column cannot hold losslessly.
+pub async fn copy_table_to_postgres(
+    from: &SqlitePool,
+    to: &mut PgConnection,
+    table: &str,
+    columns: &[(&str, &str)],
+) -> Result<u64, TransferError> {
+    let names: Vec<String> = columns.iter().map(|(c, _)| format!("\"{c}\"")).collect();
+    let select = format!("SELECT {} FROM \"{table}\"", names.join(", "));
+    let rows = sqlx::query(AssertSqlSafe(select)).fetch_all(from).await?;
+
+    let mut copied = 0u64;
+    for row in &rows {
+        let values = sqlite_row_values(row, columns.len())?;
+        let mut query = QueryBuilder::<Postgres>::new(format!("INSERT INTO \"{table}\" ("));
+        query.push(names.join(", "));
+        query.push(") VALUES (");
+        for (i, (value, (column, pg_type))) in values.iter().zip(columns).enumerate() {
+            if i > 0 {
+                query.push(", ");
+            }
+            bind_postgres(&mut query, value, column, pg_type, table)?;
+        }
+        query.push(")");
+        query.build().execute(&mut *to).await?;
+        copied += 1;
+    }
+    Ok(copied)
+}
+
+/// Binds one value for a PostgreSQL column, refusing a lossy conversion.
+fn bind_postgres(
+    query: &mut QueryBuilder<Postgres>,
+    value: &Value,
+    column: &str,
+    pg_type: &str,
+    table: &str,
+) -> Result<(), TransferError> {
+    let unrepresentable = || TransferError::Unrepresentable {
+        table: table.to_owned(),
+        column: column.to_owned(),
+        value: value.kind(),
+        target: pg_type.to_owned(),
+    };
+    match (value, pg_type) {
+        (Value::Null, _) => {
+            query.push("NULL::");
+            query.push(pg_type);
+        }
+        (Value::Integer(i), "bigint") => {
+            query.push_bind(*i).push("::bigint");
+        }
+        (Value::Real(f), "double precision") => {
+            query.push_bind(*f).push("::double precision");
+        }
+        (Value::Text(s), "text") => {
+            query.push_bind(s.clone()).push("::text");
+        }
+        (Value::Blob(b), "bytea") => {
+            query.push_bind(b.clone()).push("::bytea");
+        }
+        _ => return Err(unrepresentable()),
+    }
+    Ok(())
+}
+
+/// Copies `table` from PostgreSQL to SQLite, preserving each value's storage
+/// class. `columns` is `(name, PostgreSQL type)`.
+///
+/// # Errors
+/// A database error, or a value the SQLite side cannot represent.
+pub async fn copy_table_to_sqlite(
+    from: &mut PgConnection,
+    to: &SqlitePool,
+    table: &str,
+    columns: &[(&str, &str)],
+) -> Result<u64, TransferError> {
+    let names: Vec<String> = columns.iter().map(|(c, _)| format!("\"{c}\"")).collect();
+    let select = format!("SELECT {} FROM \"{table}\"", names.join(", "));
+    let rows = sqlx::query(AssertSqlSafe(select))
+        .fetch_all(&mut *from)
+        .await?;
+
+    let mut copied = 0u64;
+    for row in &rows {
+        let mut values = Vec::with_capacity(columns.len());
+        for (i, (_, pg_type)) in columns.iter().enumerate() {
+            values.push(read_postgres(row, i, pg_type)?);
+        }
+        let mut query = QueryBuilder::<Sqlite>::new(format!("INSERT INTO \"{table}\" ("));
+        query.push(names.join(", "));
+        query.push(") VALUES (");
+        for (i, value) in values.iter().enumerate() {
+            if i > 0 {
+                query.push(", ");
+            }
+            match value {
+                Value::Null => query.push("NULL"),
+                Value::Integer(v) => query.push_bind(*v),
+                Value::Real(v) => query.push_bind(*v),
+                Value::Text(v) => query.push_bind(v.clone()),
+                Value::Blob(v) => query.push_bind(v.clone()),
+            };
+        }
+        query.push(")");
+        query.build().execute(to).await?;
+        copied += 1;
+    }
+    Ok(copied)
+}
+
+/// Reads one PostgreSQL column into the canonical model, by its declared type.
+fn read_postgres(
+    row: &sqlx::postgres::PgRow,
+    index: usize,
+    pg_type: &str,
+) -> Result<Value, TransferError> {
+    Ok(match pg_type {
+        "bigint" => row
+            .try_get::<Option<i64>, _>(index)?
+            .map_or(Value::Null, Value::Integer),
+        "double precision" => row
+            .try_get::<Option<f64>, _>(index)?
+            .map_or(Value::Null, Value::Real),
+        "text" => row
+            .try_get::<Option<String>, _>(index)?
+            .map_or(Value::Null, Value::Text),
+        "bytea" => row
+            .try_get::<Option<Vec<u8>>, _>(index)?
+            .map_or(Value::Null, Value::Blob),
+        other => return Err(TransferError::StorageClass(other.to_owned())),
+    })
+}
