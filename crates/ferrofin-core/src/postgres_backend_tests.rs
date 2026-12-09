@@ -866,6 +866,49 @@ async fn exercise_rekey(db: &Database) {
     assert_eq!(list, vec![to.to_string()], "one entry, no duplicate");
 }
 
+/// Two calls with the same value: the second insert is ignored, so both
+/// return the first stored id, on either backend.
+async fn exercise_item_value_ids(db: &Database) -> (String, String) {
+    use crate::item_persistence_service::item_value_ids;
+
+    let mut connection = db.acquire_writer().await.expect("writer");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "ItemValuesMap""#))
+        .await
+        .expect("clear map");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "ItemValues""#))
+        .await
+        .expect("clear values");
+    let values = vec![(999_i32, "qa", "qa".to_owned())];
+    let first = item_value_ids(&mut connection, &values)
+        .await
+        .expect("first");
+    let second = item_value_ids(&mut connection, &values)
+        .await
+        .expect("second");
+    assert_eq!(first.len(), 1);
+    assert_eq!(first, second, "the second insert is ignored");
+    let key = (999, "qa".to_owned());
+    (first[&key].clone(), second[&key].clone())
+}
+
+#[tokio::test]
+async fn item_value_ids_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let (first, second) = exercise_item_value_ids(&sqlite).await;
+    assert_eq!(first, second);
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let (first, second) = exercise_item_value_ids(&test.db).await;
+    test.cleanup().await;
+    assert_eq!(first, second);
+}
+
 /// Two user-data rows for one user disagree; the later play wins and the other
 /// row is brought into line, the same on both backends.
 async fn exercise_agree_user_data(db: &Database) -> Vec<(String, i64, i64)> {

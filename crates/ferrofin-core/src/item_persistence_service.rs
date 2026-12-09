@@ -18,7 +18,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use ferrofin_db::Database;
 use ferrofin_db::backend::DbDialect;
-use ferrofin_db::dialect::Sql;
+use ferrofin_db::dialect::{Sql, insert_or_ignore};
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::executor::DbExec;
 use ferrofin_db::store::{datetime_to_db, guid_to_db, opt_datetime_to_db};
@@ -314,26 +314,30 @@ const BY_NAME_INSERT_BINDS: usize = 8;
 /// The `ItemValueId` of each of `values` (`(Type, Value, CleanValue)`, distinct
 /// by type and value), keyed by type and value, creating the rows not stored
 /// yet: an insert in power-of-two runs, then one read per 128 values (gl-1282).
-async fn item_value_ids(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+pub(crate) async fn item_value_ids(
+    conn: &mut dyn DbExec,
     values: &[(i32, &str, String)],
 ) -> Result<HashMap<(i32, String), String>, ServiceError> {
+    let dialect = conn.dialect();
     // Get-or-create the (Type, Value) rows (unique index on Type+Value).
     let columns = ITEM_VALUE_COLUMNS.split(',').count();
     for chunk in ferrofin_db::power_of_two_chunks(values, ferrofin_db::BATCH_BIND_CHUNK / columns) {
-        let sql = format!(
-            r#"INSERT OR IGNORE INTO "ItemValues" ({ITEM_VALUE_COLUMNS}) VALUES {}"#,
-            ferrofin_db::values_rows(chunk.len(), columns)
-        );
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        let mut sql = Sql::new(insert_or_ignore(
+            &format!(
+                r#"INTO "ItemValues" ({ITEM_VALUE_COLUMNS}) VALUES {}"#,
+                ferrofin_db::values_rows(chunk.len(), columns)
+            ),
+            dialect,
+        ));
         for (type_, value, clean) in chunk {
-            query = query
-                .bind(guid_to_db(Uuid::new_v4()))
-                .bind(clean)
-                .bind(type_)
-                .bind(*value);
+            sql.bind(Value::Text(guid_to_db(Uuid::new_v4())));
+            sql.bind(Value::Text(clean.clone()));
+            sql.bind(Value::Integer(i64::from(*type_)));
+            sql.bind(Value::Text((*value).to_owned()));
         }
-        query.execute(&mut **tx).await.map_err(db_err)?;
+        conn.execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
     }
     // Two binds a pair, so half a padded list's length per read (gl-1071).
     let mut ids = HashMap::with_capacity(values.len());
@@ -341,13 +345,19 @@ async fn item_value_ids(
         .chunks(ferrofin_db::PADDED_LIST_MAX / 2)
         .map(ferrofin_db::padded_in_list)
     {
-        let mut query = sqlx::query_as::<_, (i32, String, String)>(sqlx::AssertSqlSafe(
-            item_value_ids_sql(binds.len()),
-        ));
+        let mut sql = Sql::new(item_value_ids_sql(binds.len()));
         for (type_, value, _) in binds {
-            query = query.bind(type_).bind(*value);
+            sql.bind(Value::Integer(i64::from(*type_)));
+            sql.bind(Value::Text((*value).to_owned()));
         }
-        for (type_, value, id) in query.fetch_all(&mut **tx).await.map_err(db_err)? {
+        for row in conn
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+        {
+            let type_ = i32::try_from(row.integer("Type").unwrap_or_default()).unwrap_or_default();
+            let value = row.text("Value").unwrap_or_default().to_owned();
+            let id = row.text("ItemValueId").unwrap_or_default().to_owned();
             ids.insert((type_, value), id);
         }
     }
