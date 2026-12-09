@@ -5793,8 +5793,8 @@ async fn merge_one(
 /// often) stays. That leaves a user's rows of `to` under different keys
 /// free to disagree; [`agree_user_data`] settles them once the move's
 /// folds are done.
-async fn merge_user_data(
-    conn: &mut sqlx::SqliteConnection,
+pub(crate) async fn merge_user_data(
+    conn: &mut dyn DbExec,
     loser: Uuid,
     to: Uuid,
 ) -> Result<(), sqlx::Error> {
@@ -5804,8 +5804,8 @@ async fn merge_user_data(
     keep_one_of_renamed_keys(conn, &from, (&loser.to_string(), &to.to_string())).await?;
     // The key a loser's row takes: its guid-keyed row is renamed.
     let key = r#"CASE WHEN l."CustomDataKey" = ?3 THEN ?4 ELSE l."CustomDataKey" END"#;
-    let beats = USER_DATA_BEATS;
-    for sql in [
+    let beats = user_data_beats(conn.dialect());
+    for text in [
         // The target's rows a loser's row beats go…
         format!(
             r#"DELETE FROM "UserData" AS w WHERE w."ItemId" = ?2 AND EXISTS (
@@ -5824,13 +5824,12 @@ async fn merge_user_data(
                WHERE l."ItemId" = ?1"#
         ),
     ] {
-        sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(&from)
-            .bind(&into)
-            .bind(loser.to_string())
-            .bind(to.to_string())
-            .execute(&mut *conn)
-            .await?;
+        let mut sql = Sql::new(text);
+        sql.bind(Value::Text(from.clone()));
+        sql.bind(Value::Text(into.clone()));
+        sql.bind(Value::Text(loser.to_string()));
+        sql.bind(Value::Text(to.to_string()));
+        conn.execute(&sql).await?;
     }
     Ok(())
 }

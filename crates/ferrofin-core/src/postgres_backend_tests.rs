@@ -1296,6 +1296,145 @@ async fn seed_user(connection: &mut DbConnection, id: uuid::Uuid) {
     connection.execute(&insert).await.expect("user");
 }
 
+/// Folds a loser item's user-data into the target: each user keeps the row
+/// that wins (later play, then more plays), on either backend.
+#[allow(clippy::too_many_lines)] // one linear scenario over the store
+async fn exercise_merge_user_data(db: &Database) -> Vec<(String, String)> {
+    use ferrofin_db::store::guid_to_db;
+
+    use crate::item_persistence_service::merge_user_data;
+
+    let loser = uuid::Uuid::from_u128(0xD000);
+    let to = uuid::Uuid::from_u128(0xD001);
+    let loser_wins = uuid::Uuid::from_u128(0xD002);
+    let target_wins = uuid::Uuid::from_u128(0xD003);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    for (table, column, id) in [
+        ("UserData", "ItemId", guid_to_db(loser)),
+        ("UserData", "ItemId", guid_to_db(to)),
+        ("Users", "Id", guid_to_db(loser_wins)),
+        ("Users", "Id", guid_to_db(target_wins)),
+        ("BaseItems", "Id", guid_to_db(loser)),
+        ("BaseItems", "Id", guid_to_db(to)),
+    ] {
+        let mut clear = Sql::new(format!("DELETE FROM \"{table}\" WHERE \"{column}\" = ?"));
+        clear.bind(Value::Text(id));
+        connection.execute(&clear).await.expect("clear");
+    }
+    for id in [loser, to] {
+        let mut insert = Sql::new(
+            r#"INSERT INTO "BaseItems"
+               ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+                "IsSeries", "IsVirtualItem", "Type")
+               VALUES (?, 0, 0, 0, 0, 0, 0, 0, 'Movie')"#,
+        );
+        insert.bind(Value::Text(guid_to_db(id)));
+        connection.execute(&insert).await.expect("item");
+    }
+    seed_user(&mut connection, loser_wins).await;
+    seed_user(&mut connection, target_wins).await;
+    // The loser's guid key is renamed to the target's, so the two rows meet.
+    let loser_key = loser.to_string();
+    let target_key = to.to_string();
+    for (user, item, key, plays, played) in [
+        (
+            loser_wins,
+            loser,
+            loser_key.as_str(),
+            5_i64,
+            "2025-01-01 00:00:00",
+        ),
+        (
+            loser_wins,
+            to,
+            target_key.as_str(),
+            1,
+            "2024-01-01 00:00:00",
+        ),
+        (
+            target_wins,
+            loser,
+            loser_key.as_str(),
+            1,
+            "2024-01-01 00:00:00",
+        ),
+        (
+            target_wins,
+            to,
+            target_key.as_str(),
+            9,
+            "2025-01-01 00:00:00",
+        ),
+    ] {
+        let mut insert = Sql::new(
+            r#"INSERT INTO "UserData"
+               ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
+                "PlaybackPositionTicks", "Played", "LastPlayedDate")
+               VALUES (?, ?, ?, 0, ?, 0, 0, ?)"#,
+        );
+        insert
+            .bind(Value::Text(guid_to_db(item)))
+            .bind(Value::Text(guid_to_db(user)))
+            .bind(Value::Text(key.to_owned()))
+            .bind(Value::Integer(plays))
+            .bind(Value::Text(played.to_owned()));
+        connection.execute(&insert).await.expect("user data");
+    }
+
+    merge_user_data(&mut connection, loser, to)
+        .await
+        .expect("merge");
+
+    let mut select = Sql::new(
+        r#"SELECT "UserId", "CustomDataKey", "PlayCount" FROM "UserData"
+           WHERE "ItemId" = ? ORDER BY "UserId", "CustomDataKey""#,
+    );
+    select.bind(Value::Text(guid_to_db(to)));
+    connection
+        .fetch_all(&select)
+        .await
+        .expect("read")
+        .iter()
+        .map(|row| {
+            (
+                row.text("UserId").unwrap_or_default().to_owned(),
+                format!(
+                    "{}|{}",
+                    row.text("CustomDataKey").unwrap_or_default(),
+                    row.integer("PlayCount").unwrap_or_default()
+                ),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn merge_user_data_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let expected = exercise_merge_user_data(&sqlite).await;
+    assert_eq!(expected.len(), 2, "{expected:?}");
+    let target_key = uuid::Uuid::from_u128(0xD001).to_string();
+    assert_eq!(
+        expected[0].1,
+        format!("{target_key}|5"),
+        "the loser's later play survives"
+    );
+    assert_eq!(
+        expected[1].1,
+        format!("{target_key}|9"),
+        "the target's later play survives"
+    );
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let actual = exercise_merge_user_data(&test.db).await;
+    test.cleanup().await;
+    assert_eq!(expected, actual);
+}
+
 /// One renamed user-data key per user: the row that wins (later play, then
 /// more plays) stays, on either backend.
 async fn exercise_keep_one(db: &Database) -> Vec<(String, String)> {
