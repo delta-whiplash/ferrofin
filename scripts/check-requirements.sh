@@ -50,6 +50,8 @@ if [ -n "$proof_ids" ]; then
     echo "cargo nextest list failed; cannot check the proof entries"
     fail=1
   else
+    # nextest's JSON lists each test as a key: "name":{"kind":"test",...}.
+    tests=$(printf '%s' "$tests" | grep -oE '"[^"]+":\{"kind":"test"' | sed 's/":{.*//; s/^"//')
     while read -r id; do
       [ -n "$id" ] || continue
       needle=$(printf '%s' "$id" | tr 'A-Z-' 'a-z_')

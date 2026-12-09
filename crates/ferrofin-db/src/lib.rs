@@ -18,6 +18,7 @@ pub mod error;
 pub mod export;
 pub mod item_data;
 pub mod normalized_usernames;
+pub mod pg_schema;
 mod placeholders;
 pub mod presentation_key;
 pub mod repair_markers;

@@ -36,7 +36,7 @@ HA-18 todo
 HA-19 todo
 PG-01 todo
 PG-02 todo
-PG-03 todo
+PG-03 proof
 PG-04 todo
 PG-05 todo
 PG-06 todo
