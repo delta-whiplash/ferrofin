@@ -18,9 +18,12 @@
 use std::path::{Path, PathBuf};
 
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::playback::UserDataEntity;
+use ferrofin_db::executor::DbExec;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::transfer::Value as DbValue;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::collections::PlaylistManager;
 use ferrofin_traits::error::ServiceError;
@@ -988,7 +991,7 @@ const DELETED_ROWS_KEY: &str = "repair_deleted_rows_v1";
 /// `Id`, `Path` and `Type` for the same purpose (`CleanupOrphanedExtras`).
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct DeletedRow {
+pub(crate) struct DeletedRow {
     id: String,
     path: Option<String>,
     is_folder: bool,
@@ -1000,7 +1003,12 @@ struct DeletedRow {
 }
 
 impl DeletedRow {
-    fn new(id: String, path: Option<String>, is_folder: bool, data: Option<String>) -> Self {
+    pub(crate) fn new(
+        id: String,
+        path: Option<String>,
+        is_folder: bool,
+        data: Option<String>,
+    ) -> Self {
         Self {
             id,
             path,
@@ -1018,19 +1026,21 @@ impl From<BaseItemEntity> for DeletedRow {
 
 /// Adds `rows` to [`DELETED_ROWS_KEY`] on `conn`, inside the caller's
 /// transaction.
-async fn note_deleted_rows(
-    conn: &mut sqlx::SqliteConnection,
+pub(crate) async fn note_deleted_rows(
+    conn: &mut dyn DbExec,
     rows: Vec<DeletedRow>,
 ) -> Result<(), ServiceError> {
     if rows.is_empty() {
         return Ok(());
     }
-    let noted: Option<String> =
-        sqlx::query_scalar(r#"SELECT "Value" FROM "FerrofinMeta" WHERE "Key" = ?1"#)
-            .bind(DELETED_ROWS_KEY)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(db_err)?;
+    let mut read = Sql::new(r#"SELECT "Value" FROM "FerrofinMeta" WHERE "Key" = ?1"#);
+    read.bind(DbValue::Text(DELETED_ROWS_KEY.to_owned()));
+    let noted: Option<String> = conn
+        .fetch_all(&read)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .first()
+        .and_then(|row| row.text("Value").map(str::to_owned));
     // An unreadable note never fails the boot: its rows' folders stay.
     let mut all = noted.map_or_else(Vec::new, |noted| {
         parse_deleted_rows(&noted).unwrap_or_else(|err| {
@@ -1040,15 +1050,15 @@ async fn note_deleted_rows(
     });
     all.extend(rows);
     let value = serde_json::to_string(&all).map_err(|e| ServiceError::Backend(e.to_string()))?;
-    sqlx::query(
+    let mut upsert = Sql::new(
         r#"INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, ?2)
            ON CONFLICT("Key") DO UPDATE SET "Value" = excluded."Value""#,
-    )
-    .bind(DELETED_ROWS_KEY)
-    .bind(value)
-    .execute(&mut *conn)
-    .await
-    .map_err(db_err)?;
+    );
+    upsert.bind(DbValue::Text(DELETED_ROWS_KEY.to_owned()));
+    upsert.bind(DbValue::Text(value));
+    conn.execute(&upsert)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 

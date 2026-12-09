@@ -1296,6 +1296,70 @@ async fn seed_user(connection: &mut DbConnection, id: uuid::Uuid) {
     connection.execute(&insert).await.expect("user");
 }
 
+/// The deleted-rows note is read, extended and rewritten, on either backend.
+async fn exercise_deleted_rows(db: &Database) -> Vec<String> {
+    use crate::adoption_repairs::{DeletedRow, note_deleted_rows};
+
+    let mut connection = db.acquire_writer().await.expect("writer");
+    connection
+        .execute(&Sql::new(
+            r#"DELETE FROM "FerrofinMeta" WHERE "Key" = 'repair_deleted_rows_v1'"#,
+        ))
+        .await
+        .expect("clear");
+    note_deleted_rows(
+        &mut connection,
+        vec![DeletedRow::new(
+            "a".to_owned(),
+            Some("/a".to_owned()),
+            false,
+            None,
+        )],
+    )
+    .await
+    .expect("first");
+    note_deleted_rows(
+        &mut connection,
+        vec![DeletedRow::new("b".to_owned(), None, true, None)],
+    )
+    .await
+    .expect("second");
+    let rows = connection
+        .fetch_all(&Sql::new(
+            r#"SELECT "Value" FROM "FerrofinMeta" WHERE "Key" = 'repair_deleted_rows_v1'"#,
+        ))
+        .await
+        .expect("read");
+    let value: serde_json::Value =
+        serde_json::from_str(rows[0].text("Value").unwrap_or_default()).expect("json");
+    value
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|row| row["Id"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn note_deleted_rows_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let expected = exercise_deleted_rows(&sqlite).await;
+    assert_eq!(
+        expected,
+        vec!["a", "b"],
+        "the note is extended, not replaced"
+    );
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let actual = exercise_deleted_rows(&test.db).await;
+    test.cleanup().await;
+    assert_eq!(expected, actual);
+}
+
 /// A fold through the public re-key: two stored rows for one item end as one.
 async fn exercise_rekey_fold(db: &Database) -> Vec<String> {
     use ferrofin_db::store::guid_to_db;
