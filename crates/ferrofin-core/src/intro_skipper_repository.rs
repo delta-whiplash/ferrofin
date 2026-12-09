@@ -10,6 +10,9 @@ use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
+use ferrofin_db::dialect::{Sql, json_array_each};
+use ferrofin_db::executor::DbRow;
+use ferrofin_db::transfer::Value;
 use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction};
 use ferrofin_model::json::enums::JsonEnum as _;
 use ferrofin_traits::error::ServiceError;
@@ -68,6 +71,23 @@ fn to_segment(
         is_user_provided,
         config_hash,
     })
+}
+
+/// One segment row from a neutral row, or `None` when a column has an
+/// unexpected storage class.
+fn segment_row(row: &DbRow) -> Option<SegmentRow> {
+    let real = |name: &str| match row.get(name) {
+        Some(Value::Real(value)) => Some(*value),
+        _ => None,
+    };
+    Some((
+        row.text("ItemId")?.to_owned(),
+        i32::try_from(row.integer("Type")?).ok()?,
+        real("Start")?,
+        real("End")?,
+        row.integer("IsUserProvided")? != 0,
+        row.text("ConfigHash")?.to_owned(),
+    ))
 }
 
 /// A stored JSON id list (an unreadable one reads as empty, so the episodes
@@ -208,30 +228,49 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
     }
 
     async fn segments(&self, item_id: Uuid) -> Result<Vec<StoredSegment>, ServiceError> {
-        let rows: Vec<SegmentRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(format!(
             r#"SELECT {SEGMENT_COLUMNS} FROM "FerrofinIntroSkipperSegments" WHERE "ItemId" = ?1"#
-        )))
-        .bind(item_id.to_string())
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
-        Ok(rows.into_iter().filter_map(to_segment).collect())
+        ));
+        sql.bind(Value::Text(item_id.to_string()));
+        let rows = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        Ok(rows
+            .iter()
+            .filter_map(segment_row)
+            .filter_map(to_segment)
+            .collect())
     }
 
     async fn segments_of(
         &self,
         item_ids: &[Uuid],
     ) -> Result<HashMap<Uuid, Vec<StoredSegment>>, ServiceError> {
-        let rows: Vec<SegmentRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let dialect = connection.dialect();
+        let mut sql = Sql::new(format!(
             r#"SELECT {SEGMENT_COLUMNS} FROM "FerrofinIntroSkipperSegments"
-               WHERE "ItemId" IN (SELECT value FROM json_each(?1))"#
-        )))
-        .bind(json_ids(item_ids)?)
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
+               WHERE "ItemId" IN (SELECT value FROM "#
+        ));
+        sql.push(json_array_each("?1", dialect));
+        sql.push(")");
+        sql.bind(Value::Text(json_ids(item_ids)?));
+        let rows = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         let mut by_item: HashMap<Uuid, Vec<StoredSegment>> = HashMap::new();
-        for segment in rows.into_iter().filter_map(to_segment) {
+        for segment in rows.iter().filter_map(segment_row).filter_map(to_segment) {
             by_item.entry(segment.item_id).or_default().push(segment);
         }
         Ok(by_item)

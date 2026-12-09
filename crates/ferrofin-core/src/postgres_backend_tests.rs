@@ -523,6 +523,62 @@ async fn exercise_update_people(db: &Database) {
     assert_eq!(names, vec!["Alice", "Bob"]);
 }
 
+/// The Intro Skipper segment reads, including the `json_each` id expansion.
+async fn exercise_intro_skipper(db: &Database) {
+    use ferrofin_traits::intro_skipper::IntroSkipperStore as _;
+
+    use crate::intro_skipper_repository::FerrofinIntroSkipperStore;
+
+    let first = uuid::Uuid::new_v4();
+    let second = uuid::Uuid::new_v4();
+    let mut connection = db.acquire().await.expect("acquire");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "FerrofinIntroSkipperSegments""#))
+        .await
+        .expect("clear");
+    for id in [first, second] {
+        let mut insert = Sql::new(
+            r#"INSERT INTO "FerrofinIntroSkipperSegments" ("ItemId", "Type", "Start", "End")
+               VALUES (?, ?, ?, ?)"#,
+        );
+        insert
+            .bind(Value::Text(id.to_string()))
+            .bind(Value::Integer(0))
+            .bind(Value::Real(1.5))
+            .bind(Value::Real(30.0));
+        connection.execute(&insert).await.expect("segment");
+    }
+    drop(connection);
+
+    let store = FerrofinIntroSkipperStore::new(db.clone());
+    let one = store.segments(first).await.expect("segments");
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].item_id, first);
+    assert!((one[0].start - 1.5).abs() < f64::EPSILON);
+
+    let many = store
+        .segments_of(&[first, second])
+        .await
+        .expect("segments_of");
+    assert_eq!(many.len(), 2);
+    assert_eq!(many[&first].len(), 1);
+    assert_eq!(many[&second].len(), 1);
+}
+
+#[tokio::test]
+async fn intro_skipper_segments_read_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_intro_skipper(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_intro_skipper(&test.db).await;
+    test.cleanup().await;
+}
+
 #[tokio::test]
 async fn update_people_runs_on_both_backends() {
     let sqlite = Database::connect_in_memory().await.expect("sqlite");
