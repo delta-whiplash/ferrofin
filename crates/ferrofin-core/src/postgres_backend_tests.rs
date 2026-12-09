@@ -660,6 +660,68 @@ async fn exercise_intro_skipper_writes(db: &Database) {
     let segments = store.segments(episode).await.expect("segments");
     assert_eq!(segments.len(), 1);
     assert!(segments[0].is_user_provided);
+
+    // set_episode_ids overwrites the season state's list and hash.
+    store
+        .set_episode_ids(season, mode, &[episode], "hash")
+        .await
+        .expect("episode ids");
+    let states = store.season_states(season).await.expect("states");
+    assert!(states[&mode].episode_ids.contains(&episode));
+    assert_eq!(states[&mode].config_hash, "hash");
+
+    // retain_seasons keeps the named season and drops every other one.
+    store.retain_seasons(&[season]).await.expect("retain");
+    assert!(
+        store
+            .season_states(season)
+            .await
+            .expect("states")
+            .contains_key(&mode)
+    );
+    store
+        .retain_seasons(&[uuid::Uuid::new_v4()])
+        .await
+        .expect("retain other");
+    assert!(
+        store
+            .season_states(season)
+            .await
+            .expect("states")
+            .is_empty()
+    );
+
+    // delete_items removes every segment of the item.
+    store.delete_items(&[episode]).await.expect("delete items");
+    assert_eq!(store.segments(episode).await.expect("segments"), Vec::new());
+
+    // clean_stale_automatic removes an automatic segment of another config,
+    // and prune_invalid a non-positive end.
+    let mut connection = db.acquire().await.expect("acquire");
+    for (config_hash, end) in [("old", 10.0), ("new", 0.0)] {
+        let mut segment = Sql::new(
+            r#"INSERT INTO "FerrofinIntroSkipperSegments"
+               ("ItemId", "Type", "Start", "End", "IsUserProvided", "ConfigHash")
+               VALUES (?, ?, ?, ?, 0, ?)"#,
+        );
+        segment
+            .bind(Value::Text(episode.to_string()))
+            .bind(Value::Integer(i64::from(mode.value())))
+            .bind(Value::Real(0.0))
+            .bind(Value::Real(end))
+            .bind(Value::Text(config_hash.to_owned()));
+        connection.execute(&segment).await.expect("segment");
+    }
+    drop(connection);
+
+    let cleaned = store
+        .clean_stale_automatic(&[episode], mode, "new")
+        .await
+        .expect("clean");
+    assert_eq!(cleaned, 1);
+    let pruned = store.prune_invalid().await.expect("prune");
+    assert_eq!(pruned, 1);
+    assert_eq!(store.segments(episode).await.expect("segments"), Vec::new());
 }
 
 #[tokio::test]

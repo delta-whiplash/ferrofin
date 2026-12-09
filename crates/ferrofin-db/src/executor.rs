@@ -113,6 +113,28 @@ impl Database {
         }
     }
 
+    /// Takes a connection for writes.
+    ///
+    /// # Errors
+    /// A pool error.
+    ///
+    /// # Panics
+    /// Only if the backend reported PostgreSQL but held no PostgreSQL pool,
+    /// which cannot happen.
+    pub async fn acquire_writer(&self) -> Result<DbConnection, ExecError> {
+        match self.backend() {
+            crate::backend::DatabaseBackend::Sqlite => {
+                Ok(DbConnection::Sqlite(self.writer().acquire().await?))
+            }
+            crate::backend::DatabaseBackend::Postgres => Ok(DbConnection::Postgres(
+                self.postgres_pool()
+                    .expect("backend said postgres")
+                    .acquire()
+                    .await?,
+            )),
+        }
+    }
+
     /// Starts a write transaction.
     ///
     /// # Errors

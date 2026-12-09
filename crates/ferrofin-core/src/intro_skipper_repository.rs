@@ -162,20 +162,28 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
 
     async fn retain_seasons(&self, season_ids: &[Uuid]) -> Result<(), ServiceError> {
         let ids = json_ids(season_ids)?;
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let dialect = tx.dialect();
         for table in [
             "FerrofinIntroSkipperSeasonStates",
             "FerrofinIntroSkipperDisabledEpisodes",
         ] {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                r#"DELETE FROM "{table}" WHERE "SeasonId" NOT IN (SELECT value FROM json_each(?1))"#
-            )))
-            .bind(&ids)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            let mut sql = Sql::new(format!(
+                r#"DELETE FROM "{table}" WHERE "SeasonId" NOT IN ({})"#,
+                json_array_values("?1", dialect, "text")
+            ));
+            sql.bind(Value::Text(ids.clone()));
+            tx.execute(&sql)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
         }
-        tx.commit().await.map_err(db_err)
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))
     }
 
     async fn update_timestamp(&self, segment: StoredSegment) -> Result<bool, ServiceError> {
@@ -313,42 +321,58 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             return Ok(0);
         }
         let (start, end) = range.unwrap_or_default();
-        let result = sqlx::query(
+        let mut connection = self
+            .db
+            .acquire_writer()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(
             r#"DELETE FROM "FerrofinIntroSkipperSegments"
                WHERE "ItemId" = ?1 AND "Type" = ?2
                  AND (?3 = 0 OR (abs("Start" - ?4) <= ?6 AND abs("End" - ?5) <= ?6))"#,
-        )
-        .bind(item_id.to_string())
-        .bind(mode.value())
-        .bind(range.is_some())
-        .bind(start)
-        .bind(end)
-        .bind(SEGMENT_COMPARISON_EPSILON)
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
-        Ok(result.rows_affected())
+        );
+        sql.bind(Value::Text(item_id.to_string()));
+        sql.bind(Value::Integer(i64::from(mode.value())));
+        sql.bind(Value::Integer(i64::from(range.is_some())));
+        sql.bind(Value::Real(start));
+        sql.bind(Value::Real(end));
+        sql.bind(Value::Real(SEGMENT_COMPARISON_EPSILON));
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))
     }
 
     async fn delete_mode(&self, mode: AnalysisMode) -> Result<u64, ServiceError> {
-        let result = sqlx::query(r#"DELETE FROM "FerrofinIntroSkipperSegments" WHERE "Type" = ?1"#)
-            .bind(mode.value())
-            .execute(self.db.writer())
+        let mut connection = self
+            .db
+            .acquire_writer()
             .await
-            .map_err(db_err)?;
-        Ok(result.rows_affected())
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(r#"DELETE FROM "FerrofinIntroSkipperSegments" WHERE "Type" = ?1"#);
+        sql.bind(Value::Integer(i64::from(mode.value())));
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))
     }
 
     async fn delete_items(&self, item_ids: &[Uuid]) -> Result<u64, ServiceError> {
-        let result = sqlx::query(
-            r#"DELETE FROM "FerrofinIntroSkipperSegments"
-               WHERE "ItemId" IN (SELECT value FROM json_each(?1))"#,
-        )
-        .bind(json_ids(item_ids)?)
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
-        Ok(result.rows_affected())
+        let mut connection = self
+            .db
+            .acquire_writer()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let dialect = connection.dialect();
+        let mut sql = Sql::new(format!(
+            r#"DELETE FROM "FerrofinIntroSkipperSegments" WHERE "ItemId" IN ({})"#,
+            json_array_values("?1", dialect, "text")
+        ));
+        sql.bind(Value::Text(json_ids(item_ids)?));
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))
     }
 
     async fn excluded_episodes(&self, season_id: Uuid) -> Result<HashSet<Uuid>, ServiceError> {
@@ -404,23 +428,35 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
     }
 
     async fn stored_item_ids(&self) -> Result<Vec<Uuid>, ServiceError> {
-        let rows: Vec<(String,)> =
-            sqlx::query_as(r#"SELECT DISTINCT "ItemId" FROM "FerrofinIntroSkipperSegments""#)
-                .fetch_all(self.db.pool())
-                .await
-                .map_err(db_err)?;
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let rows = connection
+            .fetch_all(&Sql::new(
+                r#"SELECT DISTINCT "ItemId" FROM "FerrofinIntroSkipperSegments""#,
+            ))
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(rows
-            .into_iter()
-            .filter_map(|(id,)| Uuid::parse_str(&id).ok())
+            .iter()
+            .filter_map(|row| Uuid::parse_str(row.text("ItemId")?).ok())
             .collect())
     }
 
     async fn prune_invalid(&self) -> Result<u64, ServiceError> {
-        let result = sqlx::query(r#"DELETE FROM "FerrofinIntroSkipperSegments" WHERE "End" <= 0"#)
-            .execute(self.db.writer())
+        let mut connection = self
+            .db
+            .acquire_writer()
             .await
-            .map_err(db_err)?;
-        Ok(result.rows_affected())
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        connection
+            .execute(&Sql::new(
+                r#"DELETE FROM "FerrofinIntroSkipperSegments" WHERE "End" <= 0"#,
+            ))
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))
     }
     async fn season_states(
         &self,
@@ -470,19 +506,25 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         episode_ids: &[Uuid],
         config_hash: &str,
     ) -> Result<(), ServiceError> {
-        sqlx::query(
+        let mut connection = self
+            .db
+            .acquire_writer()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(
             r#"INSERT INTO "FerrofinIntroSkipperSeasonStates" ("SeasonId", "Type", "EpisodeIds", "ConfigHash")
                VALUES (?1, ?2, ?3, ?4)
                ON CONFLICT ("SeasonId", "Type") DO UPDATE SET
                    "EpisodeIds" = excluded."EpisodeIds", "ConfigHash" = excluded."ConfigHash""#,
-        )
-        .bind(season_id.to_string())
-        .bind(mode.value())
-        .bind(json_ids(episode_ids)?)
-        .bind(config_hash)
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
+        );
+        sql.bind(Value::Text(season_id.to_string()));
+        sql.bind(Value::Integer(i64::from(mode.value())));
+        sql.bind(Value::Text(json_ids(episode_ids)?));
+        sql.bind(Value::Text(config_hash.to_owned()));
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(())
     }
 
@@ -537,18 +579,25 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         mode: AnalysisMode,
         config_hash: &str,
     ) -> Result<u64, ServiceError> {
-        let result = sqlx::query(
+        let mut connection = self
+            .db
+            .acquire_writer()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let dialect = connection.dialect();
+        let mut sql = Sql::new(format!(
             r#"DELETE FROM "FerrofinIntroSkipperSegments"
-               WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND "Type" = ?2
+               WHERE "ItemId" IN ({}) AND "Type" = ?2
                  AND "IsUserProvided" = 0 AND "ConfigHash" <> ?3"#,
-        )
-        .bind(json_ids(item_ids)?)
-        .bind(mode.value())
-        .bind(config_hash)
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
-        Ok(result.rows_affected())
+            json_array_values("?1", dialect, "text")
+        ));
+        sql.bind(Value::Text(json_ids(item_ids)?));
+        sql.bind(Value::Integer(i64::from(mode.value())));
+        sql.bind(Value::Text(config_hash.to_owned()));
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))
     }
 
     async fn record_settled(
