@@ -26,8 +26,12 @@ use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
+use ferrofin_db::backend::DbDialect;
+use ferrofin_db::dialect::{Sql, json_array_each};
 use ferrofin_db::entities::base_items::PeopleEntity;
+use ferrofin_db::executor::DbExec;
 use ferrofin_db::store::{datetime_to_db, guid_to_db, opt_datetime_to_db};
+use ferrofin_db::transfer::Value;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::querying::QueryResult;
 use sqlx::QueryBuilder;
@@ -1141,7 +1145,7 @@ async fn insert_credit_rows(
 /// (v12.4 `PeopleRepository.cs:263-275`). Their `Person` items stay for the
 /// "Refresh People" task, as upstream leaves them.
 pub(crate) async fn delete_credits_without_mapping(
-    conn: &mut SqliteConnection,
+    conn: &mut dyn DbExec,
     candidates: &[String],
 ) -> Result<(), ServiceError> {
     if candidates.is_empty() {
@@ -1150,17 +1154,23 @@ pub(crate) async fn delete_credits_without_mapping(
     // One JSON array bind, so a whole library's credits need no chunking.
     let candidates =
         serde_json::to_string(candidates).map_err(|e| ServiceError::Backend(e.to_string()))?;
-    sqlx::query(DELETE_CREDITS_WITHOUT_MAPPING_SQL)
-        .bind(candidates)
-        .execute(conn)
+    let mut sql = delete_credits_without_mapping_sql(conn.dialect());
+    sql.bind(Value::Text(candidates));
+    conn.execute(&sql)
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 
-const DELETE_CREDITS_WITHOUT_MAPPING_SQL: &str = r#"DELETE FROM "Peoples"
-   WHERE "Id" IN (SELECT value FROM json_each(?1))
-     AND NOT EXISTS (SELECT 1 FROM "PeopleBaseItemMap" m WHERE m."PeopleId" = "Peoples"."Id")"#;
+/// The uncredited-person delete, in `dialect`'s spelling.
+fn delete_credits_without_mapping_sql(dialect: DbDialect) -> Sql {
+    let mut sql = Sql::new(r#"DELETE FROM "Peoples" WHERE "Id" IN (SELECT value FROM "#);
+    sql.push(json_array_each("?1", dialect));
+    sql.push(
+        r#") AND NOT EXISTS (SELECT 1 FROM "PeopleBaseItemMap" m WHERE m."PeopleId" = "Peoples"."Id")"#,
+    );
+    sql
+}
 
 /// The stored `Peoples` rows (`Id`, `Name`, `PersonType`) whose name matches
 /// one of `count` names (`?1`…) under `COLLATE NOCASE`.
@@ -3854,7 +3864,8 @@ mod tests {
         let db = test_db().await;
         let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "EXPLAIN QUERY PLAN {}",
-            super::DELETE_CREDITS_WITHOUT_MAPPING_SQL
+            super::delete_credits_without_mapping_sql(ferrofin_db::backend::DbDialect::Sqlite)
+                .render(ferrofin_db::backend::DbDialect::Sqlite)
         )))
         .bind("[]")
         .fetch_all(db.pool())

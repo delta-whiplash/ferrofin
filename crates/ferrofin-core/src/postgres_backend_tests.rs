@@ -126,3 +126,79 @@ async fn postgres_round_trips_a_transaction() {
     exercise(&test.db).await;
     test.cleanup().await;
 }
+
+/// Seeds two people, maps one of them to an item, and deletes both through the
+/// ported function: only the unmapped one goes.
+async fn exercise_delete_credits(db: &Database) {
+    use crate::people_repository::delete_credits_without_mapping;
+
+    let mut connection = db.acquire().await.expect("acquire");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "PeopleBaseItemMap""#))
+        .await
+        .expect("clear map");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "Peoples""#))
+        .await
+        .expect("clear peoples");
+    for (id, name) in [("person-1", "Mapped"), ("person-2", "Unmapped")] {
+        let mut insert =
+            Sql::new(r#"INSERT INTO "Peoples" ("Id", "Name", "PersonType") VALUES (?, ?, ?)"#);
+        insert
+            .bind(Value::Text(id.to_owned()))
+            .bind(Value::Text(name.to_owned()))
+            .bind_typed(Value::Null, "text");
+        connection.execute(&insert).await.expect("person");
+    }
+    // The FK target, with BaseItems' nine NOT NULL columns and no default.
+    let item = "test-item-1";
+    let mut insert_item = Sql::new(
+        r#"INSERT INTO "BaseItems"
+           ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+            "IsSeries", "IsVirtualItem", "Type")
+           VALUES (?, 0, 0, 0, 0, 0, 0, 0, ?)"#,
+    );
+    insert_item
+        .bind(Value::Text(item.to_owned()))
+        .bind(Value::Text("Movie".to_owned()));
+    connection.execute(&insert_item).await.expect("item");
+    let mut mapping = Sql::new(
+        r#"INSERT INTO "PeopleBaseItemMap" ("ItemId", "PeopleId", "Role", "ListOrder", "SortOrder")
+           VALUES (?, ?, ?, ?, ?)"#,
+    );
+    mapping
+        .bind(Value::Text(item.to_owned()))
+        .bind(Value::Text("person-1".to_owned()))
+        .bind(Value::Text("Actor".to_owned()))
+        .bind(Value::Integer(0))
+        .bind(Value::Integer(0));
+    connection.execute(&mapping).await.expect("mapping");
+
+    delete_credits_without_mapping(
+        &mut connection,
+        &["person-1".to_owned(), "person-2".to_owned()],
+    )
+    .await
+    .expect("delete");
+
+    let rows = connection
+        .fetch_all(&Sql::new(r#"SELECT "Id" FROM "Peoples" ORDER BY "Id""#))
+        .await
+        .expect("select");
+    let ids: Vec<&str> = rows.iter().filter_map(|row| row.text("Id")).collect();
+    assert_eq!(ids, vec!["person-1"], "only the mapped person stays");
+}
+
+#[tokio::test]
+async fn delete_credits_without_mapping_keeps_only_mapped_people() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_delete_credits(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_delete_credits(&test.db).await;
+    test.cleanup().await;
+}
