@@ -5679,18 +5679,22 @@ async fn is_stored(conn: &mut dyn DbExec, id: Uuid) -> Result<bool, sqlx::Error>
 /// Then the row is deleted, its own data (streams, images, people, …) with
 /// it. A `loser` not stored is skipped. [`rekey_one_at`] brings the kept
 /// item's user-data rows into agreement once the move's folds are done.
+#[allow(clippy::too_many_lines)] // one fold, statement by statement
 async fn merge_one(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     (loser, to): (Uuid, Uuid),
     extra: bool,
     references: &[RekeyReference],
 ) -> Result<(), sqlx::Error> {
     let (from, into) = (guid_to_db(loser), guid_to_db(to));
-    let stored: Option<String> =
-        sqlx::query_scalar(r#"SELECT "Type" FROM "BaseItems" WHERE "Id" = ?1"#)
-            .bind(&from)
-            .fetch_optional(&mut *conn)
-            .await?;
+    let stored = {
+        let mut sql = Sql::new(r#"SELECT "Type" FROM "BaseItems" WHERE "Id" = ?1"#);
+        sql.bind(Value::Text(from.clone()));
+        conn.fetch_all(&sql)
+            .await?
+            .first()
+            .and_then(|row| row.text("Type").map(str::to_owned))
+    };
     let Some(loser_type) = stored else {
         return Ok(());
     };
@@ -5714,14 +5718,19 @@ async fn merge_one(
             if *cascades {
                 continue;
             }
-            let held = format!(r#"SELECT EXISTS (SELECT 1 FROM "{table}" WHERE "ItemId" = ?1)"#);
-            let held: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(held))
-                .bind(&into)
-                .fetch_one(&mut *conn)
-                .await?;
+            let mut sql = Sql::new(format!(
+                r#"SELECT EXISTS (SELECT 1 FROM "{table}" WHERE "ItemId" = ?1) AS "Held""#
+            ));
+            sql.bind(Value::Text(into.clone()));
+            let held = conn
+                .fetch_all(&sql)
+                .await?
+                .first()
+                .and_then(|row| row.integer("Held"))
+                .is_some_and(|value| value != 0);
             if !held {
                 statements.push(format!(
-                    r#"UPDATE OR IGNORE "{table}" SET "ItemId" = ?1 WHERE "ItemId" = ?2"#
+                    r#"UPDATE "{table}" SET "ItemId" = ?1 WHERE "ItemId" = ?2"#
                 ));
             }
             statements.push(format!(r#"DELETE FROM "{table}" WHERE "ItemId" = ?2"#));
@@ -5737,55 +5746,92 @@ async fn merge_one(
                          (SELECT "ParentId" FROM "{table}" WHERE "ChildId" = ?1)"#
                 ));
             }
-            statements.push(format!(
-                r#"UPDATE OR IGNORE "{table}" SET "{column}" = ?1 WHERE "{column}" = ?2"#
-            ));
+            match conn.dialect() {
+                DbDialect::Sqlite => statements.push(format!(
+                    r#"UPDATE OR IGNORE "{table}" SET "{column}" = ?1 WHERE "{column}" = ?2"#
+                )),
+                // PostgreSQL has no UPDATE OR IGNORE: drop the rows the
+                // rename would collide on (the DELETE below drops them anyway
+                // on SQLite), then rename the rest.
+                DbDialect::Postgres => {
+                    let key = postgres_primary_key(conn, table).await?;
+                    let conflict: Vec<String> = key
+                        .iter()
+                        .map(|column| format!(r#"x."{column}" = "{table}"."{column}""#))
+                        .collect();
+                    statements.push(format!(
+                        r#"DELETE FROM "{table}" AS t WHERE t."{column}" = ?2
+                           AND EXISTS (SELECT 1 FROM "{table}" AS x
+                                       WHERE {} AND x."{column}" = ?1)"#,
+                        conflict.join(" AND ")
+                    ));
+                    statements.push(format!(
+                        r#"UPDATE "{table}" SET "{column}" = ?1 WHERE "{column}" = ?2"#
+                    ));
+                }
+            }
             statements.push(format!(r#"DELETE FROM "{table}" WHERE "{column}" = ?2"#));
         }
-        for sql in statements {
-            sqlx::query(sqlx::AssertSqlSafe(sql))
-                .bind(&into)
-                .bind(&from)
-                .execute(&mut *conn)
-                .await?;
+        for text in statements {
+            let mut sql = Sql::new(text);
+            sql.bind(Value::Text(into.clone()));
+            sql.bind(Value::Text(from.clone()));
+            conn.execute(&sql).await?;
         }
     }
     // A version keyed by the loser's presentation key follows the target.
-    sqlx::query(
+    let mut sql = Sql::new(
         r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = ?1
            WHERE "PresentationUniqueKey" = ?2 AND "Id" <> ?3"#,
-    )
-    .bind(to.simple().to_string())
-    .bind(loser.simple().to_string())
-    .bind(&from)
-    .execute(&mut *conn)
-    .await?;
-    sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
-        .bind(&from)
-        .execute(&mut *conn)
-        .await?;
+    );
+    sql.bind(Value::Text(to.simple().to_string()));
+    sql.bind(Value::Text(loser.simple().to_string()));
+    sql.bind(Value::Text(from.clone()));
+    conn.execute(&sql).await?;
+    let mut sql = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#);
+    sql.bind(Value::Text(from.clone()));
+    conn.execute(&sql).await?;
     // The two rows linked to each other (one a version, an extra or an entry
     // of the other): the kept row names itself nowhere.
-    sqlx::query(
+    let mut sql = Sql::new(
         r#"UPDATE "BaseItems" SET "PrimaryVersionId" = NULL, "PresentationUniqueKey" = ?2
            WHERE "Id" = ?1 AND "PrimaryVersionId" = ?1"#,
-    )
-    .bind(&into)
-    .bind(to.simple().to_string())
-    .execute(&mut *conn)
-    .await?;
-    sqlx::query(r#"UPDATE "BaseItems" SET "OwnerId" = NULL WHERE "Id" = ?1 AND "OwnerId" = ?1"#)
-        .bind(&into)
-        .execute(&mut *conn)
-        .await?;
+    );
+    sql.bind(Value::Text(into.clone()));
+    sql.bind(Value::Text(to.simple().to_string()));
+    conn.execute(&sql).await?;
+    let mut sql =
+        Sql::new(r#"UPDATE "BaseItems" SET "OwnerId" = NULL WHERE "Id" = ?1 AND "OwnerId" = ?1"#);
+    sql.bind(Value::Text(into.clone()));
+    conn.execute(&sql).await?;
     for table in link_tables(references) {
-        let sql = format!(r#"DELETE FROM "{table}" WHERE "ParentId" = ?1 AND "ChildId" = ?1"#);
-        sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(&into)
-            .execute(&mut *conn)
-            .await?;
+        let mut sql = Sql::new(format!(
+            r#"DELETE FROM "{table}" WHERE "ParentId" = ?1 AND "ChildId" = ?1"#
+        ));
+        sql.bind(Value::Text(into.clone()));
+        conn.execute(&sql).await?;
     }
     Ok(())
+}
+
+/// The primary-key columns of `table`, in key order, on PostgreSQL.
+async fn postgres_primary_key(
+    conn: &mut dyn DbExec,
+    table: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    let mut sql = Sql::new(
+        r"SELECT a.attname FROM pg_index i
+           JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+           WHERE i.indrelid = $1::regclass AND i.indisprimary
+           ORDER BY array_position(i.indkey, a.attnum)",
+    );
+    sql.bind(Value::Text(format!("\"{table}\"")));
+    Ok(conn
+        .fetch_all(&sql)
+        .await?
+        .iter()
+        .filter_map(|row| row.text("attname").map(str::to_owned))
+        .collect())
 }
 
 /// [`merge_one`]'s user data: `loser`'s rows move to `to`, its guid-keyed
