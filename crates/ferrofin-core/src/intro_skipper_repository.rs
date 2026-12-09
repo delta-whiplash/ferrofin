@@ -10,10 +10,11 @@ use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
+use ferrofin_db::backend::DbDialect;
 use ferrofin_db::dialect::{
     Sql, insert_or_ignore, json_array_each, json_array_values, json_list_has, json_list_without,
 };
-use ferrofin_db::executor::DbRow;
+use ferrofin_db::executor::{DbExec, DbRow};
 use ferrofin_db::transfer::Value;
 use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction};
 use ferrofin_model::json::enums::JsonEnum as _;
@@ -754,23 +755,22 @@ fn spellings(id: Uuid) -> (String, String) {
 /// # Errors
 /// A database failure (the caller's savepoint undoes the move).
 pub(crate) async fn move_item_rows(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     from: Uuid,
     to: Uuid,
     listed: bool,
 ) -> Result<(), sqlx::Error> {
     let (to_lower, to_upper) = spellings(to);
-    for sql in [
+    for statement in [
         r#"DELETE FROM "FerrofinIntroSkipperSegments" WHERE "ItemId" IN (?1, ?2)"#,
         r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes"
            WHERE "EpisodeId" IN (?1, ?2) OR "SeasonId" IN (?1, ?2)"#,
         r#"DELETE FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" IN (?1, ?2)"#,
     ] {
-        sqlx::query(sql)
-            .bind(&to_lower)
-            .bind(&to_upper)
-            .execute(&mut *conn)
-            .await?;
+        let mut sql = Sql::new(statement);
+        sql.bind(Value::Text(to_lower.clone()));
+        sql.bind(Value::Text(to_upper.clone()));
+        conn.execute(&sql).await?;
     }
     carry_rows(conn, from, to, listed).await
 }
@@ -804,14 +804,14 @@ pub(crate) fn listable_type(type_name: &str) -> bool {
 /// # Errors
 /// A database failure (the caller's savepoint undoes the fold).
 pub(crate) async fn fold_item_rows(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     loser: Uuid,
     kept: Uuid,
     listed: bool,
 ) -> Result<(), sqlx::Error> {
     let (loser_lower, loser_upper) = spellings(loser);
     let (kept_lower, kept_upper) = spellings(kept);
-    for sql in [
+    for statement in [
         // The kept row's analysed segments of a mode the loser's user set…
         r#"DELETE FROM "FerrofinIntroSkipperSegments" AS k
            WHERE k."ItemId" IN (?3, ?4) AND k."IsUserProvided" = 0
@@ -841,13 +841,12 @@ pub(crate) async fn fold_item_rows(
              AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSeasonStates" AS k
                          WHERE k."SeasonId" IN (?3, ?4) AND k."Type" = l."Type")"#,
     ] {
-        sqlx::query(sql)
-            .bind(&loser_lower)
-            .bind(&loser_upper)
-            .bind(&kept_lower)
-            .bind(&kept_upper)
-            .execute(&mut *conn)
-            .await?;
+        let mut sql = Sql::new(statement);
+        sql.bind(Value::Text(loser_lower.clone()));
+        sql.bind(Value::Text(loser_upper.clone()));
+        sql.bind(Value::Text(kept_lower.clone()));
+        sql.bind(Value::Text(kept_upper.clone()));
+        conn.execute(&sql).await?;
     }
     carry_rows(conn, loser, kept, listed).await
 }
@@ -859,66 +858,167 @@ pub(crate) async fn fold_item_rows(
 /// a mode's state). A rename that would meet a primary key (an exclusion or
 /// a mode's state the target already holds) leaves the target's row, and
 /// the source's is dropped.
+/// Runs one statement with its binds, in order.
+async fn run(conn: &mut dyn DbExec, text: &str, binds: &[Value]) -> Result<(), sqlx::Error> {
+    let mut sql = Sql::new(text);
+    for bind in binds {
+        sql.bind(bind.clone());
+    }
+    conn.execute(&sql).await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)] // one rename, statement by statement
 async fn carry_rows(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     from: Uuid,
     to: Uuid,
     listed: bool,
 ) -> Result<(), sqlx::Error> {
     let (to_lower, to_upper) = spellings(to);
-    for sql in [
-        // `to`'s segments of a mode its lowercase rows hold go in the
-        // upper-case spelling; the rest take the lowercase one.
+    let text = |value: &str| Value::Text(value.to_owned());
+    // `UPDATE OR IGNORE` (SQLite only) is written as a plain UPDATE that skips
+    // a row whose new key the target already holds: the following DELETE then
+    // drops the skipped row, the same net effect on both backends.
+    run(
+        conn,
         r#"DELETE FROM "FerrofinIntroSkipperSegments" AS u
-           WHERE u."ItemId" = ?2
-             AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS l
-                         WHERE l."ItemId" = ?1 AND l."Type" = u."Type")"#,
-        r#"UPDATE "FerrofinIntroSkipperSegments" SET "ItemId" = ?1 WHERE "ItemId" = ?2"#,
-        r#"UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "EpisodeId" = ?1
-           WHERE "EpisodeId" = ?2"#,
-        r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" = ?2"#,
-        r#"UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "SeasonId" = ?1
-           WHERE "SeasonId" = ?2"#,
-        r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "SeasonId" = ?2"#,
-        r#"UPDATE OR IGNORE "FerrofinIntroSkipperSeasonStates" SET "SeasonId" = ?1
-           WHERE "SeasonId" = ?2"#,
-        r#"DELETE FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" = ?2"#,
-    ] {
-        sqlx::query(sql)
-            .bind(&to_lower)
-            .bind(&to_upper)
-            .execute(&mut *conn)
-            .await?;
-    }
+           WHERE u."ItemId" = ? AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS l
+                                           WHERE l."ItemId" = ? AND l."Type" = u."Type")"#,
+        &[text(&to_upper), text(&to_lower)],
+    )
+    .await?;
+    run(
+        conn,
+        r#"UPDATE "FerrofinIntroSkipperSegments" SET "ItemId" = ? WHERE "ItemId" = ?"#,
+        &[text(&to_lower), text(&to_upper)],
+    )
+    .await?;
+    run(
+        conn,
+        r#"UPDATE "FerrofinIntroSkipperDisabledEpisodes" SET "EpisodeId" = ?
+           WHERE "EpisodeId" = ?
+             AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperDisabledEpisodes" AS x
+                             WHERE x."SeasonId" = "FerrofinIntroSkipperDisabledEpisodes"."SeasonId"
+                               AND x."EpisodeId" = ?)"#,
+        &[text(&to_lower), text(&to_upper), text(&to_lower)],
+    )
+    .await?;
+    run(
+        conn,
+        r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" = ?"#,
+        &[text(&to_upper)],
+    )
+    .await?;
+    run(
+        conn,
+        r#"UPDATE "FerrofinIntroSkipperDisabledEpisodes" SET "SeasonId" = ?
+           WHERE "SeasonId" = ?
+             AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperDisabledEpisodes" AS x
+                             WHERE x."EpisodeId" = "FerrofinIntroSkipperDisabledEpisodes"."EpisodeId"
+                               AND x."SeasonId" = ?)"#,
+        &[text(&to_lower), text(&to_upper), text(&to_lower)],
+    )
+    .await?;
+    run(
+        conn,
+        r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "SeasonId" = ?"#,
+        &[text(&to_upper)],
+    )
+    .await?;
+    run(
+        conn,
+        r#"UPDATE "FerrofinIntroSkipperSeasonStates" SET "SeasonId" = ?
+           WHERE "SeasonId" = ?
+             AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSeasonStates" AS x
+                             WHERE x."Type" = "FerrofinIntroSkipperSeasonStates"."Type"
+                               AND x."SeasonId" = ?)"#,
+        &[text(&to_lower), text(&to_upper), text(&to_lower)],
+    )
+    .await?;
+    run(
+        conn,
+        r#"DELETE FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" = ?"#,
+        &[text(&to_upper)],
+    )
+    .await?;
+
     let (from_lower, from_upper) = spellings(from);
-    for sql in [
-        r#"UPDATE "FerrofinIntroSkipperSegments" SET "ItemId" = ?3 WHERE "ItemId" IN (?1, ?2)"#,
-        r#"UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "EpisodeId" = ?3
-           WHERE "EpisodeId" IN (?1, ?2)"#,
-        r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" IN (?1, ?2)"#,
-        r#"UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "SeasonId" = ?3
-           WHERE "SeasonId" IN (?1, ?2)"#,
-        r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "SeasonId" IN (?1, ?2)"#,
-        r#"UPDATE OR IGNORE "FerrofinIntroSkipperSeasonStates" SET "SeasonId" = ?3
-           WHERE "SeasonId" IN (?1, ?2)"#,
-        r#"DELETE FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" IN (?1, ?2)"#,
-    ] {
-        sqlx::query(sql)
-            .bind(&from_lower)
-            .bind(&from_upper)
-            .bind(&to_lower)
-            .execute(&mut *conn)
-            .await?;
-    }
+    run(
+        conn,
+        r#"UPDATE "FerrofinIntroSkipperSegments" SET "ItemId" = ? WHERE "ItemId" IN (?, ?)"#,
+        &[text(&to_lower), text(&from_lower), text(&from_upper)],
+    )
+    .await?;
+    run(
+        conn,
+        r#"UPDATE "FerrofinIntroSkipperDisabledEpisodes" SET "EpisodeId" = ?
+           WHERE "EpisodeId" IN (?, ?)
+             AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperDisabledEpisodes" AS x
+                             WHERE x."SeasonId" = "FerrofinIntroSkipperDisabledEpisodes"."SeasonId"
+                               AND x."EpisodeId" = ?)"#,
+        &[
+            text(&to_lower),
+            text(&from_lower),
+            text(&from_upper),
+            text(&to_lower),
+        ],
+    )
+    .await?;
+    run(
+        conn,
+        r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" IN (?, ?)"#,
+        &[text(&from_lower), text(&from_upper)],
+    )
+    .await?;
+    run(
+        conn,
+        r#"UPDATE "FerrofinIntroSkipperDisabledEpisodes" SET "SeasonId" = ?
+           WHERE "SeasonId" IN (?, ?)
+             AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperDisabledEpisodes" AS x
+                             WHERE x."EpisodeId" = "FerrofinIntroSkipperDisabledEpisodes"."EpisodeId"
+                               AND x."SeasonId" = ?)"#,
+        &[text(&to_lower), text(&from_lower), text(&from_upper), text(&to_lower)],
+    )
+    .await?;
+    run(
+        conn,
+        r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "SeasonId" IN (?, ?)"#,
+        &[text(&from_lower), text(&from_upper)],
+    )
+    .await?;
+    run(
+        conn,
+        r#"UPDATE "FerrofinIntroSkipperSeasonStates" SET "SeasonId" = ?
+           WHERE "SeasonId" IN (?, ?)
+             AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSeasonStates" AS x
+                             WHERE x."Type" = "FerrofinIntroSkipperSeasonStates"."Type"
+                               AND x."SeasonId" = ?)"#,
+        &[
+            text(&to_lower),
+            text(&from_lower),
+            text(&from_upper),
+            text(&to_lower),
+        ],
+    )
+    .await?;
+    run(
+        conn,
+        r#"DELETE FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" IN (?, ?)"#,
+        &[text(&from_lower), text(&from_upper)],
+    )
+    .await?;
+
     if !listed {
         return Ok(());
     }
-    // The id lists, element-wise (either spelling), in their order, without
-    // a duplicate where the list already named `to`. `instr` finds the rows
-    // to touch without parsing every list; one that is not JSON is left as
-    // it is (it reads as empty, `id_set`).
-    let renamed = |column: &str| {
-        format!(
+    // The id lists, element-wise (either spelling), in their order, without a
+    // duplicate where the list already named `to`. PostgreSQL has no
+    // json_group_array over json_each, so it aggregates jsonb elements with an
+    // explicit order; `instr` is `strpos`.
+    let dialect = conn.dialect();
+    let renamed = |column: &str| match dialect {
+        DbDialect::Sqlite => format!(
             r#""{column}" = CASE WHEN json_valid("{column}") THEN (
                    SELECT json_group_array(v) FROM (
                        SELECT CASE WHEN lower(e.value) = ?1 THEN ?2 ELSE e.value END AS v,
@@ -926,20 +1026,35 @@ async fn carry_rows(
                        FROM json_each("{column}") AS e
                        GROUP BY v ORDER BY k))
                ELSE "{column}" END"#
-        )
+        ),
+        DbDialect::Postgres => format!(
+            r#""{column}" = CASE WHEN "{column}" ~ '^\s*\[' THEN
+                   (coalesce((SELECT json_agg(v ORDER BY k) FROM (
+                       SELECT CASE WHEN lower(e.value) = ?1 THEN ?2 ELSE e.value END AS v,
+                              min(e.ord) AS k
+                       FROM jsonb_array_elements_text("{column}"::jsonb)
+                            WITH ORDINALITY AS e(value, ord)
+                       GROUP BY v) AS s), '[]'::json))::text
+               ELSE "{column}" END"#
+        ),
     };
-    let sql = format!(
-        r#"UPDATE "FerrofinIntroSkipperSeasonStates" SET {}, {}
-           WHERE instr(lower("EpisodeIds"), ?1) > 0
-              OR instr(lower("SettledReanalysisEpisodeIds"), ?1) > 0"#,
-        renamed("EpisodeIds"),
-        renamed("SettledReanalysisEpisodeIds"),
-    );
-    sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(&from_lower)
-        .bind(&to_lower)
-        .execute(&mut *conn)
-        .await?;
+    let found = |column: &str| match dialect {
+        DbDialect::Sqlite => format!(r#"instr(lower("{column}"), ?1)"#),
+        DbDialect::Postgres => format!(r#"strpos(lower("{column}"), ?1)"#),
+    };
+    run(
+        conn,
+        &format!(
+            r#"UPDATE "FerrofinIntroSkipperSeasonStates" SET {}, {}
+               WHERE {} > 0 OR {} > 0"#,
+            renamed("EpisodeIds"),
+            renamed("SettledReanalysisEpisodeIds"),
+            found("EpisodeIds"),
+            found("SettledReanalysisEpisodeIds"),
+        ),
+        &[text(&from_lower), text(&to_lower)],
+    )
+    .await?;
     Ok(())
 }
 

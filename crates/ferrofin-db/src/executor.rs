@@ -34,6 +34,15 @@ pub enum ExecError {
     UnsupportedType(String),
 }
 
+impl From<ExecError> for sqlx::Error {
+    fn from(error: ExecError) -> Self {
+        match error {
+            ExecError::Sqlx(error) => error,
+            other => Self::Protocol(other.to_string()),
+        }
+    }
+}
+
 /// One row from either backend, columns by name.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DbRow {

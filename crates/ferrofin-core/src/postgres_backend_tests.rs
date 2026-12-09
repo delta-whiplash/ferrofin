@@ -748,6 +748,138 @@ async fn exercise_intro_skipper_writes(db: &Database) {
     assert_eq!(store.segments(episode).await.expect("segments"), Vec::new());
 }
 
+/// The re-key of an item's Intro Skipper rows: both spellings move, the JSON
+/// lists are rewritten without a duplicate, and exclusions follow.
+#[allow(clippy::too_many_lines)] // one linear scenario over the store
+async fn exercise_rekey(db: &Database) {
+    use ferrofin_db::store::guid_to_db;
+
+    use crate::intro_skipper_repository::move_item_rows;
+
+    let from = uuid::Uuid::new_v4();
+    let to = uuid::Uuid::new_v4();
+    let holder = uuid::Uuid::new_v4();
+
+    let mut connection = db.acquire_writer().await.expect("writer");
+    for table in [
+        "FerrofinIntroSkipperSegments",
+        "FerrofinIntroSkipperDisabledEpisodes",
+        "FerrofinIntroSkipperSeasonStates",
+    ] {
+        connection
+            .execute(&Sql::new(format!("DELETE FROM \"{table}\"")))
+            .await
+            .expect("clear");
+    }
+    // One segment in each spelling of the moved id.
+    for id in [from.to_string(), guid_to_db(from)] {
+        let mut insert = Sql::new(
+            r#"INSERT INTO "FerrofinIntroSkipperSegments" ("ItemId", "Type", "Start", "End")
+               VALUES (?, 0, 0, 1)"#,
+        );
+        insert.bind(Value::Text(id));
+        connection.execute(&insert).await.expect("segment");
+    }
+    // An exclusion on each side of the moved id.
+    for (season, episode) in [
+        (holder.to_string(), from.to_string()),
+        (from.to_string(), holder.to_string()),
+    ] {
+        let mut insert = Sql::new(
+            r#"INSERT INTO "FerrofinIntroSkipperDisabledEpisodes" ("SeasonId", "EpisodeId")
+               VALUES (?, ?)"#,
+        );
+        insert.bind(Value::Text(season)).bind(Value::Text(episode));
+        connection.execute(&insert).await.expect("exclusion");
+    }
+    // The moved id's own state, and a season whose list names both ids.
+    let mut insert = Sql::new(
+        r#"INSERT INTO "FerrofinIntroSkipperSeasonStates" ("SeasonId", "Type") VALUES (?, 0)"#,
+    );
+    insert.bind(Value::Text(from.to_string()));
+    connection.execute(&insert).await.expect("state");
+    let list = serde_json::to_string(&[to.to_string(), from.to_string()]).expect("json");
+    let mut insert = Sql::new(
+        r#"INSERT INTO "FerrofinIntroSkipperSeasonStates" ("SeasonId", "Type", "EpisodeIds")
+           VALUES (?, 1, ?)"#,
+    );
+    insert
+        .bind(Value::Text(holder.to_string()))
+        .bind(Value::Text(list));
+    connection.execute(&insert).await.expect("holder");
+    drop(connection);
+
+    let mut connection = db.acquire_writer().await.expect("writer");
+    move_item_rows(&mut connection, from, to, true)
+        .await
+        .expect("move rows");
+
+    let rows = connection
+        .fetch_all(&Sql::new(
+            r#"SELECT DISTINCT "ItemId" FROM "FerrofinIntroSkipperSegments""#,
+        ))
+        .await
+        .expect("segments");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text("ItemId"), Some(to.to_string().as_str()));
+
+    let mut exclusions: Vec<(String, String)> = connection
+        .fetch_all(&Sql::new(
+            r#"SELECT "SeasonId", "EpisodeId" FROM "FerrofinIntroSkipperDisabledEpisodes""#,
+        ))
+        .await
+        .expect("exclusions")
+        .iter()
+        .map(|row| {
+            (
+                row.text("SeasonId").unwrap_or_default().to_owned(),
+                row.text("EpisodeId").unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    exclusions.sort();
+    let mut expected = vec![
+        (holder.to_string(), to.to_string()),
+        (to.to_string(), holder.to_string()),
+    ];
+    expected.sort();
+    assert_eq!(exclusions, expected);
+
+    let states = connection
+        .fetch_all(&Sql::new(
+            r#"SELECT "SeasonId", "EpisodeIds" FROM "FerrofinIntroSkipperSeasonStates""#,
+        ))
+        .await
+        .expect("states");
+    assert!(
+        states
+            .iter()
+            .any(|row| row.text("SeasonId") == Some(to.to_string().as_str())),
+        "the moved state names the target"
+    );
+    let holder_row = states
+        .iter()
+        .find(|row| row.text("SeasonId") == Some(holder.to_string().as_str()))
+        .expect("holder");
+    let list: Vec<String> =
+        serde_json::from_str(holder_row.text("EpisodeIds").expect("list")).expect("json");
+    assert_eq!(list, vec![to.to_string()], "one entry, no duplicate");
+}
+
+#[tokio::test]
+async fn intro_skipper_rekey_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_rekey(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_rekey(&test.db).await;
+    test.cleanup().await;
+}
+
 #[tokio::test]
 async fn intro_skipper_writes_run_on_both_backends() {
     let sqlite = Database::connect_in_memory().await.expect("sqlite");
