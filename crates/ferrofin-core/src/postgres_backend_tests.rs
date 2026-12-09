@@ -866,6 +866,112 @@ async fn exercise_rekey(db: &Database) {
     assert_eq!(list, vec![to.to_string()], "one entry, no duplicate");
 }
 
+/// Two user-data rows for one user disagree; the later play wins and the other
+/// row is brought into line, the same on both backends.
+async fn exercise_agree_user_data(db: &Database) -> Vec<(String, i64, i64)> {
+    use ferrofin_db::store::guid_to_db;
+
+    use crate::item_persistence_service::agree_user_data;
+
+    let item = uuid::Uuid::from_u128(0x6000);
+    let user = uuid::Uuid::from_u128(0x6001);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    for (table, column, id) in [
+        ("UserData", "ItemId", guid_to_db(item)),
+        ("Users", "Id", guid_to_db(user)),
+        ("BaseItems", "Id", guid_to_db(item)),
+    ] {
+        let mut clear = Sql::new(format!("DELETE FROM \"{table}\" WHERE \"{column}\" = ?"));
+        clear.bind(Value::Text(id));
+        connection.execute(&clear).await.expect("clear");
+    }
+    let mut insert = Sql::new(
+        r#"INSERT INTO "BaseItems"
+           ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+            "IsSeries", "IsVirtualItem", "Type")
+           VALUES (?, 0, 0, 0, 0, 0, 0, 0, 'Movie')"#,
+    );
+    insert.bind(Value::Text(guid_to_db(item)));
+    connection.execute(&insert).await.expect("item");
+    // A user, with every column that has no default.
+    let mut insert = Sql::new(
+        r#"INSERT INTO "Users"
+           ("Id", "AuthenticationProviderId", "DisplayCollectionsView", "DisplayMissingEpisodes",
+            "EnableAutoLogin", "EnableLocalPassword", "EnableNextEpisodeAutoPlay",
+            "EnableUserPreferenceAccess", "HidePlayedInLatest", "InternalId",
+            "InvalidLoginAttemptCount", "MaxActiveSessions", "MustUpdatePassword",
+            "PasswordResetProviderId", "PlayDefaultAudioTrack", "RememberAudioSelections",
+            "RememberSubtitleSelections", "RowVersion", "SubtitleMode", "SyncPlayAccess", "Username")
+           VALUES (?, 'Default', 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 'Default', 0, 0, 0, 0, 0, 0, 'qa')"#,
+    );
+    insert.bind(Value::Text(guid_to_db(user)));
+    connection.execute(&insert).await.expect("user");
+    // Two rows for one user: the older play is the one that must give way.
+    for (key, played, favorite, plays) in [
+        ("key-a", "2024-01-01 00:00:00", 0_i64, 1_i64),
+        ("key-b", "2025-01-01 00:00:00", 1, 5),
+    ] {
+        let mut insert = Sql::new(
+            r#"INSERT INTO "UserData"
+               ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
+                "PlaybackPositionTicks", "Played", "LastPlayedDate")
+               VALUES (?, ?, ?, ?, ?, 0, 0, ?)"#,
+        );
+        insert
+            .bind(Value::Text(guid_to_db(item)))
+            .bind(Value::Text(guid_to_db(user)))
+            .bind(Value::Text(key.to_owned()))
+            .bind(Value::Integer(favorite))
+            .bind(Value::Integer(plays))
+            .bind(Value::Text(played.to_owned()));
+        connection.execute(&insert).await.expect("user data");
+    }
+    drop(connection);
+
+    let mut connection = db.acquire_writer().await.expect("writer");
+    agree_user_data(&mut connection, item).await.expect("agree");
+    let mut select = Sql::new(
+        r#"SELECT "CustomDataKey", "PlayCount", "IsFavorite" FROM "UserData"
+           WHERE "ItemId" = ? ORDER BY "CustomDataKey""#,
+    );
+    select.bind(Value::Text(guid_to_db(item)));
+    connection
+        .fetch_all(&select)
+        .await
+        .expect("read")
+        .iter()
+        .map(|row| {
+            (
+                row.text("CustomDataKey").unwrap_or_default().to_owned(),
+                row.integer("PlayCount").unwrap_or_default(),
+                row.integer("IsFavorite").unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn agree_user_data_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let expected = exercise_agree_user_data(&sqlite).await;
+    assert_eq!(expected.len(), 2);
+    assert!(
+        expected
+            .iter()
+            .all(|(_, plays, favorite)| *plays == 5 && *favorite == 1),
+        "the later play wins: {expected:?}"
+    );
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let actual = exercise_agree_user_data(&test.db).await;
+    test.cleanup().await;
+    assert_eq!(expected, actual, "both backends agree the same way");
+}
+
 /// The identity keys of a seeded episode, resolved through the ported chain.
 async fn exercise_load_keys(db: &Database) -> Option<Vec<String>> {
     use ferrofin_db::store::guid_to_db;

@@ -5819,18 +5819,40 @@ const USER_DATA_BEATS: &str = r#"(coalesce(julianday(l."LastPlayedDate"), -1)
 ///
 /// # Errors
 /// Returns [`ServiceError`] if the item's keys or the update fail.
-async fn agree_user_data(conn: &mut sqlx::SqliteConnection, to: Uuid) -> Result<(), ServiceError> {
+pub(crate) async fn agree_user_data(conn: &mut dyn DbExec, to: Uuid) -> Result<(), ServiceError> {
     let keys = crate::user_data_key_repository::load_keys(conn, to)
         .await?
         .unwrap_or_else(|| vec![to.to_string()]);
     let keys = serde_json::to_string(&keys).map_err(|e| ServiceError::backend(e.to_string()))?;
-    sqlx::query(AGREE_USER_DATA)
-        .bind(guid_to_db(to))
-        .bind(keys)
-        .execute(&mut *conn)
+    let mut sql = Sql::new(agree_user_data_sql(conn.dialect()));
+    sql.bind(Value::Text(guid_to_db(to)));
+    sql.bind(Value::Text(keys));
+    conn.execute(&sql)
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
+}
+
+/// [`AGREE_USER_DATA`] in `dialect`'s spelling: PostgreSQL expands the key list
+/// with its index, and orders the date as text (Jellyfin stores a fixed-width
+/// form) with NULLs last, as SQLite's `DESC` does, instead of `julianday`.
+fn agree_user_data_sql(dialect: DbDialect) -> String {
+    match dialect {
+        DbDialect::Sqlite => AGREE_USER_DATA.to_owned(),
+        DbDialect::Postgres => AGREE_USER_DATA
+            .replace(
+                r#"LEFT JOIN json_each(?2) AS k ON k.value = s."CustomDataKey""#,
+                r#"LEFT JOIN jsonb_array_elements_text(?2::jsonb) WITH ORDINALITY AS k(value, ord) ON k.value = s."CustomDataKey""#,
+            )
+            .replace(
+                "ORDER BY k.key IS NULL, k.key,",
+                "ORDER BY k.ord IS NULL, k.ord,",
+            )
+            .replace(
+                r#"julianday(s."LastPlayedDate") DESC"#,
+                r#"s."LastPlayedDate" DESC NULLS LAST"#,
+            ),
+    }
 }
 
 /// [`agree_user_data`]'s statement: item `?1`, its user-data keys `?2` (a
