@@ -220,7 +220,17 @@ mod tests {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Sql {
     text: String,
-    binds: Vec<Value>,
+    binds: Vec<Bind>,
+}
+
+/// One bound parameter: its value, and for PostgreSQL the type it takes (needed
+/// for NULL, whose type PostgreSQL fixes at parse time).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bind {
+    /// The value.
+    pub value: Value,
+    /// The PostgreSQL type, when the value does not imply one.
+    pub pg_type: Option<&'static str>,
 }
 
 impl Sql {
@@ -241,7 +251,20 @@ impl Sql {
 
     /// Appends one bound value.
     pub fn bind(&mut self, value: Value) -> &mut Self {
-        self.binds.push(value);
+        self.binds.push(Bind {
+            value,
+            pg_type: None,
+        });
+        self
+    }
+
+    /// Appends one bound value with the PostgreSQL type it takes (needed for
+    /// NULL).
+    pub fn bind_typed(&mut self, value: Value, pg_type: &'static str) -> &mut Self {
+        self.binds.push(Bind {
+            value,
+            pg_type: Some(pg_type),
+        });
         self
     }
 
@@ -253,7 +276,7 @@ impl Sql {
 
     /// The bound values, in placeholder order.
     #[must_use]
-    pub fn binds(&self) -> &[Value] {
+    pub fn binds(&self) -> &[Bind] {
         &self.binds
     }
 
@@ -268,7 +291,7 @@ impl Sql {
 
     /// The text and its values.
     #[must_use]
-    pub fn into_parts(self) -> (String, Vec<Value>) {
+    pub fn into_parts(self) -> (String, Vec<Bind>) {
         (self.text, self.binds)
     }
 }

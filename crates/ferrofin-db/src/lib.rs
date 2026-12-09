@@ -16,6 +16,7 @@ pub mod dialect;
 pub mod entities;
 pub mod enums;
 pub mod error;
+pub mod executor;
 pub mod export;
 pub mod item_data;
 pub mod normalized_usernames;
