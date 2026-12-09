@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
-use ferrofin_db::dialect::{Sql, json_array_each};
+use ferrofin_db::dialect::{Sql, insert_or_ignore, json_array_each, json_array_values};
 use ferrofin_db::executor::DbRow;
 use ferrofin_db::transfer::Value;
 use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction};
@@ -137,21 +137,27 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         season_id: Uuid,
         actions: &[(AnalysisMode, AnalyzerAction)],
     ) -> Result<(), ServiceError> {
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         for (mode, action) in actions {
-            sqlx::query(
+            let mut sql = Sql::new(
                 r#"INSERT INTO "FerrofinIntroSkipperSeasonStates" ("SeasonId", "Type", "Action")
                    VALUES (?1, ?2, ?3)
                    ON CONFLICT ("SeasonId", "Type") DO UPDATE SET "Action" = excluded."Action""#,
-            )
-            .bind(season_id.to_string())
-            .bind(mode.value())
-            .bind(action.value())
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            );
+            sql.bind(Value::Text(season_id.to_string()));
+            sql.bind(Value::Integer(i64::from(mode.value())));
+            sql.bind(Value::Integer(i64::from(action.value())));
+            tx.execute(&sql)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
         }
-        tx.commit().await.map_err(db_err)
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))
     }
 
     async fn retain_seasons(&self, season_ids: &[Uuid]) -> Result<(), ServiceError> {
@@ -341,16 +347,22 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
     }
 
     async fn excluded_episodes(&self, season_id: Uuid) -> Result<HashSet<Uuid>, ServiceError> {
-        let rows: Vec<(String,)> = sqlx::query_as(
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(
             r#"SELECT "EpisodeId" FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "SeasonId" = ?1"#,
-        )
-        .bind(season_id.to_string())
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
+        );
+        sql.bind(Value::Text(season_id.to_string()));
+        let rows = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(rows
-            .into_iter()
-            .filter_map(|(id,)| Uuid::parse_str(&id).ok())
+            .iter()
+            .filter_map(|row| Uuid::parse_str(row.text("EpisodeId")?).ok())
             .collect())
     }
 
@@ -360,19 +372,29 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         episode_id: Uuid,
         excluded: bool,
     ) -> Result<(), ServiceError> {
-        let sql = if excluded {
-            r#"INSERT OR IGNORE INTO "FerrofinIntroSkipperDisabledEpisodes" ("SeasonId", "EpisodeId")
-               VALUES (?1, ?2)"#
-        } else {
-            r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes"
-               WHERE "SeasonId" = ?1 AND "EpisodeId" = ?2"#
-        };
-        sqlx::query(sql)
-            .bind(season_id.to_string())
-            .bind(episode_id.to_string())
-            .execute(self.db.writer())
+        let mut connection = self
+            .db
+            .acquire()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = if excluded {
+            Sql::new(insert_or_ignore(
+                r#"INTO "FerrofinIntroSkipperDisabledEpisodes" ("SeasonId", "EpisodeId")
+                   VALUES (?1, ?2)"#,
+                connection.dialect(),
+            ))
+        } else {
+            Sql::new(
+                r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes"
+                   WHERE "SeasonId" = ?1 AND "EpisodeId" = ?2"#,
+            )
+        };
+        sql.bind(Value::Text(season_id.to_string()));
+        sql.bind(Value::Text(episode_id.to_string()));
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(())
     }
 
@@ -399,24 +421,37 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         &self,
         season_id: Uuid,
     ) -> Result<HashMap<AnalysisMode, SeasonState>, ServiceError> {
-        let rows: Vec<(i32, i32, String, String, String)> = sqlx::query_as(
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(
             r#"SELECT "Type", "Action", "EpisodeIds", "ConfigHash", "SettledReanalysisEpisodeIds"
                FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" = ?1"#,
-        )
-        .bind(season_id.to_string())
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
+        );
+        sql.bind(Value::Text(season_id.to_string()));
+        let rows = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(rows
-            .into_iter()
-            .map(|(mode, action, episodes, config_hash, settled)| {
+            .iter()
+            .map(|row| {
+                let mode =
+                    i32::try_from(row.integer("Type").unwrap_or_default()).unwrap_or_default();
+                let action =
+                    i32::try_from(row.integer("Action").unwrap_or_default()).unwrap_or_default();
+                let config_hash = row.text("ConfigHash").unwrap_or_default().to_owned();
                 (
                     AnalysisMode::from_discriminant(mode),
                     SeasonState {
                         action: AnalyzerAction::from_discriminant(action),
-                        episode_ids: id_set(&episodes),
+                        episode_ids: id_set(row.text("EpisodeIds").unwrap_or_default()),
                         config_hash,
-                        settled_episode_ids: id_set(&settled),
+                        settled_episode_ids: id_set(
+                            row.text("SettledReanalysisEpisodeIds").unwrap_or_default(),
+                        ),
                     },
                 )
             })
@@ -518,22 +553,28 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         episode_ids: &[Uuid],
     ) -> Result<(), ServiceError> {
         let ids = json_ids(episode_ids)?;
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         for mode in modes {
-            sqlx::query(
+            let mut sql = Sql::new(
                 r#"INSERT INTO "FerrofinIntroSkipperSeasonStates"
                    ("SeasonId", "Type", "SettledReanalysisEpisodeIds") VALUES (?1, ?2, ?3)
                    ON CONFLICT ("SeasonId", "Type") DO UPDATE SET
                        "SettledReanalysisEpisodeIds" = excluded."SettledReanalysisEpisodeIds""#,
-            )
-            .bind(season_id.to_string())
-            .bind(mode.value())
-            .bind(&ids)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            );
+            sql.bind(Value::Text(season_id.to_string()));
+            sql.bind(Value::Integer(i64::from(mode.value())));
+            sql.bind(Value::Text(ids.clone()));
+            tx.execute(&sql)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
         }
-        tx.commit().await.map_err(db_err)
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))
     }
 
     async fn reset_season(
@@ -549,27 +590,37 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             .map_err(|e| ServiceError::backend(e.to_string()))?;
         // One transaction, so the episodes are re-analysed rather than left
         // marked analysed without their segments.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        sqlx::query(
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let dialect = tx.dialect();
+        let mut delete = Sql::new(format!(
             r#"DELETE FROM "FerrofinIntroSkipperSegments"
-               WHERE "ItemId" IN (SELECT value FROM json_each(?1))
-                 AND "Type" IN (SELECT value FROM json_each(?2)) AND "IsUserProvided" = 0"#,
-        )
-        .bind(json_ids(episode_ids)?)
-        .bind(&modes)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        sqlx::query(
+               WHERE "ItemId" IN ({}) AND "Type" IN ({}) AND "IsUserProvided" = 0"#,
+            json_array_values("?1", dialect, "text"),
+            json_array_values("?2", dialect, "bigint"),
+        ));
+        delete.bind(Value::Text(json_ids(episode_ids)?));
+        delete.bind(Value::Text(modes.clone()));
+        tx.execute(&delete)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+
+        let mut update = Sql::new(format!(
             r#"UPDATE "FerrofinIntroSkipperSeasonStates" SET "EpisodeIds" = '[]'
-               WHERE "SeasonId" = ?1 AND "Type" IN (SELECT value FROM json_each(?2))"#,
-        )
-        .bind(season_id.to_string())
-        .bind(&modes)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)
+               WHERE "SeasonId" = ?1 AND "Type" IN ({})"#,
+            json_array_values("?2", dialect, "bigint"),
+        ));
+        update.bind(Value::Text(season_id.to_string()));
+        update.bind(Value::Text(modes.clone()));
+        tx.execute(&update)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))
     }
 
     async fn forget_items(&self, item_ids: &[Uuid]) -> Result<(), ServiceError> {

@@ -565,6 +565,99 @@ async fn exercise_intro_skipper(db: &Database) {
     assert_eq!(many[&second].len(), 1);
 }
 
+/// The Intro Skipper writes: season actions, exclusions, settled ids and a
+/// season reset, each read back through the store.
+async fn exercise_intro_skipper_writes(db: &Database) {
+    use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction};
+    use ferrofin_model::json::enums::JsonEnum as _;
+    use ferrofin_traits::intro_skipper::IntroSkipperStore as _;
+
+    use crate::intro_skipper_repository::FerrofinIntroSkipperStore;
+
+    let store = FerrofinIntroSkipperStore::new(db.clone());
+    let season = uuid::Uuid::new_v4();
+    let episode = uuid::Uuid::new_v4();
+    let mode = AnalysisMode::from_discriminant(0);
+    let action = AnalyzerAction::from_discriminant(0);
+
+    store
+        .set_analyzer_actions(season, &[(mode, action)])
+        .await
+        .expect("actions");
+    let states = store.season_states(season).await.expect("states");
+    assert_eq!(states[&mode].action, action);
+
+    store
+        .set_excluded(season, episode, true)
+        .await
+        .expect("exclude");
+    assert!(
+        store
+            .excluded_episodes(season)
+            .await
+            .expect("excluded")
+            .contains(&episode)
+    );
+    store
+        .set_excluded(season, episode, false)
+        .await
+        .expect("include");
+    assert!(
+        !store
+            .excluded_episodes(season)
+            .await
+            .expect("excluded")
+            .contains(&episode)
+    );
+
+    store
+        .record_settled(season, &[mode], &[episode])
+        .await
+        .expect("settled");
+    let states = store.season_states(season).await.expect("states");
+    assert!(states[&mode].settled_episode_ids.contains(&episode));
+
+    // A segment inserted directly, so the test does not depend on another port.
+    let mut connection = db.acquire().await.expect("acquire");
+    let mut segment = Sql::new(
+        r#"INSERT INTO "FerrofinIntroSkipperSegments" ("ItemId", "Type", "Start", "End")
+           VALUES (?, ?, ?, ?)"#,
+    );
+    segment
+        .bind(Value::Text(episode.to_string()))
+        .bind(Value::Integer(i64::from(mode.value())))
+        .bind(Value::Real(0.0))
+        .bind(Value::Real(10.0));
+    connection.execute(&segment).await.expect("segment");
+    drop(connection);
+
+    store
+        .reset_season(season, &[episode], &[mode])
+        .await
+        .expect("reset");
+    assert_eq!(
+        store.segments(episode).await.expect("segments"),
+        Vec::new(),
+        "the reset removed the episode's segments"
+    );
+    let states = store.season_states(season).await.expect("states");
+    assert!(states[&mode].episode_ids.is_empty());
+}
+
+#[tokio::test]
+async fn intro_skipper_writes_run_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_intro_skipper_writes(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_intro_skipper_writes(&test.db).await;
+    test.cleanup().await;
+}
+
 #[tokio::test]
 async fn intro_skipper_segments_read_on_both_backends() {
     let sqlite = Database::connect_in_memory().await.expect("sqlite");

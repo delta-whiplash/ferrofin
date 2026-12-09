@@ -106,7 +106,9 @@ pub fn postgres_placeholders(sql: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Sql, insert_or_ignore, json_array_each, nocase, postgres_placeholders};
+    use super::{
+        Sql, insert_or_ignore, json_array_each, json_array_values, nocase, postgres_placeholders,
+    };
     use crate::backend::DbDialect;
     use crate::transfer::Value;
 
@@ -209,6 +211,18 @@ mod tests {
         assert_eq!(
             insert_or_ignore("INTO \"T\" (\"A\") VALUES ($1)", DbDialect::Postgres),
             "INSERT INTO \"T\" (\"A\") VALUES ($1) ON CONFLICT DO NOTHING"
+        );
+    }
+
+    #[test]
+    fn json_array_values_casts_only_on_postgres() {
+        assert_eq!(
+            json_array_values("?1", DbDialect::Sqlite, "bigint"),
+            "SELECT value FROM json_each(?1)"
+        );
+        assert_eq!(
+            json_array_values("?1", DbDialect::Postgres, "bigint"),
+            "SELECT value::bigint FROM jsonb_array_elements_text(?1::jsonb)"
         );
     }
 }
@@ -323,6 +337,21 @@ pub fn json_array_each(placeholder: &str, dialect: DbDialect) -> String {
     match dialect {
         DbDialect::Sqlite => format!("json_each({placeholder})"),
         DbDialect::Postgres => format!("jsonb_array_elements_text({placeholder}::jsonb)"),
+    }
+}
+
+/// A subquery yielding the elements of a JSON array bind as `pg_type`.
+///
+/// SQLite's `json_each` keeps JSON's own types (numbers stay integers), so only
+/// PostgreSQL needs the cast: its text expansion would otherwise compare as
+/// text against an integer column.
+#[must_use]
+pub fn json_array_values(placeholder: &str, dialect: DbDialect, pg_type: &str) -> String {
+    match dialect {
+        DbDialect::Sqlite => format!("SELECT value FROM json_each({placeholder})"),
+        DbDialect::Postgres => {
+            format!("SELECT value::{pg_type} FROM jsonb_array_elements_text({placeholder}::jsonb)")
+        }
     }
 }
 
