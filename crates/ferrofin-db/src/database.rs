@@ -111,6 +111,11 @@ pub struct Database {
     /// writer's commits leave to [`crate::wal_checkpoints::run`], so no write
     /// waits on a checkpoint's syncs.
     pub(crate) checkpointer: SqlitePool,
+    /// The PostgreSQL pool when this handle is a PostgreSQL database
+    /// ([`Database::connect_postgres`]). The SQLite fields above are then an
+    /// unused in-memory database, and [`Database::pool`] refuses them rather
+    /// than read an empty one.
+    postgres: Option<sqlx::PgPool>,
     /// What the writer's WAL hook, the checkpoint task and
     /// [`Database::truncate_wal`] share.
     pub(crate) checkpoints: Arc<crate::wal_checkpoints::WalCheckpoints>,
@@ -318,8 +323,36 @@ impl Database {
             checkpoints: Arc::default(),
             maintenance: Arc::default(),
             rows: Arc::new(crate::row_cache::RowCache::new()),
+            postgres: None,
             file_path: None,
         })
+    }
+
+    /// Opens a PostgreSQL-backed handle ([`DatabaseBackend::Postgres`]).
+    ///
+    /// The SQLite fields are an unused in-memory database: no SQLite statement
+    /// runs on it, and [`Database::pool`] refuses them. Query paths are ported
+    /// to the PostgreSQL pool one at a time (`PG-04` in
+    /// `docs/investigations/postgres-ha-distributed.md`), so until a path is
+    /// ported it fails loudly instead of answering from an empty database.
+    ///
+    /// # Errors
+    /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the pool cannot be
+    /// opened.
+    pub async fn connect_postgres(url: &str) -> Result<Self> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(default_pool_size())
+            .connect(url)
+            .await?;
+        let mut database = Self::connect_in_memory().await?;
+        database.postgres = Some(pool);
+        Ok(database)
+    }
+
+    /// The PostgreSQL pool, when this handle is a PostgreSQL database.
+    #[must_use]
+    pub fn postgres_pool(&self) -> Option<&sqlx::PgPool> {
+        self.postgres.as_ref()
     }
 
     /// Builds the reader, writer, snapshot and checkpoint pools from
@@ -383,6 +416,7 @@ impl Database {
             checkpoints,
             maintenance: Arc::default(),
             rows: Arc::new(crate::row_cache::RowCache::new()),
+            postgres: None,
             file_path,
         })
     }
@@ -457,8 +491,17 @@ impl Database {
     /// Writes routed here still work (WAL + busy timeout), but belong on
     /// [`Database::writer`] so they queue on the dedicated writer connection
     /// instead of occupying a reader slot.
+    ///
+    /// # Panics
+    /// Panics when the handle is a PostgreSQL database
+    /// ([`Database::connect_postgres`]): no SQLite statement runs there.
     #[must_use]
     pub fn pool(&self) -> &SqlitePool {
+        assert!(
+            self.postgres.is_none(),
+            "the SQLite pool was requested from a PostgreSQL database: this path is not \
+             ported yet (docs/investigations/postgres-ha-distributed.md)"
+        );
         &self.pool
     }
 
@@ -1153,8 +1196,17 @@ impl Database {
     /// deferred transaction that has read fails its first write at once, with
     /// `SQLITE_BUSY` while the other holds the lock, or `SQLITE_BUSY_SNAPSHOT`
     /// when it committed after the read.
+    ///
+    /// # Panics
+    /// Panics when the handle is a PostgreSQL database
+    /// ([`Database::connect_postgres`]): no SQLite statement runs there.
     #[must_use]
     pub fn writer(&self) -> &SqlitePool {
+        assert!(
+            self.postgres.is_none(),
+            "the SQLite writer was requested from a PostgreSQL database: this path is not \
+             ported yet (docs/investigations/postgres-ha-distributed.md)"
+        );
         &self.writer
     }
 

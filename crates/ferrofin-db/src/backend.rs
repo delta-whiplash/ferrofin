@@ -1,10 +1,10 @@
 //! Backend boundary for [`Database`](crate::Database).
 //!
-//! Ferrofin currently runs on SQLite only. This module names the backend and
-//! SQL-dialect seam so a future backend can be added without renaming today's
-//! SQLite-only API. It changes no behavior; [`Database::backend`] always
-//! reports [`DatabaseBackend::Sqlite`], [`Database::dialect`] always reports
-//! [`DbDialect::Sqlite`], and [`Database::is_sqlite`] is always `true`.
+//! Ferrofin runs on SQLite by default and can now open a PostgreSQL handle
+//! ([`Database::connect_postgres`](crate::Database::connect_postgres)). This
+//! module names the backend and the SQL dialect; the query paths are ported to
+//! PostgreSQL one at a time, so an unported path fails loudly rather than
+//! answer from an empty database.
 //!
 //! # SQLite-only knobs used today
 //!
@@ -51,16 +51,15 @@ use std::fmt;
 
 /// The persistence backend behind [`Database`](crate::Database).
 ///
-/// `Postgres` is not accepted yet: there is no `Postgres` variant, no
-/// connection wiring, no schema or parity claim, and no behavior change. The
-/// name `Postgres` is reserved for a future backend but not wired. This enum
-/// is a boundary for a future Postgres backend (PR 2); today
-/// [`DatabaseBackend::Sqlite`] is the only backend and
-/// [`Database::backend`](crate::Database::backend) returns it.
+/// SQLite is the default and the only backend pinned to Jellyfin's schema.
+/// PostgreSQL has a handle and a translated schema, but its query paths are
+/// still being ported (`docs/investigations/postgres-ha-distributed.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DatabaseBackend {
-    /// SQLite via sqlx runtime queries. The only backend.
+    /// SQLite via sqlx runtime queries.
     Sqlite,
+    /// PostgreSQL via sqlx runtime queries.
+    Postgres,
 }
 
 impl DatabaseBackend {
@@ -69,6 +68,7 @@ impl DatabaseBackend {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Sqlite => "sqlite",
+            Self::Postgres => "postgres",
         }
     }
 }
@@ -80,12 +80,12 @@ impl fmt::Display for DatabaseBackend {
 }
 
 /// The SQL dialect emitted for a [`DatabaseBackend`].
-///
-/// Only [`DbDialect::Sqlite`] exists. `Postgres` is not accepted yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DbDialect {
-    /// SQLite dialect. The only dialect.
+    /// SQLite dialect.
     Sqlite,
+    /// PostgreSQL dialect.
+    Postgres,
 }
 
 impl DbDialect {
@@ -94,32 +94,38 @@ impl DbDialect {
     pub const fn backend(self) -> DatabaseBackend {
         match self {
             Self::Sqlite => DatabaseBackend::Sqlite,
+            Self::Postgres => DatabaseBackend::Postgres,
         }
     }
 
-    /// Whether this dialect is SQLite. Always `true` today.
+    /// Whether this dialect is SQLite.
     #[must_use]
     pub const fn is_sqlite(self) -> bool {
-        match self {
-            Self::Sqlite => true,
-        }
+        matches!(self, Self::Sqlite)
     }
 }
 
 impl crate::Database {
-    /// The persistence backend. Always [`DatabaseBackend::Sqlite`].
+    /// The persistence backend this handle was opened for.
     #[must_use]
     pub fn backend(&self) -> DatabaseBackend {
-        DatabaseBackend::Sqlite
+        if self.postgres_pool().is_some() {
+            DatabaseBackend::Postgres
+        } else {
+            DatabaseBackend::Sqlite
+        }
     }
 
-    /// The SQL dialect. Always [`DbDialect::Sqlite`].
+    /// The SQL dialect of [`Database::backend`].
     #[must_use]
     pub fn dialect(&self) -> DbDialect {
-        DbDialect::Sqlite
+        match self.backend() {
+            DatabaseBackend::Sqlite => DbDialect::Sqlite,
+            DatabaseBackend::Postgres => DbDialect::Postgres,
+        }
     }
 
-    /// Whether the backend is SQLite. Always `true` today.
+    /// Whether the backend is SQLite.
     #[must_use]
     pub fn is_sqlite(&self) -> bool {
         self.dialect().is_sqlite()
@@ -131,15 +137,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sqlite_is_the_only_backend() {
+    fn backend_names() {
         assert_eq!(DatabaseBackend::Sqlite.as_str(), "sqlite");
-        assert_eq!(DatabaseBackend::Sqlite.to_string(), "sqlite");
+        assert_eq!(DatabaseBackend::Postgres.as_str(), "postgres");
+        assert_eq!(DatabaseBackend::Postgres.to_string(), "postgres");
     }
 
     #[test]
-    fn dialect_returns_sqlite() {
+    fn dialect_backends() {
         assert_eq!(DbDialect::Sqlite.backend(), DatabaseBackend::Sqlite);
         assert!(DbDialect::Sqlite.is_sqlite());
+        assert_eq!(DbDialect::Postgres.backend(), DatabaseBackend::Postgres);
+        assert!(!DbDialect::Postgres.is_sqlite());
     }
 
     #[tokio::test]
@@ -150,5 +159,26 @@ mod tests {
         assert_eq!(db.backend(), DatabaseBackend::Sqlite);
         assert_eq!(db.dialect(), DbDialect::Sqlite);
         assert!(db.is_sqlite());
+    }
+
+    #[tokio::test]
+    async fn postgres_handle_reports_postgres_and_refuses_the_sqlite_pool() {
+        let Ok(url) = std::env::var("FERROFIN_TEST_DATABASE_URL") else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL probe");
+            return;
+        };
+        let db = crate::Database::connect_postgres(&url)
+            .await
+            .expect("postgres handle");
+        assert_eq!(db.backend(), DatabaseBackend::Postgres);
+        assert_eq!(db.dialect(), DbDialect::Postgres);
+        assert!(!db.is_sqlite());
+        let one: i64 = sqlx::query_scalar("SELECT 1::bigint")
+            .fetch_one(db.postgres_pool().expect("pool"))
+            .await
+            .expect("query");
+        assert_eq!(one, 1);
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| db.pool()));
+        assert!(refused.is_err(), "pool() must refuse a PostgreSQL handle");
     }
 }
