@@ -1099,8 +1099,8 @@ fn written_person(
 
 /// Inserts `item_id`'s credit rows in credit order, each `credits[i]` mapped
 /// to the `Peoples` row `people_ids[i]`, many rows per statement (gl-1181).
-async fn insert_credit_rows(
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+pub(crate) async fn insert_credit_rows(
+    conn: &mut dyn DbExec,
     item_id: Uuid,
     people_ids: &[String],
     credits: &[&PeopleEntity],
@@ -1112,11 +1112,10 @@ async fn insert_credit_rows(
         people_ids.iter().zip(credits.iter().copied()).collect();
     let mut list_order = 0_i64;
     for chunk in ferrofin_db::power_of_two_chunks(&rows, ferrofin_db::BATCH_BIND_CHUNK / columns) {
-        let sql = format!(
+        let mut sql = Sql::new(format!(
             r#"INSERT INTO "PeopleBaseItemMap" ({CREDIT_COLUMNS}) VALUES {}"#,
             ferrofin_db::values_rows(chunk.len(), columns)
-        );
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        ));
         for &(people_id, person) in chunk {
             // `person.Role = person.Role?.Trim() ?? string.Empty`
             // (v12.2 `PeopleRepository.cs:117`), in its stored casing.
@@ -1124,18 +1123,22 @@ async fn insert_credit_rows(
             let role = stored_roles
                 .get(&(person_key(person), role.to_lowercase()))
                 .map_or(role, String::as_str);
-            query = query
-                .bind(&item_id)
-                .bind(people_id)
-                .bind(role)
-                .bind(list_order)
-                // `SortOrder = credit.Person.SortOrder` (`PeopleRepository.cs:
-                // 146,218,231`): the credit's own order (TMDB billing, NFO
-                // `<sortorder>`), NULL when it has none — not the list position.
-                .bind(person.sort_order);
+            // `SortOrder = credit.Person.SortOrder` (`PeopleRepository.cs:
+            // 146,218,231`): the credit's own order (TMDB billing, NFO
+            // `<sortorder>`), NULL when it has none — not the list position.
+            sql.bind(Value::Text(item_id.clone()));
+            sql.bind(Value::Text(people_id.clone()));
+            sql.bind(Value::Text(role.to_owned()));
+            sql.bind(Value::Integer(list_order));
+            match person.sort_order {
+                Some(order) => sql.bind(Value::Integer(order)),
+                None => sql.bind_typed(Value::Null, "bigint"),
+            };
             list_order += 1;
         }
-        query.execute(&mut **tx).await.map_err(db_err)?;
+        conn.execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
     }
     Ok(())
 }

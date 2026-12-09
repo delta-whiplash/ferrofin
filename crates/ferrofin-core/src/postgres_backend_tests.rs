@@ -202,3 +202,91 @@ async fn delete_credits_without_mapping_keeps_only_mapped_people() {
     exercise_delete_credits(&test.db).await;
     test.cleanup().await;
 }
+
+/// Inserts one credit row through the ported function and reads it back.
+async fn exercise_insert_credits(db: &Database) {
+    use std::collections::HashMap;
+
+    use ferrofin_db::entities::base_items::PeopleEntity;
+
+    use crate::people_repository::insert_credit_rows;
+
+    let mut connection = db.acquire().await.expect("acquire");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "PeopleBaseItemMap""#))
+        .await
+        .expect("clear map");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "Peoples""#))
+        .await
+        .expect("clear peoples");
+    connection
+        .execute(&Sql::new(
+            r#"DELETE FROM "BaseItems" WHERE "Id" = 'test-item-1'"#,
+        ))
+        .await
+        .expect("clear item");
+
+    let mut person =
+        Sql::new(r#"INSERT INTO "Peoples" ("Id", "Name", "PersonType") VALUES (?, ?, ?)"#);
+    person
+        .bind(Value::Text("person-1".to_owned()))
+        .bind(Value::Text("Alice".to_owned()))
+        .bind_typed(Value::Null, "text");
+    connection.execute(&person).await.expect("person");
+
+    let mut item = Sql::new(
+        r#"INSERT INTO "BaseItems"
+           ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+            "IsSeries", "IsVirtualItem", "Type")
+           VALUES (?, 0, 0, 0, 0, 0, 0, 0, ?)"#,
+    );
+    item.bind(Value::Text(
+        "11111111-1111-1111-1111-111111111111".to_owned(),
+    ))
+    .bind(Value::Text("Movie".to_owned()));
+    connection.execute(&item).await.expect("item");
+
+    let credit = PeopleEntity {
+        name: "Alice".to_owned(),
+        role: Some("Hero".to_owned()),
+        sort_order: Some(3),
+        ..PeopleEntity::default()
+    };
+    let people_ids = vec!["person-1".to_owned()];
+    let credits = vec![&credit];
+    insert_credit_rows(
+        &mut connection,
+        uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").expect("uuid"),
+        &people_ids,
+        &credits,
+        &HashMap::new(),
+    )
+    .await
+    .expect("insert credits");
+
+    let rows = connection
+        .fetch_all(&Sql::new(
+            r#"SELECT "PeopleId", "Role", "ListOrder", "SortOrder" FROM "PeopleBaseItemMap""#,
+        ))
+        .await
+        .expect("select");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text("PeopleId"), Some("person-1"));
+    assert_eq!(rows[0].text("Role"), Some("Hero"));
+    assert_eq!(rows[0].integer("SortOrder"), Some(3));
+}
+
+#[tokio::test]
+async fn insert_credit_rows_writes_a_credit_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_insert_credits(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_insert_credits(&test.db).await;
+    test.cleanup().await;
+}
