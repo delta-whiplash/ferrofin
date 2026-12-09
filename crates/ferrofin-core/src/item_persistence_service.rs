@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
+use ferrofin_db::backend::DbDialect;
 use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::executor::DbExec;
@@ -3915,15 +3916,21 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         let ids: Vec<String> = item_ids.iter().map(|id| guid_to_db(*id)).collect();
         let ids = serde_json::to_string(&ids).map_err(|e| ServiceError::Backend(e.to_string()))?;
         // One transaction: no reader sees an item between the two halves.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        for sql in [REMOVE_STALE_PARENT_ANCESTORS_SQL, ADD_PARENT_ANCESTORS_SQL] {
-            sqlx::query(sql)
-                .bind(&ids)
-                .execute(&mut *tx)
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        for text in parent_ancestor_sqls(tx.dialect()) {
+            let mut sql = Sql::new(text);
+            sql.bind(Value::Text(ids.clone()));
+            tx.execute(&sql)
                 .await
-                .map_err(db_err)?;
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
         }
-        tx.commit().await.map_err(db_err)
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))
     }
 
     async fn save_item_images(
@@ -7640,6 +7647,28 @@ macro_rules! parent_chain {
                 WHERE p."ParentId" IS NOT NULL)
            "#
     };
+}
+
+/// The two ancestor statements in `dialect`'s spelling. `json_each` keeps
+/// JSON's own types; PostgreSQL's text expansion returns text, which an id
+/// column compares against.
+fn parent_ancestor_sqls(dialect: DbDialect) -> [String; 2] {
+    let source = match dialect {
+        DbDialect::Sqlite => "SELECT value FROM json_each(?1)",
+        DbDialect::Postgres => "SELECT value::text FROM jsonb_array_elements_text(?1::jsonb)",
+    };
+    let remove =
+        REMOVE_STALE_PARENT_ANCESTORS_SQL.replace("SELECT value FROM json_each(?1)", source);
+    let add = match dialect {
+        DbDialect::Sqlite => ADD_PARENT_ANCESTORS_SQL.to_owned(),
+        DbDialect::Postgres => format!(
+            "{} ON CONFLICT DO NOTHING",
+            ADD_PARENT_ANCESTORS_SQL
+                .replace("INSERT OR IGNORE INTO", "INSERT INTO")
+                .replace("SELECT value FROM json_each(?1)", source)
+        ),
+    };
+    [remove, add]
 }
 
 /// `set_parent_ancestors`' first half: the items' ancestor rows their chain

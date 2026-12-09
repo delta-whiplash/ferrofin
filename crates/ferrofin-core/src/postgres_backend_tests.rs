@@ -866,6 +866,105 @@ async fn exercise_rekey(db: &Database) {
     assert_eq!(list, vec![to.to_string()], "one entry, no duplicate");
 }
 
+/// The ancestor rows of `item`, sorted.
+async fn ancestors(db: &Database, item: uuid::Uuid) -> Vec<String> {
+    use ferrofin_db::store::guid_to_db;
+
+    let mut connection = db.acquire().await.expect("acquire");
+    let mut sql = Sql::new(
+        r#"SELECT "ParentItemId" FROM "AncestorIds" WHERE "ItemId" = ? ORDER BY "ParentItemId""#,
+    );
+    sql.bind(Value::Text(guid_to_db(item)));
+    let mut rows: Vec<String> = connection
+        .fetch_all(&sql)
+        .await
+        .expect("ancestors")
+        .iter()
+        .filter_map(|row| row.text("ParentItemId").map(str::to_owned))
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// The parent chain is written, then only its stale rows are removed on a
+/// second pass.
+async fn exercise_parent_ancestors(db: &Database) {
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_traits::persistence::ItemPersistenceService as _;
+
+    use crate::item_persistence_service::FerrofinItemPersistenceService;
+
+    let a = uuid::Uuid::new_v4();
+    let b = uuid::Uuid::new_v4();
+    let c = uuid::Uuid::new_v4();
+
+    let mut connection = db.acquire_writer().await.expect("writer");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "AncestorIds""#))
+        .await
+        .expect("clear ancestors");
+    // A -> B -> C, inserted child-last so each parent exists first.
+    for (id, parent) in [(c, None), (b, Some(c)), (a, Some(b))] {
+        let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?"#);
+        clear.bind(Value::Text(guid_to_db(id)));
+        connection.execute(&clear).await.expect("clear item");
+        let mut insert = Sql::new(
+            r#"INSERT INTO "BaseItems"
+               ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+                "IsSeries", "IsVirtualItem", "Type", "ParentId")
+               VALUES (?, 0, 0, 0, 0, 0, 0, 0, ?, ?)"#,
+        );
+        insert
+            .bind(Value::Text(guid_to_db(id)))
+            .bind(Value::Text("Movie".to_owned()));
+        match parent {
+            Some(parent) => insert.bind(Value::Text(guid_to_db(parent))),
+            None => insert.bind_typed(Value::Null, "text"),
+        };
+        connection.execute(&insert).await.expect("item");
+    }
+    drop(connection);
+
+    let service = FerrofinItemPersistenceService::new(db.clone());
+    service.set_parent_ancestors(&[a]).await.expect("ancestors");
+    let mut expected = vec![guid_to_db(b), guid_to_db(c)];
+    expected.sort();
+    assert_eq!(ancestors(db, a).await, expected, "the whole chain");
+
+    // Move A under C: B leaves the chain and its row must go.
+    let mut connection = db.acquire_writer().await.expect("writer");
+    let mut update = Sql::new(r#"UPDATE "BaseItems" SET "ParentId" = ? WHERE "Id" = ?"#);
+    update
+        .bind(Value::Text(guid_to_db(c)))
+        .bind(Value::Text(guid_to_db(a)));
+    connection.execute(&update).await.expect("reparent");
+    drop(connection);
+
+    service
+        .set_parent_ancestors(&[a])
+        .await
+        .expect("ancestors again");
+    assert_eq!(
+        ancestors(db, a).await,
+        vec![guid_to_db(c)],
+        "the stale row is gone"
+    );
+}
+
+#[tokio::test]
+async fn parent_ancestors_run_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_parent_ancestors(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_parent_ancestors(&test.db).await;
+    test.cleanup().await;
+}
+
 /// A repair marker written twice is one row, through either backend.
 async fn exercise_mark_repair_done(db: &Database) {
     use crate::item_persistence_service::FerrofinItemPersistenceService;
