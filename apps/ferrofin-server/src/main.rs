@@ -39,5 +39,8 @@ async fn main() -> anyhow::Result<()> {
     if let Some(Command::ExportJellyfin(args)) = &cli.command {
         return ferrofin_server::export_cmd::run(&config, args).await;
     }
+    if let Some(Command::DbMigrate(args)) = &cli.command {
+        return ferrofin_server::db_migrate_cmd::run(args).await;
+    }
     ferrofin_server::run_reloading(config, move || Config::load(cli.clone())).await
 }

@@ -402,7 +402,20 @@ pub async fn restore_sqlite_sequences(
     if exists == 0 {
         return Ok(());
     }
+    // Only AUTOINCREMENT tables have a sqlx_sequence row: an identity sequence
+    // of a plain rowid table is inert there, and restoring it would add a row
+    // SQLite never had.
+    let autoincrement: std::collections::BTreeSet<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND sql LIKE '%AUTOINCREMENT%'",
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
     for (table, seq) in sequences {
+        if !autoincrement.contains(table) {
+            continue;
+        }
         let updated = sqlx::query("UPDATE sqlite_sequence SET seq = ? WHERE name = ?")
             .bind(seq)
             .bind(table)
@@ -418,4 +431,82 @@ pub async fn restore_sqlite_sequences(
         }
     }
     Ok(())
+}
+
+/// What a whole-database copy moved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyReport {
+    /// Tables copied.
+    pub tables: usize,
+    /// Rows copied.
+    pub rows: u64,
+}
+
+/// Copies a whole SQLite database into an empty PostgreSQL schema: tables,
+/// rows, sequence high-water marks, then foreign keys and indexes.
+///
+/// The caller owns the transaction (and the emptiness check) so a failed copy
+/// can be rolled back.
+///
+/// # Errors
+/// A database error, or a value the target column cannot hold losslessly.
+pub async fn copy_all_to_postgres(
+    from: &SqlitePool,
+    to: &mut PgConnection,
+) -> Result<CopyReport, TransferError> {
+    let schema = crate::pg_schema::read_sqlite(from).await?;
+    let high_water = sqlite_sequences(from).await?;
+    for statement in crate::pg_schema::translate_tables(&schema) {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *to)
+            .await?;
+    }
+    let mut report = CopyReport { tables: 0, rows: 0 };
+    for (table, shape) in &schema.tables {
+        let columns: Vec<(&str, &str)> = shape
+            .columns
+            .iter()
+            .map(|(name, column)| (name.as_str(), column.pg_type.as_str()))
+            .collect();
+        report.rows += copy_table_to_postgres(from, to, table, &columns).await?;
+        report.tables += 1;
+    }
+    set_postgres_sequences(to, &schema, &high_water).await?;
+    for statement in crate::pg_schema::translate_foreign_keys(&schema)
+        .into_iter()
+        .chain(crate::pg_schema::translate_indexes(&schema))
+    {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *to)
+            .await?;
+    }
+    Ok(report)
+}
+
+/// Copies a whole PostgreSQL schema into an empty SQLite database of the same
+/// shape, restoring the `AUTOINCREMENT` high-water marks from the sequences.
+///
+/// The target must already hold the schema (a migrated Ferrofin database) with
+/// no rows.
+///
+/// # Errors
+/// A database error, or a value the SQLite side cannot represent.
+pub async fn copy_all_to_sqlite(
+    from: &mut PgConnection,
+    to: &SqlitePool,
+) -> Result<CopyReport, TransferError> {
+    let schema = crate::pg_schema::read_sqlite(to).await?;
+    let mut report = CopyReport { tables: 0, rows: 0 };
+    for (table, shape) in &schema.tables {
+        let columns: Vec<(&str, &str)> = shape
+            .columns
+            .iter()
+            .map(|(name, column)| (name.as_str(), column.pg_type.as_str()))
+            .collect();
+        report.rows += copy_table_to_sqlite(from, to, table, &columns).await?;
+        report.tables += 1;
+    }
+    let sequences = postgres_sequences(from, &schema).await?;
+    restore_sqlite_sequences(to, &sequences).await?;
+    Ok(report)
 }

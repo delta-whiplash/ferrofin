@@ -15,12 +15,9 @@
 use std::collections::BTreeMap;
 
 use ferrofin_db::Database;
-use ferrofin_db::pg_schema::{
-    read_sqlite, translate_foreign_keys, translate_indexes, translate_tables,
-};
+use ferrofin_db::pg_schema::read_sqlite;
 use ferrofin_db::transfer::{
-    Value, copy_table_to_postgres, copy_table_to_sqlite, postgres_sequences,
-    restore_sqlite_sequences, set_postgres_sequences, sqlite_row_values, sqlite_sequences,
+    Value, copy_all_to_postgres, copy_all_to_sqlite, sqlite_row_values, sqlite_sequences,
     table_digest,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -135,37 +132,20 @@ async fn a_real_database_round_trips_through_postgres() {
     let mut conn = PgConnection::connect(&url).await.expect("connect postgres");
     let schema = format!("live_{}", std::process::id());
     fresh_schema(&mut conn, &schema).await;
-    for statement in translate_tables(&model) {
-        sqlx::query(AssertSqlSafe(statement))
-            .execute(&mut conn)
-            .await
-            .unwrap_or_else(|error| panic!("{error}"));
-    }
-    // Tables exist without foreign keys, so rows copy in any order, with no
-    // elevated role.
-    for (table, shape) in &model.tables {
-        let columns: Vec<(&str, &str)> = shape
-            .columns
-            .iter()
-            .map(|(name, column)| (name.as_str(), column.pg_type.as_str()))
-            .collect();
-        copy_table_to_postgres(db.pool(), &mut conn, table, &columns)
-            .await
-            .unwrap_or_else(|error| panic!("{table}: {error}"));
-    }
-    let source_sequences = sqlite_sequences(db.pool()).await.expect("source sequences");
-    set_postgres_sequences(&mut conn, &model, &source_sequences)
+    // The same whole-database copy the `db-migrate` command runs, in one
+    // transaction so a failure rolls back.
+    sqlx::query("BEGIN")
+        .execute(&mut conn)
         .await
-        .expect("set sequences");
-    for statement in translate_foreign_keys(&model)
-        .into_iter()
-        .chain(translate_indexes(&model))
-    {
-        sqlx::query(AssertSqlSafe(statement))
-            .execute(&mut conn)
-            .await
-            .unwrap_or_else(|error| panic!("{error}"));
-    }
+        .expect("begin");
+    let to_pg = copy_all_to_postgres(db.pool(), &mut conn)
+        .await
+        .expect("sqlite -> postgres");
+    sqlx::query("COMMIT")
+        .execute(&mut conn)
+        .await
+        .expect("commit");
+    assert_eq!(to_pg.tables, model.tables.len());
 
     // The destination is the same migrated database with every row deleted, so
     // its schema (including Jellyfin's extra tables) is exactly the source's.
@@ -191,16 +171,10 @@ async fn a_real_database_round_trips_through_postgres() {
         .await
         .ok();
 
-    for (table, shape) in &model.tables {
-        let columns: Vec<(&str, &str)> = shape
-            .columns
-            .iter()
-            .map(|(name, column)| (name.as_str(), column.pg_type.as_str()))
-            .collect();
-        copy_table_to_sqlite(&mut conn, &dest, table, &columns)
-            .await
-            .unwrap_or_else(|error| panic!("{table}: {error}"));
-    }
+    let back = copy_all_to_sqlite(&mut conn, &dest)
+        .await
+        .expect("postgres -> sqlite");
+    assert_eq!(back.tables, model.tables.len());
 
     let mut mismatches = Vec::new();
     for (table, shape) in &model.tables {
@@ -217,22 +191,15 @@ async fn a_real_database_round_trips_through_postgres() {
     );
 
     // sqlite_sequence holds a high-water mark that can exceed max(id) after
-    // deletes. It travelled through the PostgreSQL sequences (PG-17); read it
-    // back there and restore only the tables the source had.
-    let carried: BTreeMap<String, i64> = postgres_sequences(&mut conn, &model)
-        .await
-        .expect("read back sequences")
-        .into_iter()
-        .filter(|(table, _)| source_sequences.contains_key(table))
-        .collect();
-    restore_sqlite_sequences(&dest, &carried)
-        .await
-        .expect("restore sequences");
-    assert_eq!(
-        source_sequences,
-        sqlite_sequences(&dest).await.expect("dest sequences"),
-        "sqlite_sequence differs"
-    );
+    // deletes. It travelled through the PostgreSQL sequences (PG-17); a mark
+    // of 0 and no row at all mean the same thing (the next id is 1).
+    let nonzero = |mut map: BTreeMap<String, i64>| {
+        map.retain(|_, value| *value > 0);
+        map
+    };
+    let source_sequences = nonzero(sqlite_sequences(db.pool()).await.expect("source sequences"));
+    let dest_sequences = nonzero(sqlite_sequences(&dest).await.expect("dest sequences"));
+    assert_eq!(source_sequences, dest_sequences, "sqlite_sequence differs");
 
     sqlx::query(AssertSqlSafe(format!("DROP SCHEMA \"{schema}\" CASCADE")))
         .execute(&mut conn)
