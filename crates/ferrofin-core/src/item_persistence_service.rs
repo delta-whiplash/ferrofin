@@ -5942,30 +5942,48 @@ const AGREE_USER_DATA: &str = r#"WITH source AS MATERIALIZED (
 /// Before item `item`'s user-data rows keyed `old` are renamed to `new`:
 /// where a user has a row under each, the one played later (then more
 /// often) stays, so the rename meets no primary key.
-async fn keep_one_of_renamed_keys(
-    conn: &mut sqlx::SqliteConnection,
+pub(crate) async fn keep_one_of_renamed_keys(
+    conn: &mut dyn DbExec,
     item: &str,
     (old, new): (&str, &str),
 ) -> Result<(), sqlx::Error> {
-    for sql in [
+    let beats = user_data_beats(conn.dialect());
+    for text in [
         format!(
             r#"DELETE FROM "UserData" AS w WHERE w."ItemId" = ?1 AND w."CustomDataKey" = ?3
                AND EXISTS (SELECT 1 FROM "UserData" AS l WHERE l."ItemId" = ?1
-                 AND l."UserId" = w."UserId" AND l."CustomDataKey" = ?2 AND {USER_DATA_BEATS})"#
+                 AND l."UserId" = w."UserId" AND l."CustomDataKey" = ?2 AND {beats})"#
         ),
         r#"DELETE FROM "UserData" AS l WHERE l."ItemId" = ?1 AND l."CustomDataKey" = ?2
              AND EXISTS (SELECT 1 FROM "UserData" AS w WHERE w."ItemId" = ?1
                AND w."UserId" = l."UserId" AND w."CustomDataKey" = ?3)"#
             .to_owned(),
     ] {
-        sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(item)
-            .bind(old)
-            .bind(new)
-            .execute(&mut *conn)
-            .await?;
+        let mut sql = Sql::new(text);
+        sql.bind(Value::Text(item.to_owned()));
+        sql.bind(Value::Text(old.to_owned()));
+        sql.bind(Value::Text(new.to_owned()));
+        conn.execute(&sql).await?;
     }
     Ok(())
+}
+
+/// [`USER_DATA_BEATS`] in `dialect`'s spelling: Jellyfin stores the date as
+/// fixed-width text, so PostgreSQL compares it as text with an empty-string
+/// sentinel for NULL, the same order `julianday` gives.
+fn user_data_beats(dialect: DbDialect) -> String {
+    match dialect {
+        DbDialect::Sqlite => USER_DATA_BEATS.to_owned(),
+        DbDialect::Postgres => USER_DATA_BEATS
+            .replace(
+                r#"coalesce(julianday(l."LastPlayedDate"), -1)"#,
+                r#"coalesce(l."LastPlayedDate", '')"#,
+            )
+            .replace(
+                r#"coalesce(julianday(w."LastPlayedDate"), -1)"#,
+                r#"coalesce(w."LastPlayedDate", '')"#,
+            ),
+    }
 }
 
 /// The link tables among `references`: those whose `ChildId` names an item

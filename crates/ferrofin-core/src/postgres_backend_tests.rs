@@ -8,6 +8,7 @@
 use ferrofin_db::Database;
 use ferrofin_db::backend::DbDialect;
 use ferrofin_db::dialect::Sql;
+use ferrofin_db::executor::DbConnection;
 use ferrofin_db::transfer::Value;
 
 /// A PostgreSQL database for one test, with its schema name to clean up.
@@ -1273,6 +1274,125 @@ async fn item_value_ids_runs_on_both_backends() {
     assert_eq!(first, second);
 }
 
+/// A user row with every column that has no default.
+async fn seed_user(connection: &mut DbConnection, id: uuid::Uuid) {
+    use ferrofin_db::store::guid_to_db;
+
+    let mut insert = Sql::new(
+        r#"INSERT INTO "Users"
+           ("Id", "AuthenticationProviderId", "DisplayCollectionsView", "DisplayMissingEpisodes",
+            "EnableAutoLogin", "EnableLocalPassword", "EnableNextEpisodeAutoPlay",
+            "EnableUserPreferenceAccess", "HidePlayedInLatest", "InternalId",
+            "InvalidLoginAttemptCount", "MaxActiveSessions", "MustUpdatePassword",
+            "PasswordResetProviderId", "PlayDefaultAudioTrack", "RememberAudioSelections",
+            "RememberSubtitleSelections", "RowVersion", "SubtitleMode", "SyncPlayAccess", "Username", "NormalizedUsername")
+           VALUES (?, 'Default', 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 'Default', 0, 0, 0, 0, 0, 0, ?, ?)"#,
+    );
+    let username = format!("qa-{}", id.simple());
+    insert
+        .bind(Value::Text(guid_to_db(id)))
+        .bind(Value::Text(username.clone()))
+        .bind(Value::Text(username));
+    connection.execute(&insert).await.expect("user");
+}
+
+/// One renamed user-data key per user: the row that wins (later play, then
+/// more plays) stays, on either backend.
+async fn exercise_keep_one(db: &Database) -> Vec<(String, String)> {
+    use ferrofin_db::store::guid_to_db;
+
+    use crate::item_persistence_service::keep_one_of_renamed_keys;
+
+    let item = uuid::Uuid::from_u128(0xC000);
+    let older = uuid::Uuid::from_u128(0xC001);
+    let newer = uuid::Uuid::from_u128(0xC002);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    for (table, column, id) in [
+        ("UserData", "ItemId", guid_to_db(item)),
+        ("Users", "Id", guid_to_db(older)),
+        ("Users", "Id", guid_to_db(newer)),
+        ("BaseItems", "Id", guid_to_db(item)),
+    ] {
+        let mut clear = Sql::new(format!("DELETE FROM \"{table}\" WHERE \"{column}\" = ?"));
+        clear.bind(Value::Text(id));
+        connection.execute(&clear).await.expect("clear");
+    }
+    let mut insert = Sql::new(
+        r#"INSERT INTO "BaseItems"
+           ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+            "IsSeries", "IsVirtualItem", "Type")
+           VALUES (?, 0, 0, 0, 0, 0, 0, 0, 'Movie')"#,
+    );
+    insert.bind(Value::Text(guid_to_db(item)));
+    connection.execute(&insert).await.expect("item");
+    seed_user(&mut connection, older).await;
+    seed_user(&mut connection, newer).await;
+    // For `older`, the old key wins; for `newer`, the new one.
+    for (user, key, plays, played) in [
+        (older, "old-key", 10_i64, "2025-01-01 00:00:00"),
+        (older, "new-key", 1, "2024-01-01 00:00:00"),
+        (newer, "old-key", 1, "2024-01-01 00:00:00"),
+        (newer, "new-key", 10, "2025-01-01 00:00:00"),
+    ] {
+        let mut insert = Sql::new(
+            r#"INSERT INTO "UserData"
+               ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
+                "PlaybackPositionTicks", "Played", "LastPlayedDate")
+               VALUES (?, ?, ?, 0, ?, 0, 0, ?)"#,
+        );
+        insert
+            .bind(Value::Text(guid_to_db(item)))
+            .bind(Value::Text(guid_to_db(user)))
+            .bind(Value::Text(key.to_owned()))
+            .bind(Value::Integer(plays))
+            .bind(Value::Text(played.to_owned()));
+        connection.execute(&insert).await.expect("user data");
+    }
+
+    keep_one_of_renamed_keys(&mut connection, &guid_to_db(item), ("old-key", "new-key"))
+        .await
+        .expect("keep");
+
+    let mut select = Sql::new(
+        r#"SELECT "UserId", "CustomDataKey" FROM "UserData"
+           WHERE "ItemId" = ? ORDER BY "UserId""#,
+    );
+    select.bind(Value::Text(guid_to_db(item)));
+    connection
+        .fetch_all(&select)
+        .await
+        .expect("read")
+        .iter()
+        .map(|row| {
+            (
+                row.text("UserId").unwrap_or_default().to_owned(),
+                row.text("CustomDataKey").unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn keep_one_of_renamed_keys_runs_on_both_backends() {
+    use ferrofin_db::store::guid_to_db;
+
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let expected = exercise_keep_one(&sqlite).await;
+    assert_eq!(expected.len(), 2);
+    assert_eq!(expected[0].1, "old-key", "the older user keeps the old key");
+    assert_eq!(expected[1].1, "new-key", "the newer user keeps the new key");
+    assert_eq!(expected[0].0, guid_to_db(uuid::Uuid::from_u128(0xC001)));
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let actual = exercise_keep_one(&test.db).await;
+    test.cleanup().await;
+    assert_eq!(expected, actual);
+}
+
 /// Two user-data rows for one user disagree; the later play wins and the other
 /// row is brought into line, the same on both backends.
 async fn exercise_agree_user_data(db: &Database) -> Vec<(String, i64, i64)> {
@@ -1300,19 +1420,7 @@ async fn exercise_agree_user_data(db: &Database) -> Vec<(String, i64, i64)> {
     );
     insert.bind(Value::Text(guid_to_db(item)));
     connection.execute(&insert).await.expect("item");
-    // A user, with every column that has no default.
-    let mut insert = Sql::new(
-        r#"INSERT INTO "Users"
-           ("Id", "AuthenticationProviderId", "DisplayCollectionsView", "DisplayMissingEpisodes",
-            "EnableAutoLogin", "EnableLocalPassword", "EnableNextEpisodeAutoPlay",
-            "EnableUserPreferenceAccess", "HidePlayedInLatest", "InternalId",
-            "InvalidLoginAttemptCount", "MaxActiveSessions", "MustUpdatePassword",
-            "PasswordResetProviderId", "PlayDefaultAudioTrack", "RememberAudioSelections",
-            "RememberSubtitleSelections", "RowVersion", "SubtitleMode", "SyncPlayAccess", "Username")
-           VALUES (?, 'Default', 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 'Default', 0, 0, 0, 0, 0, 0, 'qa')"#,
-    );
-    insert.bind(Value::Text(guid_to_db(user)));
-    connection.execute(&insert).await.expect("user");
+    seed_user(&mut connection, user).await;
     // Two rows for one user: the older play is the one that must give way.
     for (key, played, favorite, plays) in [
         ("key-a", "2024-01-01 00:00:00", 0_i64, 1_i64),
