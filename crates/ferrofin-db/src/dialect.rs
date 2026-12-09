@@ -200,7 +200,7 @@ mod tests {
         // Fragments keep SQLite's placeholder spelling; Sql::render rewrites it.
         assert_eq!(
             json_array_each("?1", DbDialect::Postgres),
-            "jsonb_array_elements(?1::jsonb)"
+            "jsonb_array_elements_text(?1::jsonb)"
         );
         assert_eq!(
             insert_or_ignore("INTO \"T\" (\"A\") VALUES (?)", DbDialect::Sqlite),
@@ -314,13 +314,15 @@ pub fn nocase(column: &str, dialect: DbDialect) -> String {
 /// The row expansion of a JSON array bind, as a `value` column.
 ///
 /// SQLite uses `json_each` (which also walks objects), PostgreSQL
-/// `jsonb_array_elements`, whose column is also named `value`. The placeholder
+/// `jsonb_array_elements_text`, whose column is also named `value` and whose
+/// elements are text, as `json_each` returns them (plain `jsonb_array_elements`
+/// returns `jsonb`, which does not compare with a text column). The placeholder
 /// keeps SQLite's spelling: [`Sql::render`] rewrites it.
 #[must_use]
 pub fn json_array_each(placeholder: &str, dialect: DbDialect) -> String {
     match dialect {
         DbDialect::Sqlite => format!("json_each({placeholder})"),
-        DbDialect::Postgres => format!("jsonb_array_elements({placeholder}::jsonb)"),
+        DbDialect::Postgres => format!("jsonb_array_elements_text({placeholder}::jsonb)"),
     }
 }
 
