@@ -866,6 +866,82 @@ async fn exercise_rekey(db: &Database) {
     assert_eq!(list, vec![to.to_string()], "one entry, no duplicate");
 }
 
+/// A series' stored name is pushed onto the children that name it as their
+/// series.
+async fn exercise_push_name(db: &Database) {
+    use ferrofin_db::entities::base_items::BaseItemEntity;
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_model::data::BaseItemKind;
+
+    use crate::item_persistence_service::FerrofinItemPersistenceService;
+    use crate::item_type_lookup::stored_type_name;
+
+    let series = uuid::Uuid::from_u128(0x7000);
+    let season = uuid::Uuid::from_u128(0x7001);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    for id in [series, season] {
+        let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?"#);
+        clear.bind(Value::Text(guid_to_db(id)));
+        connection.execute(&clear).await.expect("clear");
+    }
+    // The series, then its season.
+    for (id, kind, name, series_id) in [
+        (series, BaseItemKind::Series, Some("Series Name"), None),
+        (season, BaseItemKind::Season, Some("Season 1"), Some(series)),
+    ] {
+        let mut insert = Sql::new(
+            r#"INSERT INTO "BaseItems"
+               ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+                "IsSeries", "IsVirtualItem", "Type", "Name", "SeriesId")
+               VALUES (?, 0, 0, 0, 0, 0, 0, 0, ?, ?, ?)"#,
+        );
+        insert.bind(Value::Text(guid_to_db(id))).bind(Value::Text(
+            stored_type_name(kind).unwrap_or_default().to_owned(),
+        ));
+        match name {
+            Some(name) => insert.bind(Value::Text(name.to_owned())),
+            None => insert.bind_typed(Value::Null, "text"),
+        };
+        match series_id {
+            Some(series) => insert.bind(Value::Text(guid_to_db(series))),
+            None => insert.bind_typed(Value::Null, "text"),
+        };
+        connection.execute(&insert).await.expect("item");
+    }
+    drop(connection);
+
+    let service = FerrofinItemPersistenceService::new(db.clone());
+    let parent = BaseItemEntity {
+        id: guid_to_db(series),
+        name: Some("Series Name".to_owned()),
+        type_: stored_type_name(BaseItemKind::Series)
+            .unwrap_or_default()
+            .to_owned(),
+        ..BaseItemEntity::default()
+    };
+    service.push_name_to_children(&parent).await.expect("push");
+
+    let mut connection = db.acquire().await.expect("acquire");
+    let mut select = Sql::new(r#"SELECT "SeriesName" FROM "BaseItems" WHERE "Id" = ?"#);
+    select.bind(Value::Text(guid_to_db(season)));
+    let rows = connection.fetch_all(&select).await.expect("read");
+    assert_eq!(rows[0].text("SeriesName"), Some("Series Name"));
+}
+
+#[tokio::test]
+async fn push_name_to_children_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_push_name(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_push_name(&test.db).await;
+    test.cleanup().await;
+}
+
 /// Two calls with the same value: the second insert is ignored, so both
 /// return the first stored id, on either backend.
 async fn exercise_item_value_ids(db: &Database) -> (String, String) {

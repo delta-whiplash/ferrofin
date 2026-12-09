@@ -2531,18 +2531,35 @@ impl FerrofinItemPersistenceService {
     /// `DateLastSaved` so clients see the change. Like upstream's
     /// `BeforeSaveInternal`, a child's own lock does not keep a custom
     /// series (season) name.
-    async fn push_name_to_children(&self, item: &BaseItemEntity) -> Result<(), ServiceError> {
-        let sql = match crate::item_type_lookup::kind_from_type_name(&item.type_) {
+    pub(crate) async fn push_name_to_children(
+        &self,
+        item: &BaseItemEntity,
+    ) -> Result<(), ServiceError> {
+        let text = match crate::item_type_lookup::kind_from_type_name(&item.type_) {
             Some(BaseItemKind::Series) => CHILD_SERIES_NAME_SQL,
             Some(BaseItemKind::Season) => CHILD_SEASON_NAME_SQL,
             _ => return Ok(()),
         };
-        sqlx::query(sql)
-            .bind(datetime_to_db(chrono::Utc::now()))
-            .bind(&item.id)
-            .execute(self.db.writer())
+        let mut connection = self
+            .db
+            .acquire_writer()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        // SQLite's null-safe `IS NOT` on text is PostgreSQL's IS DISTINCT FROM.
+        let text = match connection.dialect() {
+            DbDialect::Sqlite => text.to_owned(),
+            DbDialect::Postgres => text.replace(
+                r#"IS NOT parent."Name""#,
+                r#"IS DISTINCT FROM parent."Name""#,
+            ),
+        };
+        let mut sql = Sql::new(text);
+        sql.bind(Value::Text(datetime_to_db(chrono::Utc::now())));
+        sql.bind(Value::Text(item.id.clone()));
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(())
     }
 }
