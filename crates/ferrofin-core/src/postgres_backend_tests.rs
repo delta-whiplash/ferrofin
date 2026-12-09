@@ -567,6 +567,7 @@ async fn exercise_intro_skipper(db: &Database) {
 
 /// The Intro Skipper writes: season actions, exclusions, settled ids and a
 /// season reset, each read back through the store.
+#[allow(clippy::too_many_lines)] // one linear scenario over the store
 async fn exercise_intro_skipper_writes(db: &Database) {
     use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction};
     use ferrofin_model::json::enums::JsonEnum as _;
