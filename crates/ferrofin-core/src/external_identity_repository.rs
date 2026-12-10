@@ -9,7 +9,8 @@ use chrono::{DateTime, Utc};
 use ferrofin_common::cryptography::constant_time_eq;
 use ferrofin_db::Database;
 use ferrofin_db::dialect::Sql;
-use ferrofin_db::executor::DbExec;
+use ferrofin_db::executor::{DbExec, DbRow};
+use ferrofin_db::store::datetime_from_db;
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
 use ferrofin_db::transfer::Value;
 use ferrofin_traits::error::ServiceError;
@@ -53,6 +54,23 @@ struct Row {
     subject: String,
     avatar_hash: Option<String>,
     date_created: DateTime<Utc>,
+}
+
+impl Row {
+    /// Hydrates one row read from either backend (the neutral [`DbRow`]).
+    fn from_db_row(row: &DbRow) -> Result<Self, ServiceError> {
+        let missing =
+            || ServiceError::Backend("a FerrofinExternalIdentities row lost a column".to_owned());
+        Ok(Self {
+            user_id: row.text("UserId").ok_or_else(missing)?.to_owned(),
+            provider_id: row.text("ProviderId").ok_or_else(missing)?.to_owned(),
+            issuer: row.text("Issuer").ok_or_else(missing)?.to_owned(),
+            subject: row.text("Subject").ok_or_else(missing)?.to_owned(),
+            avatar_hash: row.text("AvatarHash").map(str::to_owned),
+            date_created: datetime_from_db(row.text("DateCreated").ok_or_else(missing)?)
+                .ok_or_else(missing)?,
+        })
+    }
 }
 
 /// The avatar hash as stored: upstream's empty `ProfileImageHash` (no image)
@@ -168,13 +186,22 @@ impl ExternalIdentityStore for FerrofinExternalIdentityStore {
             r#"SELECT {COLUMNS} FROM "FerrofinExternalIdentities"
                WHERE "ProviderId" = ?1 AND "Issuer" = ?2 AND "Subject" = ?3"#
         );
-        let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(identity.provider_id)
-            .bind(identity.issuer)
-            .bind(identity.subject)
-            .fetch_optional(self.db.pool())
+        let mut connection = self
+            .db
+            .acquire()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut statement = Sql::new(sql);
+        statement.bind(Value::Text(identity.provider_id.to_owned()));
+        statement.bind(Value::Text(identity.issuer.to_owned()));
+        statement.bind(Value::Text(identity.subject.to_owned()));
+        let row = connection
+            .fetch_all(&statement)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .first()
+            .map(Row::from_db_row)
+            .transpose()?;
         Ok(row.and_then(to_identity))
     }
 
@@ -183,11 +210,20 @@ impl ExternalIdentityStore for FerrofinExternalIdentityStore {
             r#"SELECT {COLUMNS} FROM "FerrofinExternalIdentities"
                WHERE "ProviderId" = ?1 ORDER BY "Id""#
         );
-        let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(provider_id)
-            .fetch_all(self.db.pool())
+        let mut connection = self
+            .db
+            .acquire()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut statement = Sql::new(sql);
+        statement.bind(Value::Text(provider_id.to_owned()));
+        let rows: Vec<Row> = connection
+            .fetch_all(&statement)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .map(Row::from_db_row)
+            .collect::<Result<_, _>>()?;
         Ok(rows.into_iter().filter_map(to_identity).collect())
     }
 
@@ -201,12 +237,21 @@ impl ExternalIdentityStore for FerrofinExternalIdentityStore {
             r#"SELECT {COLUMNS} FROM "FerrofinExternalIdentities"
                WHERE "UserId" = ?1 AND "ProviderId" = ?2 ORDER BY "Id""#
         );
-        let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(guid_to_db(user_id))
-            .bind(provider_id)
-            .fetch_all(self.db.pool())
+        let mut connection = self
+            .db
+            .acquire()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut statement = Sql::new(sql);
+        statement.bind(Value::Text(guid_to_db(user_id)));
+        statement.bind(Value::Text(provider_id.to_owned()));
+        let rows: Vec<Row> = connection
+            .fetch_all(&statement)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .map(Row::from_db_row)
+            .collect::<Result<_, _>>()?;
         Ok(rows.into_iter().filter_map(to_identity).collect())
     }
 
