@@ -505,12 +505,19 @@ impl DeviceManager for FerrofinDeviceManager {
         // The `capabilities` entry for `device.device_id` deliberately survives
         // (C# `DeleteDevice` drops only `_devices`) — see the field's docs: it
         // still gates `can_access_device` for restricted users.
-        let stored: Option<String> =
-            sqlx::query_scalar(r#"DELETE FROM "Devices" WHERE "Id" = ?1 RETURNING "AccessToken""#)
-                .bind(device.id)
-                .fetch_optional(self.db.writer())
-                .await
-                .map_err(db_err)?;
+        let mut connection = self
+            .db
+            .acquire_writer()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(r#"DELETE FROM "Devices" WHERE "Id" = ?1 RETURNING "AccessToken""#);
+        sql.bind(Value::Integer(device.id));
+        let stored: Option<String> = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .first()
+            .and_then(|row| row.text("AccessToken").map(str::to_owned));
         // Revocation: the deleted token must stop authenticating NOW. Only that
         // token: a returning device's login must not send every other user's
         // cached session back to the database.
