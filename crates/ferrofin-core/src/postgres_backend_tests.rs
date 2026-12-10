@@ -1465,6 +1465,50 @@ async fn exercise_chapters(db: &Database) {
     assert_eq!(repository.get_chapters(item).await.expect("get").len(), 0);
 }
 
+/// The usernames of stored users, keyed by id, on either backend.
+async fn exercise_usernames(db: &Database) -> std::collections::HashMap<String, String> {
+    use ferrofin_db::store::guid_to_db;
+
+    use crate::device_repository::DeviceRepository;
+
+    let first = uuid::Uuid::from_u128(0xF200);
+    let second = uuid::Uuid::from_u128(0xF201);
+    let missing = guid_to_db(uuid::Uuid::from_u128(0xF2FF));
+    let mut connection = db.acquire_writer().await.expect("writer");
+    for id in [first, second] {
+        let mut clear = Sql::new(r#"DELETE FROM "Users" WHERE "Id" = ?"#);
+        clear.bind(Value::Text(guid_to_db(id)));
+        connection.execute(&clear).await.expect("clear");
+    }
+    seed_user(&mut connection, first).await;
+    seed_user(&mut connection, second).await;
+    drop(connection);
+
+    let ids = [guid_to_db(first), guid_to_db(second)];
+    let mut refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    refs.push(missing.as_str());
+    DeviceRepository::new(db.clone())
+        .usernames_for(&refs)
+        .await
+        .expect("usernames")
+}
+
+#[tokio::test]
+async fn device_usernames_run_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let expected = exercise_usernames(&sqlite).await;
+    assert_eq!(expected.len(), 2, "a missing id is absent");
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let actual = exercise_usernames(&test.db).await;
+    test.cleanup().await;
+    assert_eq!(expected, actual);
+}
+
 #[tokio::test]
 async fn chapters_run_on_both_backends() {
     let sqlite = Database::connect_in_memory().await.expect("sqlite");
