@@ -436,14 +436,34 @@ async fn listed_playlist_entries(
     paths: &VirtualPathExpander,
     done: &mut RestoredPlaylists,
 ) -> Result<Vec<(String, PathBuf, Vec<String>)>, ServiceError> {
-    let playlists: Vec<(String, String)> = sqlx::query_as(
-        r#"SELECT "Id", "Path" FROM "BaseItems" WHERE "Type" = ?1 AND "Path" IS NOT NULL
-           ORDER BY rowid"#,
-    )
-    .bind(stored_type_name(BaseItemKind::Playlist).unwrap_or_default())
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)?;
+    // PostgreSQL has no rowid: order by the id, a stable key (the documented
+    // default, docs/investigations/postgres-ha-distributed.md).
+    let order = match db.dialect() {
+        ferrofin_db::backend::DbDialect::Sqlite => "rowid",
+        ferrofin_db::backend::DbDialect::Postgres => r#""Id""#,
+    };
+    let playlists: Vec<(String, String)> = {
+        let mut connection = db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(format!(
+            r#"SELECT "Id", "Path" FROM "BaseItems" WHERE "Type" = ?1 AND "Path" IS NOT NULL
+               ORDER BY {order}"#
+        ));
+        sql.bind(DbValue::Text(
+            stored_type_name(BaseItemKind::Playlist)
+                .unwrap_or_default()
+                .to_owned(),
+        ));
+        connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .filter_map(|row| Some((row.text("Id")?.to_owned(), row.text("Path")?.to_owned())))
+            .collect()
+    };
     let mut listed = Vec::new();
     for (id, path) in playlists {
         let folder = paths.expand(&path);
