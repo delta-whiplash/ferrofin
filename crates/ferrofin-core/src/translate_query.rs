@@ -2605,9 +2605,9 @@ fn push_has_unplayed_leaf<S: QuerySink>(
 /// uncorrelated `SELECT` so SQLite materializes the user's list once and
 /// drives the outer query through the `BaseItems` primary key — the IN form
 /// [`push_user_data_exists`] measures at 105× the correlated `EXISTS`.
-fn push_in_progress_ids(qb: &mut QueryBuilder<Sqlite>, uid: &str) {
-    qb.push(r#"(SELECT ud."ItemId" FROM "UserData" ud WHERE ud."UserId" = "#)
-        .push_bind(uid.to_owned())
+fn push_in_progress_ids<S: QuerySink>(sink: &mut S, uid: &str) {
+    sink.push(r#"(SELECT ud."ItemId" FROM "UserData" ud WHERE ud."UserId" = "#)
+        .push_bind_owned(uid.to_owned())
         .push(r#" AND ud."PlaybackPositionTicks" > 0)"#);
 }
 
