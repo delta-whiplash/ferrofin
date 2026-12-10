@@ -2097,15 +2097,12 @@ fn append_data_blob_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalI
 /// inlined it would scan `BaseItems` for each. `NOT` in front is
 /// `WhereNeitherItemNorDescendantMatches`, exact because no id in the set is
 /// NULL (every column it reads is `NOT NULL`).
-fn push_item_or_descendant_matching(
-    qb: &mut QueryBuilder<Sqlite>,
-    condition: &dyn Fn(&mut QueryBuilder<Sqlite>, &str),
-) {
-    qb.push(
+fn push_item_or_descendant_matching<S: QuerySink>(sink: &mut S, condition: &dyn Fn(&mut S, &str)) {
+    sink.push(
         r#"(bi."Id" IN (WITH direct("Id") AS MATERIALIZED (SELECT d."Id" FROM "BaseItems" d WHERE "#,
     );
-    condition(qb, "d");
-    qb.push(
+    condition(sink, "d");
+    sink.push(
         r#") SELECT "Id" FROM direct
         UNION SELECT a."ParentItemId" FROM "AncestorIds" a WHERE a."ItemId" IN (SELECT "Id" FROM direct)
         UNION SELECT lc."ParentId" FROM "LinkedChildren" lc WHERE lc."ChildId" IN (SELECT "Id" FROM direct)))"#,
