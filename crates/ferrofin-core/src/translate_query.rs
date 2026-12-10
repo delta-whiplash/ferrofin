@@ -2414,18 +2414,18 @@ pub(crate) fn push_is_played(
 
 /// [`push_is_played`] with `leaf` testing a leaf's own state:
 /// [`push_leaf_is_played`] or [`push_leaf_is_played_per_row`], the same rule.
-fn push_is_played_with(
-    qb: &mut QueryBuilder<Sqlite>,
+fn push_is_played_with<S: QuerySink>(
+    sink: &mut S,
     alias: &str,
     user_id: &str,
     filter: &InternalItemsQuery,
-    leaf: fn(&mut QueryBuilder<Sqlite>, &str, &str),
+    leaf: fn(&mut S, &str, &str),
 ) {
-    qb.push(format!(r#"((+{alias}."IsFolder" = 1 AND NOT "#));
-    push_has_unplayed_leaf(qb, alias, user_id, filter);
-    qb.push(format!(r#") OR (+{alias}."IsFolder" = 0 AND "#));
-    leaf(qb, alias, user_id);
-    qb.push("))");
+    sink.push(format!(r#"((+{alias}."IsFolder" = 1 AND NOT "#));
+    push_has_unplayed_leaf(sink, alias, user_id, filter);
+    sink.push(format!(r#") OR (+{alias}."IsFolder" = 0 AND "#));
+    leaf(sink, alias, user_id);
+    sink.push("))");
 }
 
 /// v12 `BuildLeafIsPlayedFilter` (`TranslateQuery.cs:50-67`) on `alias`: the
