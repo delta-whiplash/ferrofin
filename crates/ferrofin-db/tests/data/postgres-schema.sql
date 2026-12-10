@@ -1,3 +1,7 @@
+CREATE OR REPLACE FUNCTION ferrofin_lower_invariant(value text)
+           RETURNS text LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+           AS 'SELECT lower(value)';
+
 CREATE TABLE "AccessSchedules" (
     "DayOfWeek" bigint NOT NULL,
     "EndHour" double precision NOT NULL,

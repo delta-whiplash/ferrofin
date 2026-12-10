@@ -1704,6 +1704,47 @@ async fn api_keys_run_on_both_backends() {
     test.cleanup().await;
 }
 
+/// `ferrofin_lower_invariant` agrees on ASCII between SQLite's .NET-invariant
+/// fold and PostgreSQL's `lower()`. A non-ASCII case is printed, not asserted:
+/// it is the documented divergence.
+#[tokio::test]
+async fn lower_invariant_agrees_on_ascii_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let postgres = test.db.postgres_pool().expect("pool").clone();
+    for text in ["AbC", "Mixed Case 123", "already-lower", "WITH_SYMBOLS!?"] {
+        let from_sqlite: String = sqlx::query_scalar("SELECT ferrofin_lower_invariant(?)")
+            .bind(text)
+            .fetch_one(sqlite.pool())
+            .await
+            .expect("sqlite function");
+        let from_postgres: String = sqlx::query_scalar("SELECT ferrofin_lower_invariant($1)")
+            .bind(text)
+            .fetch_one(&postgres)
+            .await
+            .expect("postgres function");
+        assert_eq!(from_sqlite, from_postgres, "{text}");
+    }
+    for text in ["É", "İ"] {
+        let from_sqlite: String = sqlx::query_scalar("SELECT ferrofin_lower_invariant(?)")
+            .bind(text)
+            .fetch_one(sqlite.pool())
+            .await
+            .expect("sqlite function");
+        let from_postgres: String = sqlx::query_scalar("SELECT ferrofin_lower_invariant($1)")
+            .bind(text)
+            .fetch_one(&postgres)
+            .await
+            .expect("postgres function");
+        eprintln!("divergence {text}: sqlite={from_sqlite:?} postgres={from_postgres:?}");
+    }
+    test.cleanup().await;
+}
+
 #[tokio::test]
 async fn adoption_state_round_trips_on_both_backends() {
     async fn exercise(db: &Database) {

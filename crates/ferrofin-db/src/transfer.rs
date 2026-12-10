@@ -456,6 +456,11 @@ pub async fn copy_all_to_postgres(
 ) -> Result<CopyReport, TransferError> {
     let schema = crate::pg_schema::read_sqlite(from).await?;
     let high_water = sqlite_sequences(from).await?;
+    for statement in crate::pg_schema::translate_functions() {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *to)
+            .await?;
+    }
     for statement in crate::pg_schema::translate_tables(&schema) {
         sqlx::query(AssertSqlSafe(statement))
             .execute(&mut *to)

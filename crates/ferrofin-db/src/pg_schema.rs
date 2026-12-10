@@ -430,6 +430,22 @@ pub async fn read_sqlite(pool: &SqlitePool) -> Result<Schema, sqlx::Error> {
     Ok(schema)
 }
 
+/// The PostgreSQL-only SQL functions the ported statements use.
+///
+/// `ferrofin_lower_invariant` is SQLite's .NET-invariant case fold; PostgreSQL
+/// has only `lower()`, which follows the database locale. They agree on ASCII;
+/// a non-ASCII mapping may differ (recorded in
+/// `docs/investigations/postgres-ha-distributed.md`).
+#[must_use]
+pub fn translate_functions() -> Vec<String> {
+    vec![
+        r"CREATE OR REPLACE FUNCTION ferrofin_lower_invariant(value text)
+           RETURNS text LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+           AS 'SELECT lower(value)'"
+            .to_owned(),
+    ]
+}
+
 /// The `CREATE TABLE` statements for `schema`, without foreign keys or indexes,
 /// so rows can be copied before constraints exist.
 #[must_use]
@@ -516,7 +532,8 @@ pub fn translate_indexes(schema: &Schema) -> Vec<String> {
 /// indexes. The conformance test pins this string.
 #[must_use]
 pub fn translate(schema: &Schema) -> Vec<String> {
-    let mut statements = translate_tables(schema);
+    let mut statements = translate_functions();
+    statements.extend(translate_tables(schema));
     statements.extend(translate_foreign_keys(schema));
     statements.extend(translate_indexes(schema));
     statements
