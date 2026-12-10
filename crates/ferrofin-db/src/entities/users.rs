@@ -195,3 +195,50 @@ pub struct ActivityLogEntity {
     /// The user's `Guid`, hyphenated, that the activity relates to (`UserId`).
     pub user_id: String,
 }
+
+impl UserEntity {
+    /// Hydrates one row read from either backend (the neutral
+    /// [`DbRow`](crate::executor::DbRow)).
+    #[must_use]
+    pub fn from_db_row(row: &crate::executor::DbRow) -> Self {
+        let text = |column: &str| row.text(column).map(str::to_owned);
+        let int = |column: &str| row.integer(column);
+        let int32 = |column: &str| int(column).and_then(|value| i32::try_from(value).ok());
+        let flag = |column: &str| int(column).is_some_and(|value| value != 0);
+        let date = |column: &str| crate::store::opt_datetime_from_db(row.text(column));
+        Self {
+            id: text("Id").unwrap_or_default(),
+            audio_language_preference: text("AudioLanguagePreference"),
+            authentication_provider_id: text("AuthenticationProviderId").unwrap_or_default(),
+            cast_receiver_id: text("CastReceiverId"),
+            display_collections_view: flag("DisplayCollectionsView"),
+            display_missing_episodes: flag("DisplayMissingEpisodes"),
+            enable_auto_login: flag("EnableAutoLogin"),
+            enable_local_password: flag("EnableLocalPassword"),
+            enable_next_episode_auto_play: flag("EnableNextEpisodeAutoPlay"),
+            enable_user_preference_access: flag("EnableUserPreferenceAccess"),
+            hide_played_in_latest: flag("HidePlayedInLatest"),
+            internal_id: int("InternalId").unwrap_or_default(),
+            invalid_login_attempt_count: int("InvalidLoginAttemptCount").unwrap_or_default(),
+            last_activity_date: date("LastActivityDate"),
+            last_login_date: date("LastLoginDate"),
+            login_attempts_before_lockout: int("LoginAttemptsBeforeLockout"),
+            max_active_sessions: int("MaxActiveSessions").unwrap_or_default(),
+            max_parental_rating_score: int("MaxParentalRatingScore"),
+            max_parental_rating_sub_score: int("MaxParentalRatingSubScore"),
+            must_update_password: flag("MustUpdatePassword"),
+            password: text("Password"),
+            password_reset_provider_id: text("PasswordResetProviderId").unwrap_or_default(),
+            play_default_audio_track: flag("PlayDefaultAudioTrack"),
+            remember_audio_selections: flag("RememberAudioSelections"),
+            remember_subtitle_selections: flag("RememberSubtitleSelections"),
+            remote_client_bitrate_limit: int("RemoteClientBitrateLimit"),
+            row_version: int("RowVersion").unwrap_or_default(),
+            subtitle_language_preference: text("SubtitleLanguagePreference"),
+            subtitle_mode: int32("SubtitleMode").unwrap_or_default(),
+            sync_play_access: int32("SyncPlayAccess").unwrap_or_default(),
+            username: text("Username").unwrap_or_default(),
+            normalized_username: text("NormalizedUsername").unwrap_or_default(),
+        }
+    }
+}

@@ -460,13 +460,20 @@ impl DeviceManager for FerrofinDeviceManager {
         // C# `!userId.IsNullOrEmpty()`: the nil id (an API key's caller) filters nothing.
         let user = match user_id.filter(|id| !id.is_nil()) {
             Some(id) => {
-                let row = sqlx::query_as::<_, UserEntity>(
-                    r#"SELECT * FROM "Users" WHERE "Id" = ?1 LIMIT 1"#,
-                )
-                .bind(guid_to_db(id))
-                .fetch_optional(self.db.pool())
-                .await
-                .map_err(db_err)?;
+                let mut connection = self
+                    .db
+                    .acquire()
+                    .await
+                    .map_err(|e| ServiceError::Backend(e.to_string()))?;
+                let mut sql = Sql::new(r#"SELECT * FROM "Users" WHERE "Id" = ?1 LIMIT 1"#);
+                sql.bind(Value::Text(guid_to_db(id)));
+                let row = connection
+                    .fetch_all(&sql)
+                    .await
+                    .map_err(|e| ServiceError::Backend(e.to_string()))?
+                    .first()
+                    .map(UserEntity::from_db_row);
+                drop(connection);
                 Some(row.ok_or_else(|| ServiceError::not_found("user"))?)
             }
             None => None,
