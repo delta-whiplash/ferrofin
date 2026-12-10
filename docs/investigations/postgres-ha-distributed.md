@@ -284,6 +284,12 @@ These are proposals for the owner to accept or reject, not settled choices.
   query translation EF did for free is explicit: one SQLite-spelled statement
   per site plus [`ferrofin_db::dialect`] fragments, with every ported site
   tested on both backends.
+- **Entity hydration from a `DbRow` is the next enabler.** `latest_tv_show_items`
+  ends in `select_item_rows`, which reads `BaseItemEntity` (74 columns) through
+  `query_as`. A shared hydration (a `FromDbRow`-style helper, with the datetime
+  text read by `datetime_from_db`) unlocks that and most remaining repositories;
+  without it, each port would re-derive the same 74-column mapping.
+
 - **`ferrofin_lower_invariant` needs a PostgreSQL definition.** SQLite
   registers it as a .NET-invariant case fold; PostgreSQL's `lower()` follows the
   database locale, so an exact port needs a mapping table or an owner-accepted
