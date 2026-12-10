@@ -2742,76 +2742,77 @@ fn push_folder_is_resumable<S: QuerySink>(sink: &mut S, uid: &str, filter: &Inte
 /// `(Type, TopParentId)` seek instead of a `MULTI-INDEX OR` over every row of
 /// every library in scope. The `want == true` dedupe term needs none: its
 /// other disjuncts are not indexable, so it can never become an index OR.
-fn push_resumable_predicate(
-    qb: &mut QueryBuilder<Sqlite>,
+fn push_resumable_predicate<S: QuerySink>(
+    sink: &mut S,
     uid: &str,
     want: bool,
     filter: &InternalItemsQuery,
 ) {
     if want {
-        qb.push(r#" AND ((+bi."IsFolder" = 0 AND bi."Id" IN "#);
-        push_in_progress_ids(qb, uid);
-        qb.push(r#") OR (+bi."IsFolder" = 1 AND "#);
-        push_folder_is_resumable(qb, uid, filter);
-        qb.push("))");
+        sink.push(r#" AND ((+bi."IsFolder" = 0 AND bi."Id" IN "#);
+        push_in_progress_ids(sink, uid);
+        sink.push(r#") OR (+bi."IsFolder" = 1 AND "#);
+        push_folder_is_resumable(sink, uid, filter);
+        sink.push("))");
         // "When several versions of the same item are in progress, keep only
         // the most recently played one, use id as tiebreaker. Only in-progress
         // siblings can eliminate a candidate: a version without progress has
         // a NULL max LastPlayedDate, which is never greater and never ties.
         // Restricting the sibling scan to the in-progress set keeps this
-        // bounded by the user's Continue Watching count instead of forcing a
+        // bounded by the user'"'"'s Continue Watching count instead of forcing a
         // full BaseItems scan (COALESCE keys are non-indexable) per row. Items
         // in no version group at all have no sibling that could eliminate
         // them, so short-circuit the scan for those." (`:586-602`)
         //
-        // The short-circuit is `IX_BaseItems_PrimaryVersionId`'s one
-        // job — partial on `PrimaryVersionId IS NOT NULL`, exactly as v12's
+        // The short-circuit is `IX_BaseItems_PrimaryVersionId`'"'"'s one
+        // job — partial on `PrimaryVersionId IS NOT NULL`, exactly as v12'"'"'s
         // (`BaseItemConfiguration.cs:64-68`), so it can serve nothing else.
-        // `IS` is EF's `==` on two nullable dates (both NULL ties); `>` is
+        // `IS` is EF'"'"'s `==` on two nullable dates (both NULL ties); `>` is
         // plain (NULL never greater). `s."Id" < bi."Id"` is `Guid.CompareTo`:
         // .NET compares the fields as unsigned in declaration order, which is
         // the text order of the uppercase hyphenated form stored here.
-        qb.push(r#" AND (bi."IsFolder" = 1"#)
+        sink.push(r#" AND (bi."IsFolder" = 1"#)
             .push(r#" OR (bi."PrimaryVersionId" IS NULL AND NOT EXISTS (SELECT 1 FROM "BaseItems" x WHERE x."PrimaryVersionId" = bi."Id"))"#)
             .push(r#" OR NOT EXISTS (SELECT 1 FROM "BaseItems" s WHERE s."Id" <> bi."Id" AND s."Id" IN "#);
-        push_in_progress_ids(qb, uid);
-        qb.push(r#" AND COALESCE(s."PrimaryVersionId", s."Id") = COALESCE(bi."PrimaryVersionId", bi."Id")"#);
-        // `inProgress.Where(u => u.ItemId == <alias>.Id).Max(u => u.LastPlayedDate)`.
-        let push_max_played = |qb: &mut QueryBuilder<Sqlite>, alias: &str| {
-            qb.push(format!(
-                r#"(SELECT MAX(pu."LastPlayedDate") FROM "UserData" pu
-                    WHERE pu."ItemId" = {alias}."Id" AND pu."UserId" = "#
-            ))
-            .push_bind(uid.to_owned())
-            .push(r#" AND pu."PlaybackPositionTicks" > 0)"#);
-        };
-        qb.push(" AND (");
-        push_max_played(qb, "s");
-        qb.push(" > ");
-        push_max_played(qb, "bi");
-        qb.push(" OR (");
-        push_max_played(qb, "s");
-        qb.push(" IS ");
-        push_max_played(qb, "bi");
+        push_in_progress_ids(sink, uid);
+        sink.push(r#" AND COALESCE(s."PrimaryVersionId", s."Id") = COALESCE(bi."PrimaryVersionId", bi."Id")"#);
+        sink.push(" AND (");
+        push_max_played(sink, "s", uid);
+        sink.push(" > ");
+        push_max_played(sink, "bi", uid);
+        sink.push(" OR (");
+        push_max_played(sink, "s", uid);
+        sink.push(" IS ");
+        push_max_played(sink, "bi", uid);
         // Closes the tie arm, the date test, the sibling scan and the whole
         // dedupe term.
-        qb.push(r#" AND s."Id" < bi."Id"))))"#);
+        sink.push(r#" AND s."Id" < bi."Id"))))"#);
     } else {
         // Not-resumable queries operate on primaries only: the id set is the
-        // in-progress versions' primaries (`:606-608`), and v12 has already
-        // dropped every alternate from the query (`:796-807`). Ferrofin's
+        // in-progress versions'"'"' primaries (`:606-608`), and v12 has already
+        // dropped every alternate from the query (`:796-807`). Ferrofin'"'"'s
         // grouped browse keeps alternates for its collapse (see
-        // `append_predicates`), so the row's own primary is what is tested —
-        // an in-progress alternate must not resurface as its group's last
+        // `append_predicates`), so the row'"'"'s own primary is what is tested —
+        // an in-progress alternate must not resurface as its group'"'"'s last
         // representative.
-        qb.push(r#" AND ((+bi."IsFolder" = 1 AND NOT "#);
-        push_folder_is_resumable(qb, uid, filter);
-        qb.push(
+        sink.push(r#" AND ((+bi."IsFolder" = 1 AND NOT "#);
+        push_folder_is_resumable(sink, uid, filter);
+        sink.push(
             r#") OR (+bi."IsFolder" = 0 AND COALESCE(bi."PrimaryVersionId", bi."Id") NOT IN (SELECT COALESCE(x."PrimaryVersionId", x."Id") FROM "UserData" ud JOIN "BaseItems" x ON x."Id" = ud."ItemId" WHERE ud."UserId" = "#,
         )
-        .push_bind(uid.to_owned())
+        .push_bind_owned(uid.to_owned())
         .push(r#" AND ud."PlaybackPositionTicks" > 0)))"#);
     }
+}
+
+/// The user'"'"'s latest play of `alias`, on a neutral sink.
+fn push_max_played<S: QuerySink>(sink: &mut S, alias: &str, uid: &str) {
+    sink.push(format!(
+        r#"(SELECT MAX(pu."LastPlayedDate") FROM "UserData" pu
+            WHERE pu."ItemId" = {alias}."Id" AND pu."UserId" = "#
+    ))
+    .push_bind_owned(uid.to_owned())
+    .push(r#" AND pu."PlaybackPositionTicks" > 0)"#);
 }
 
 /// Appends `AND [NOT] EXISTS (SELECT 1 FROM UserData ud WHERE ud.ItemId = bi.Id
