@@ -2612,6 +2612,7 @@ pub struct ExpandedPlaylists {
 /// # Errors
 /// Returns [`ServiceError`] if the playlists cannot be listed, the snapshot
 /// cannot be written (nothing is changed then) or the marker write fails.
+#[allow(clippy::too_many_lines)] // one playlist at a time, read, planned and written
 pub async fn expand_saved_playlist_containers(
     db: &Database,
     playlists: &crate::FerrofinPlaylistManager,
@@ -2621,15 +2622,39 @@ pub async fn expand_saved_playlist_containers(
     if !once(db, KEY).await? {
         return Ok(result);
     }
-    let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
-        r#"SELECT p."Id", p."Path", fp."OwnerUserId" FROM "BaseItems" p
-           LEFT JOIN "FerrofinPlaylists" fp ON fp."PlaylistId" = p."Id"
-           WHERE p."Type" = ?1 ORDER BY p.rowid"#,
-    )
-    .bind(stored_type_name(BaseItemKind::Playlist).unwrap_or_default())
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)?;
+    let order = match db.dialect() {
+        ferrofin_db::backend::DbDialect::Sqlite => "p.rowid",
+        ferrofin_db::backend::DbDialect::Postgres => r#"p."Id""#,
+    };
+    let rows: Vec<(String, Option<String>, Option<String>)> = {
+        let mut connection = db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(format!(
+            r#"SELECT p."Id", p."Path", fp."OwnerUserId" FROM "BaseItems" p
+               LEFT JOIN "FerrofinPlaylists" fp ON fp."PlaylistId" = p."Id"
+               WHERE p."Type" = ?1 ORDER BY {order}"#
+        ));
+        sql.bind(DbValue::Text(
+            stored_type_name(BaseItemKind::Playlist)
+                .unwrap_or_default()
+                .to_owned(),
+        ));
+        connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .map(|row| {
+                (
+                    row.text("Id").unwrap_or_default().to_owned(),
+                    row.text("Path").map(str::to_owned),
+                    row.text("OwnerUserId").map(str::to_owned),
+                )
+            })
+            .collect()
+    };
     let mut plans = Vec::new();
     for (id, path, owner) in rows {
         let Ok(id) = Uuid::parse_str(&id) else {
@@ -2773,12 +2798,36 @@ pub async fn save_playlist_xml_once(
     if !once(db, KEY).await? {
         return Ok(result);
     }
-    let rows: Vec<(String, Option<String>)> =
-        sqlx::query_as(r#"SELECT "Id", "Path" FROM "BaseItems" WHERE "Type" = ?1 ORDER BY rowid"#)
-            .bind(stored_type_name(BaseItemKind::Playlist).unwrap_or_default())
-            .fetch_all(db.pool())
+    let order = match db.dialect() {
+        ferrofin_db::backend::DbDialect::Sqlite => "rowid",
+        ferrofin_db::backend::DbDialect::Postgres => r#""Id""#,
+    };
+    let rows: Vec<(String, Option<String>)> = {
+        let mut connection = db
+            .acquire()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(format!(
+            r#"SELECT "Id", "Path" FROM "BaseItems" WHERE "Type" = ?1 ORDER BY {order}"#
+        ));
+        sql.bind(DbValue::Text(
+            stored_type_name(BaseItemKind::Playlist)
+                .unwrap_or_default()
+                .to_owned(),
+        ));
+        connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .map(|row| {
+                (
+                    row.text("Id").unwrap_or_default().to_owned(),
+                    row.text("Path").map(str::to_owned),
+                )
+            })
+            .collect()
+    };
     for (id, path) in rows {
         let (Ok(id), Some(path)) = (Uuid::parse_str(&id), path) else {
             continue;
