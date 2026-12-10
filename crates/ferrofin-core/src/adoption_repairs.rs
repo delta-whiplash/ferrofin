@@ -682,12 +682,22 @@ pub async fn cleanup_orphaned_extras(db: &Database) -> Result<usize, ServiceErro
     if !once(db, KEY).await? {
         return Ok(0);
     }
-    let ids: Vec<String> =
-        sqlx::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "OwnerId" = ?1 AND "Id" <> ?1"#)
-            .bind(PLACEHOLDER_ID)
-            .fetch_all(db.pool())
+    let ids: Vec<String> = {
+        let mut connection = db
+            .acquire()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql =
+            Sql::new(r#"SELECT "Id" FROM "BaseItems" WHERE "OwnerId" = ?1 AND "Id" <> ?1"#);
+        sql.bind(DbValue::Text(PLACEHOLDER_ID.to_owned()));
+        connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .filter_map(|row| row.text("Id").map(str::to_owned))
+            .collect()
+    };
     let parsed = ids
         .iter()
         .map(|id| Uuid::parse_str(id).map_err(|e| ServiceError::Backend(e.to_string())))
@@ -697,12 +707,13 @@ pub async fn cleanup_orphaned_extras(db: &Database) -> Result<usize, ServiceErro
     // before it goes, for [`cleanup_deleted_item_data`].
     let closure = persistence.deletion_closure(&parsed).await?;
     let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
+        .begin()
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     note_deleted_rows(&mut tx, closure.into_iter().map(DeletedRow::from).collect()).await?;
-    tx.commit().await.map_err(db_err)?;
+    tx.commit()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     persistence.delete_items(&parsed).await?;
     done(db, KEY).await?;
     Ok(ids.len())
