@@ -181,6 +181,9 @@ mod tests {
         let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| db.pool()));
         assert!(refused.is_err(), "pool() must refuse a PostgreSQL handle");
         db.can_connect().await.expect("can_connect on PostgreSQL");
+        db.truncate_wal()
+            .await
+            .expect("truncate_wal is a no-op on PostgreSQL");
         assert!(!db.is_closed());
         db.close().await;
         assert!(db.is_closed(), "close() closes the PostgreSQL pool");

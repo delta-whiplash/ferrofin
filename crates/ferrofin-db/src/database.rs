@@ -1344,6 +1344,11 @@ impl Database {
     /// Returns the error when the writer cannot be acquired or the checkpoint
     /// fails.
     pub async fn truncate_wal(&self) -> Result<()> {
+        // PostgreSQL manages its own write-ahead log; the server has nothing
+        // to fold back or truncate here.
+        if self.backend() == crate::backend::DatabaseBackend::Postgres {
+            return Ok(());
+        }
         let _turn = self.checkpoints.turn.lock().await;
         // (busy, frames in the log, frames checkpointed)
         let (busy, log, checkpointed): (i64, i64, i64) =
