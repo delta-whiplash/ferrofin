@@ -2437,29 +2437,29 @@ fn push_is_played_with(
 /// [`push_user_data_exists`]: each list is materialized once per statement.
 /// [`push_leaf_is_played_per_row`] tests the same rule one row at a time; a
 /// change to the rule changes both.
-fn push_leaf_is_played(qb: &mut QueryBuilder<Sqlite>, alias: &str, user_id: &str) {
-    qb.push(format!(
+fn push_leaf_is_played<S: QuerySink>(sink: &mut S, alias: &str, user_id: &str) {
+    sink.push(format!(
         r#"({alias}."Id" IN (SELECT ud."ItemId" FROM "UserData" ud WHERE ud."UserId" = "#
     ))
-    .push_bind(user_id.to_owned())
+    .push_bind_owned(user_id.to_owned())
     .push(format!(r#" AND ud."Played" = 1) OR {alias}."Id" IN "#));
-    push_played_groups(qb, user_id);
-    qb.push(format!(
+    push_played_groups(sink, user_id);
+    sink.push(format!(
         r#" OR ({alias}."PrimaryVersionId" IS NOT NULL AND {alias}."PrimaryVersionId" IN "#
     ));
-    push_played_groups(qb, user_id);
-    qb.push("))");
+    push_played_groups(sink, user_id);
+    sink.push("))");
 }
 
 /// `playedGroupIds` of v12 `BuildLeafIsPlayedFilter`: the primaries of every
 /// version group holding a played row of the user's, whichever version
 /// carries it.
-fn push_played_groups(qb: &mut QueryBuilder<Sqlite>, user_id: &str) {
-    qb.push(
+fn push_played_groups<S: QuerySink>(sink: &mut S, user_id: &str) {
+    sink.push(
         r#"(SELECT v."PrimaryVersionId" FROM "BaseItems" v WHERE v."PrimaryVersionId" IS NOT NULL AND "#,
     );
-    push_version_group_played(qb, user_id);
-    qb.push(")");
+    push_version_group_played(sink, user_id);
+    sink.push(")");
 }
 
 /// The test `playedGroupIds` puts on each version `v` of v12
