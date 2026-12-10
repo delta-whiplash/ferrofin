@@ -22,8 +22,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::Utc;
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::security::ApiKeyEntity;
-use ferrofin_db::store::datetime_to_db;
+use ferrofin_db::executor::DbRow;
+use ferrofin_db::store::{datetime_from_db, datetime_to_db};
+use ferrofin_db::transfer::Value;
 use uuid::Uuid;
 
 use ferrofin_model::security::AuthenticationInfo;
@@ -31,7 +34,6 @@ use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::security::ApiKeyManager;
 
 use crate::auth_cache::AuthCache;
-use crate::db_error::db_err;
 
 /// The concrete API-key manager over the `ApiKeys` table.
 #[derive(Clone)]
@@ -85,13 +87,33 @@ fn to_authentication_info(key: ApiKeyEntity) -> AuthenticationInfo {
     }
 }
 
+/// One `ApiKeys` row from a neutral row.
+fn api_key_row(row: &DbRow) -> Result<ApiKeyEntity, ServiceError> {
+    let missing = || ServiceError::Backend("an ApiKeys row lost a column".to_owned());
+    Ok(ApiKeyEntity {
+        id: row.integer("Id").ok_or_else(missing)?,
+        access_token: row.text("AccessToken").ok_or_else(missing)?.to_owned(),
+        date_created: datetime_from_db(row.text("DateCreated").ok_or_else(missing)?)
+            .ok_or_else(missing)?,
+        date_last_activity: datetime_from_db(row.text("DateLastActivity").ok_or_else(missing)?)
+            .ok_or_else(missing)?,
+        name: row.text("Name").ok_or_else(missing)?.to_owned(),
+    })
+}
+
 #[async_trait]
 impl ApiKeyManager for FerrofinApiKeyManager {
     async fn get_api_keys(&self) -> Result<Vec<AuthenticationInfo>, ServiceError> {
-        let keys: Vec<ApiKeyEntity> = sqlx::query_as(r#"SELECT * FROM "ApiKeys" ORDER BY "Id""#)
-            .fetch_all(self.db.pool())
+        let mut connection = self
+            .db
+            .acquire()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let rows = connection
+            .fetch_all(&Sql::new(r#"SELECT * FROM "ApiKeys" ORDER BY "Id""#))
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let keys: Vec<ApiKeyEntity> = rows.iter().map(api_key_row).collect::<Result<_, _>>()?;
         Ok(keys.into_iter().map(to_authentication_info).collect())
     }
 
@@ -99,17 +121,25 @@ impl ApiKeyManager for FerrofinApiKeyManager {
         // C# `ApiKey(name)`: token is a hyphen-free lowercase-hex GUID, created
         // now, never used (`DateLastActivity` left at `default(DateTime)`).
         let access_token = Uuid::new_v4().simple().to_string();
-        sqlx::query(
+        let mut connection = self
+            .db
+            .acquire_writer()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(
             r#"INSERT INTO "ApiKeys" ("AccessToken", "DateCreated", "DateLastActivity", "Name")
                 VALUES (?1, ?2, ?3, ?4)"#,
-        )
-        .bind(&access_token)
-        .bind(datetime_to_db(Utc::now()))
-        .bind(datetime_to_db(ferrofin_model::json::datetime::dotnet_min()))
-        .bind(name)
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
+        );
+        sql.bind(Value::Text(access_token.clone()));
+        sql.bind(Value::Text(datetime_to_db(Utc::now())));
+        sql.bind(Value::Text(datetime_to_db(
+            ferrofin_model::json::datetime::dotnet_min(),
+        )));
+        sql.bind(Value::Text(name.to_owned()));
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         // A fresh random token cannot be cached yet; dropping it keeps the
         // cache's contract literal: every write of a token drops it.
         self.auth_cache.invalidate_token(&access_token);
@@ -117,11 +147,17 @@ impl ApiKeyManager for FerrofinApiKeyManager {
     }
 
     async fn delete_api_key(&self, access_token: &str) -> Result<(), ServiceError> {
-        sqlx::query(r#"DELETE FROM "ApiKeys" WHERE "AccessToken" = ?1"#)
-            .bind(access_token)
-            .execute(self.db.writer())
+        let mut connection = self
+            .db
+            .acquire_writer()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(r#"DELETE FROM "ApiKeys" WHERE "AccessToken" = ?1"#);
+        sql.bind(Value::Text(access_token.to_owned()));
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         // Revocation: the deleted key must stop authenticating NOW.
         self.auth_cache.invalidate_token(access_token);
         Ok(())

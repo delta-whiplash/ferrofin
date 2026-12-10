@@ -1296,6 +1296,48 @@ async fn seed_user(connection: &mut DbConnection, id: uuid::Uuid) {
     connection.execute(&insert).await.expect("user");
 }
 
+/// Creates, lists and deletes an API key through the manager.
+async fn exercise_api_keys(db: &Database) {
+    use ferrofin_traits::security::ApiKeyManager as _;
+
+    use crate::api_key_manager::FerrofinApiKeyManager;
+
+    let manager = FerrofinApiKeyManager::new(db.clone());
+    let mut connection = db.acquire_writer().await.expect("writer");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "ApiKeys""#))
+        .await
+        .expect("clear");
+    drop(connection);
+
+    manager.create_api_key("qa key").await.expect("create");
+    let keys = manager.get_api_keys().await.expect("keys");
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].app_name.as_deref(), Some("qa key"));
+    let token = keys[0]
+        .access_token
+        .as_ref()
+        .expect("token")
+        .expose()
+        .to_owned();
+    manager.delete_api_key(&token).await.expect("delete");
+    assert_eq!(manager.get_api_keys().await.expect("keys").len(), 0);
+}
+
+#[tokio::test]
+async fn api_keys_run_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_api_keys(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_api_keys(&test.db).await;
+    test.cleanup().await;
+}
+
 #[tokio::test]
 async fn adoption_state_round_trips_on_both_backends() {
     async fn exercise(db: &Database) {
