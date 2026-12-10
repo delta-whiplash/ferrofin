@@ -1854,19 +1854,16 @@ fn encode_copies(owners: &BTreeSet<Uuid>) -> String {
 
 /// Writes `owners` as [`COPY_KEY`] on `conn`, inside its caller's
 /// transaction.
-async fn store_copies(
-    conn: &mut sqlx::SqliteConnection,
-    owners: &BTreeSet<Uuid>,
-) -> Result<(), ServiceError> {
-    sqlx::query(
+async fn store_copies(conn: &mut dyn DbExec, owners: &BTreeSet<Uuid>) -> Result<(), ServiceError> {
+    let mut sql = Sql::new(
         r#"INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, ?2)
            ON CONFLICT("Key") DO UPDATE SET "Value" = excluded."Value""#,
-    )
-    .bind(COPY_KEY)
-    .bind(encode_copies(owners))
-    .execute(conn)
-    .await
-    .map_err(db_err)?;
+    );
+    sql.bind(DbValue::Text(COPY_KEY.to_owned()));
+    sql.bind(DbValue::Text(encode_copies(owners)));
+    conn.execute(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 
