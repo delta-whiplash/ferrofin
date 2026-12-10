@@ -865,6 +865,10 @@ pub(crate) trait QuerySink {
     fn push_bind_str(&mut self, value: &str) -> &mut Self;
     /// Appends a placeholder and binds owned text.
     fn push_bind_owned(&mut self, value: String) -> &mut Self;
+    /// Appends a placeholder and binds a boolean.
+    fn push_bind_bool(&mut self, value: bool) -> &mut Self;
+    /// Appends a placeholder and binds a float.
+    fn push_bind_f64(&mut self, value: f64) -> &mut Self;
 }
 
 impl QuerySink for QueryBuilder<Sqlite> {
@@ -878,6 +882,12 @@ impl QuerySink for QueryBuilder<Sqlite> {
         self.push_bind(value.to_owned())
     }
     fn push_bind_owned(&mut self, value: String) -> &mut Self {
+        self.push_bind(value)
+    }
+    fn push_bind_bool(&mut self, value: bool) -> &mut Self {
+        self.push_bind(value)
+    }
+    fn push_bind_f64(&mut self, value: f64) -> &mut Self {
         self.push_bind(value)
     }
 }
@@ -897,6 +907,14 @@ impl QuerySink for Sql {
     fn push_bind_owned(&mut self, value: String) -> &mut Self {
         self.push("?");
         self.bind(Value::Text(value))
+    }
+    fn push_bind_bool(&mut self, value: bool) -> &mut Self {
+        self.push("?");
+        self.bind(Value::Integer(i64::from(value)))
+    }
+    fn push_bind_f64(&mut self, value: f64) -> &mut Self {
+        self.push("?");
+        self.bind(Value::Real(value))
     }
 }
 
@@ -940,33 +958,33 @@ fn push_rating_limit<S: QuerySink>(sink: &mut S, alias: &str, score: i64, subsco
 /// Each block mirrors one C# `if (filter.X …) baseQuery = baseQuery.Where(…)`.
 /// Split out so [`build_query`] and the count path share the exact same WHERE.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn append_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+pub(crate) fn append_predicates<S: QuerySink>(sink: &mut S, filter: &InternalItemsQuery) {
     // Divergence (owner decision 2026-10-31, gl-954): upstream's
     // `HasParentalRating == true` arm (`TranslateQuery.cs:709-720`) skips
     // `BlockUnratedItems`, so one request parameter switched a user's unrated
     // block off. A request may narrow a parental restriction, never widen it
     // (as `max_parental_limit` clamps `maxOfficialRating`), so every arm keeps it.
-    append_parental_restrictions(qb, filter, "bi");
+    append_parental_restrictions(sink, filter, "bi");
     // Every arm of the chain applies the minimum. The last one
     // (`TranslateQuery.cs:755-759`) keeps only the unrated items for
     // `hasParentalRating=false`, and only when no bound and no unrated-kind
     // block applies.
-    append_min_parental_rating(qb, filter);
+    append_min_parental_rating(sink, filter);
     if filter.has_parental_rating == Some(false)
         && filter.block_unrated_items.is_empty()
         && filter.min_parental_rating.is_none()
         && max_parental_limit(filter).is_none()
     {
-        qb.push(r#" AND bi."InheritedParentalRatingValue" IS NULL"#);
+        sink.push(r#" AND bi."InheritedParentalRatingValue" IS NULL"#);
     }
     // --- resolution: the best any version offers, folders on descendants ---
     if filter.is_hd.is_some() || filter.is_4k.is_some() {
-        append_resolution_predicate(qb, filter);
+        append_resolution_predicate(sink, filter);
     }
-    append_dimension_bounds(qb, filter);
+    append_dimension_bounds(sink, filter);
 
     if let Some(locked) = filter.is_locked {
-        qb.push(r#" AND bi."IsLocked" = "#).push_bind(locked);
+        sink.push(r#" AND bi."IsLocked" = "#).push_bind_bool(locked);
     }
 
     // Sports/News/Kids are tag sugar in C#; fold them into the tag sets.
@@ -991,15 +1009,17 @@ pub(crate) fn append_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Internal
                 || filter.include_item_types.contains(&BaseItemKind::Movie)
                 || filter.include_item_types.contains(&BaseItemKind::Trailer));
         if !include_all_movie_types {
-            qb.push(r#" AND bi."IsMovie" = "#).push_bind(is_movie);
+            sink.push(r#" AND bi."IsMovie" = "#)
+                .push_bind_bool(is_movie);
         }
     }
     if let Some(is_series) = filter.is_series {
-        qb.push(r#" AND bi."IsSeries" = "#).push_bind(is_series);
+        sink.push(r#" AND bi."IsSeries" = "#)
+            .push_bind_bool(is_series);
     }
 
     if let Some(term) = non_blank(filter.search_term.as_ref()) {
-        push_search_term(qb, term);
+        push_search_term(sink, term);
     }
 
     if let Some(is_folder) = filter.is_folder {
@@ -1013,18 +1033,20 @@ pub(crate) fn append_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Internal
         // library against ~0.05 ms driven by the set. Other shapes keep the
         // plain term, which their own plans may use.
         if filter.descendant_of_id.is_some() {
-            qb.push(r#" AND +bi."IsFolder" = "#).push_bind(is_folder);
+            sink.push(r#" AND +bi."IsFolder" = "#)
+                .push_bind_bool(is_folder);
         } else {
-            qb.push(r#" AND bi."IsFolder" = "#).push_bind(is_folder);
+            sink.push(r#" AND bi."IsFolder" = "#)
+                .push_bind_bool(is_folder);
         }
     }
 
-    append_type_filters(qb, filter);
+    append_type_filters(sink, filter);
 
     if !filter.channel_ids.is_empty() {
-        qb.push(r#" AND bi."ChannelId" IS NOT NULL AND "#);
-        push_in_list(
-            qb,
+        sink.push(r#" AND bi."ChannelId" IS NOT NULL AND "#);
+        push_list(
+            sink,
             r#"bi."ChannelId""#,
             &to_guid_strings(&filter.channel_ids),
         );
@@ -1037,39 +1059,39 @@ pub(crate) fn append_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Internal
             // probe below lets SQLite seed from `IX_BaseItems_IsFolder_…` for
             // an `IsFolder` order and read every row in the table per call.
             // Other callers keep the probe, which their own plans may use.
-            qb.push(
+            sink.push(
                 r#" AND bi."Id" IN (SELECT a."ItemId" FROM "AncestorIds" a WHERE a."ParentItemId" = "#,
             )
-            .push_bind(guid_to_db(filter.parent_id))
+            .push_bind_owned(guid_to_db(filter.parent_id))
             .push(")");
         } else if filter.recursive {
             // Recursive browse (e.g. a library's "Episodes" tab): match any
             // descendant via the `AncestorIds` closure, not just direct children.
             // Port of Jellyfin translating a recursive `ParentId` into an ancestor
             // query rather than a `ParentId` equality.
-            qb.push(
+            sink.push(
                 r#" AND EXISTS (SELECT 1 FROM "AncestorIds" a WHERE a."ItemId" = bi."Id" AND a."ParentItemId" = "#,
             )
-            .push_bind(guid_to_db(filter.parent_id))
+            .push_bind_owned(guid_to_db(filter.parent_id))
             .push(")");
         } else if filter.physical_children_only {
             // Physical children only (delete-cascade): NEVER merge FerrofinLinkedChildren, so
             // deleting a box-set/playlist removes only the container, not the items it
             // references (linked children are references, not owned children).
-            qb.push(r#" AND bi."ParentId" = "#)
-                .push_bind(guid_to_db(filter.parent_id));
+            sink.push(r#" AND bi."ParentId" = "#)
+                .push_bind_owned(guid_to_db(filter.parent_id));
         } else {
             // Direct children: the physical `ParentId`, plus manually linked
             // members (C# `Folder.GetChildren` merges `LinkedChildren`). Only
             // box-sets and playlists carry `LinkedChildren` rows, so the `IN`
             // subquery is empty for ordinary folders and this stays identical to
             // a plain `ParentId` equality for non-collection browses.
-            qb.push(r#" AND (bi."ParentId" = "#)
-                .push_bind(guid_to_db(filter.parent_id))
+            sink.push(r#" AND (bi."ParentId" = "#)
+                .push_bind_owned(guid_to_db(filter.parent_id))
                 .push(
                     r#" OR bi."Id" IN (SELECT "ChildId" FROM "LinkedChildren" WHERE "ParentId" = "#,
                 )
-                .push_bind(guid_to_db(filter.parent_id))
+                .push_bind_owned(guid_to_db(filter.parent_id))
                 .push(r#" AND "ChildType" = 0)"#);
             // …and, on an adopted Jellyfin database, the children of the
             // library's physical folders. A `CollectionFolder` there is
@@ -1079,9 +1101,9 @@ pub(crate) fn append_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Internal
             // `GetPhysicalFolders().SelectMany(c => c.Children)`). Empty, and
             // so a no-op, on a Ferrofin-written database.
             if !filter.parent_physical_folder_ids.is_empty() {
-                qb.push(" OR ");
-                push_in_list(
-                    qb,
+                sink.push(" OR ");
+                push_list(
+                    sink,
                     r#"bi."ParentId""#,
                     &to_guid_strings(&filter.parent_physical_folder_ids),
                 );
@@ -1098,8 +1120,8 @@ pub(crate) fn append_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Internal
             // `%AppDataPath%/collections`, the recordings folder — must not
             // leak into the user root's children.
             if let Some(aggregate) = filter.virtual_child_parent_id {
-                qb.push(r#" OR (bi."ParentId" = "#)
-                    .push_bind(guid_to_db(aggregate))
+                sink.push(r#" OR (bi."ParentId" = "#)
+                    .push_bind_owned(guid_to_db(aggregate))
                     .push(r#" AND bi."Type" IN ("#);
                 let mut first = true;
                 for kind in [
@@ -1108,108 +1130,110 @@ pub(crate) fn append_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Internal
                 ] {
                     if let Some(name) = stored_type_name(kind) {
                         if !first {
-                            qb.push(", ");
+                            sink.push(", ");
                         }
                         first = false;
-                        qb.push_bind(name.to_owned());
+                        sink.push_bind_owned(name.to_owned());
                     }
                 }
-                qb.push("))");
+                sink.push("))");
             }
-            qb.push(")");
+            sink.push(")");
         }
     }
 
     if let Some(parent) = filter.descendant_of_id {
-        append_linked_descendant_predicate(qb, filter, parent);
+        append_linked_descendant_predicate(sink, filter, parent);
     }
 
     if let Some(path) = non_blank(filter.path.as_ref()) {
-        qb.push(r#" AND bi."Path" = "#).push_bind(path.to_owned());
+        sink.push(r#" AND bi."Path" = "#)
+            .push_bind_owned(path.to_owned());
     }
     if let Some(key) = non_blank(filter.presentation_unique_key.as_ref()) {
-        qb.push(r#" AND bi."PresentationUniqueKey" = "#)
-            .push_bind(key.to_owned());
+        sink.push(r#" AND bi."PresentationUniqueKey" = "#)
+            .push_bind_owned(key.to_owned());
     }
 
     if let Some(rating) = filter.min_community_rating {
-        qb.push(r#" AND bi."CommunityRating" >= "#)
-            .push_bind(rating);
+        sink.push(r#" AND bi."CommunityRating" >= "#)
+            .push_bind_f64(rating);
     }
     if let Some(rating) = filter.min_critic_rating {
-        qb.push(r#" AND bi."CriticRating" >= "#).push_bind(rating);
+        sink.push(r#" AND bi."CriticRating" >= "#)
+            .push_bind_f64(rating);
     }
     if let Some(n) = filter.min_index_number {
-        qb.push(r#" AND bi."IndexNumber" >= "#)
-            .push_bind(i64::from(n));
+        sink.push(r#" AND bi."IndexNumber" >= "#)
+            .push_bind_i64(i64::from(n));
     }
     if let Some((parent, index)) = filter.min_parent_and_index_number {
-        qb.push(r#" AND ((bi."ParentIndexNumber" = "#)
-            .push_bind(i64::from(parent))
+        sink.push(r#" AND ((bi."ParentIndexNumber" = "#)
+            .push_bind_i64(i64::from(parent))
             .push(r#" AND bi."IndexNumber" >= "#)
-            .push_bind(i64::from(index))
+            .push_bind_i64(i64::from(index))
             .push(r#") OR bi."ParentIndexNumber" > "#)
-            .push_bind(i64::from(parent))
+            .push_bind_i64(i64::from(parent))
             .push(")");
     }
     if let Some(n) = filter.index_number {
-        qb.push(r#" AND bi."IndexNumber" = "#)
-            .push_bind(i64::from(n));
+        sink.push(r#" AND bi."IndexNumber" = "#)
+            .push_bind_i64(i64::from(n));
     }
     if let Some(n) = filter.parent_index_number {
-        qb.push(r#" AND bi."ParentIndexNumber" = "#)
-            .push_bind(i64::from(n));
+        sink.push(r#" AND bi."ParentIndexNumber" = "#)
+            .push_bind_i64(i64::from(n));
     }
     if let Some(n) = filter.parent_index_number_not_equals {
-        qb.push(r#" AND (bi."ParentIndexNumber" <> "#)
-            .push_bind(i64::from(n))
+        sink.push(r#" AND (bi."ParentIndexNumber" <> "#)
+            .push_bind_i64(i64::from(n))
             .push(r#" OR bi."ParentIndexNumber" IS NULL)"#);
     }
 
-    append_date_predicates(qb, filter);
+    append_date_predicates(sink, filter);
 
     // --- identity / external ids ---
     if let Some(id) = non_blank(filter.external_series_id.as_ref()) {
-        qb.push(r#" AND bi."ExternalSeriesId" = "#)
-            .push_bind(id.to_owned());
+        sink.push(r#" AND bi."ExternalSeriesId" = "#)
+            .push_bind_owned(id.to_owned());
     }
     if let Some(id) = non_blank(filter.external_id.as_ref()) {
-        qb.push(r#" AND bi."ExternalId" = "#)
-            .push_bind(id.to_owned());
+        sink.push(r#" AND bi."ExternalId" = "#)
+            .push_bind_owned(id.to_owned());
     }
 
-    append_name_predicates(qb, filter, &tags, &exclude_tags);
+    append_name_predicates(sink, filter, &tags, &exclude_tags);
 
-    append_user_data_predicates(qb, filter);
-    append_media_attribute_predicates(qb, filter);
-    append_stream_language_predicates(qb, filter);
-    append_item_value_predicates(qb, filter, &tags, &exclude_tags);
-    append_people_predicates(qb, filter);
+    append_user_data_predicates(sink, filter);
+    append_media_attribute_predicates(sink, filter);
+    append_stream_language_predicates(sink, filter);
+    append_item_value_predicates(sink, filter, &tags, &exclude_tags);
+    append_people_predicates(sink, filter);
 
     if let Some(has) = filter.has_overview {
         if has {
-            qb.push(r#" AND (bi."Overview" IS NOT NULL AND bi."Overview" <> '')"#);
+            sink.push(r#" AND (bi."Overview" IS NOT NULL AND bi."Overview" <> '')"#);
         } else {
-            qb.push(r#" AND (bi."Overview" IS NULL OR bi."Overview" = '')"#);
+            sink.push(r#" AND (bi."Overview" IS NULL OR bi."Overview" = '')"#);
         }
     }
     // `HasOfficialRating` rolls up (`TranslateQuery.cs:761-768`): a series or
     // box set with no rating of its own is rated when an item below it or
     // linked to it is.
     if let Some(has) = filter.has_official_rating {
-        qb.push(if has { " AND " } else { " AND NOT " });
-        push_item_or_descendant_matching(qb, &|qb, alias| {
-            qb.push(format!(
+        sink.push(if has { " AND " } else { " AND NOT " });
+        push_item_or_descendant_matching(sink, &|sink, alias| {
+            sink.push(format!(
                 r#"{alias}."OfficialRating" IS NOT NULL AND {alias}."OfficialRating" <> ''"#
             ));
         });
     }
     // `OfficialRatings` takes the same roll-up (`TranslateQuery.cs:684-688`).
     if !filter.official_ratings.is_empty() {
-        qb.push(" AND ");
-        push_item_or_descendant_matching(qb, &|qb, alias| {
-            push_in_list(
-                qb,
+        sink.push(" AND ");
+        push_item_or_descendant_matching(sink, &|sink, alias| {
+            push_list(
+                sink,
                 &format!(r#"{alias}."OfficialRating""#),
                 &filter.official_ratings,
             );
@@ -1224,27 +1248,27 @@ pub(crate) fn append_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Internal
             .iter()
             .map(|t| i64::from(ferrofin_db::enums::trailer_type::to_i32(*t)))
             .collect();
-        qb.push(
+        sink.push(
             r#" AND EXISTS (SELECT 1 FROM "BaseItemTrailerTypes" tt WHERE tt."ItemId" = bi."Id" AND "#,
         );
-        push_in_list(qb, r#"tt."Id""#, &types);
-        qb.push(")");
+        push_list(sink, r#"tt."Id""#, &types);
+        sink.push(")");
     }
     // `HasDeadParentId` (`TranslateQuery.cs:970-974`): the item names a parent
     // no row but the placeholder has.
     if filter.has_dead_parent_id == Some(true) {
-        qb.push(
+        sink.push(
             r#" AND bi."ParentId" IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "BaseItems" parent
                 WHERE parent."Id" = bi."ParentId" AND parent."Id" <> "#,
         )
-        .push_bind(PLACEHOLDER_ID)
+        .push_bind_str(PLACEHOLDER_ID)
         .push(")");
     }
     if let Some(has) = filter.has_owner_id {
         if has {
-            qb.push(" AND NOT ").push(NO_OWNER);
+            sink.push(" AND NOT ").push(NO_OWNER);
         } else {
-            qb.push(" AND ").push(NO_OWNER);
+            sink.push(" AND ").push(NO_OWNER);
         }
     } else if filter.owner_ids.is_empty()
         && filter.extra_types.is_empty()
@@ -1261,19 +1285,19 @@ pub(crate) fn append_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Internal
         // primary. The subquery is a primary-key probe per candidate row, and
         // `IS` keeps EF's null-equal semantics for two library-less rows.
         if filter.is_resumable == Some(true) {
-            qb.push(" AND (")
+            sink.push(" AND (")
                 .push(NO_OWNER)
                 .push(r#" OR bi."ExtraType" IS NOT NULL)"#);
         } else {
-            qb.push(ALTERNATE_VERSION_HIDDEN)
+            sink.push(ALTERNATE_VERSION_HIDDEN)
                 .push(" AND (")
                 .push(NO_OWNER)
                 .push(r#" OR bi."ExtraType" IS NOT NULL)"#);
         }
     }
     if !filter.owner_ids.is_empty() {
-        qb.push(r#" AND bi."OwnerId" IS NOT NULL AND "#);
-        push_in_list(qb, r#"bi."OwnerId""#, &to_guid_strings(&filter.owner_ids));
+        sink.push(r#" AND bi."OwnerId" IS NOT NULL AND "#);
+        push_list(sink, r#"bi."OwnerId""#, &to_guid_strings(&filter.owner_ids));
     }
 
     // ExtraTypes: restrict to items whose stored `ExtraType` discriminant is one
@@ -1282,21 +1306,21 @@ pub(crate) fn append_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Internal
     // discriminants are stored verbatim as `INTEGER` here, so the cast is the
     // enum's `i32` value (`ExtraType::Trailer.json_value()`, …).
     if !filter.extra_types.is_empty() {
-        qb.push(r#" AND bi."ExtraType" IS NOT NULL AND "#);
+        sink.push(r#" AND bi."ExtraType" IS NOT NULL AND "#);
         let values: Vec<i64> = filter
             .extra_types
             .iter()
             .map(|e| i64::from(e.json_value()))
             .collect();
-        push_in_list(qb, r#"bi."ExtraType""#, &values);
+        push_list(sink, r#"bi."ExtraType""#, &values);
     }
 
-    append_provider_predicates(qb, filter);
+    append_provider_predicates(sink, filter);
 
     if !filter.years.is_empty() {
-        qb.push(" AND ");
+        sink.push(" AND ");
         let years: Vec<i64> = filter.years.iter().map(|y| i64::from(*y)).collect();
-        push_in_list(qb, r#"bi."ProductionYear""#, &years);
+        push_list(sink, r#"bi."ProductionYear""#, &years);
     }
 
     // IsVirtualItem also covers IsMissing (C# `filter.IsVirtualItem ?? filter.IsMissing`).
@@ -1307,16 +1331,16 @@ pub(crate) fn append_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Internal
         // `IX_BaseItems_Type_TopParentId_StartDate` on the benchmark corpus (gl-976). The
         // `+` keeps the equality off the index; plan pinned by
         // `a_search_probes_type_and_library_not_the_virtual_item_index`.
-        qb.push(if non_blank(filter.search_term.as_ref()).is_some() {
+        sink.push(if non_blank(filter.search_term.as_ref()).is_some() {
             r#" AND +bi."IsVirtualItem" = "#
         } else {
             r#" AND bi."IsVirtualItem" = "#
         })
-        .push_bind(virt);
+        .push_bind_bool(virt);
     }
 
     if let Some(special) = filter.is_special_season {
-        qb.push(if special {
+        sink.push(if special {
             r#" AND bi."IndexNumber" = 0"#
         } else {
             r#" AND bi."IndexNumber" <> 0"#
@@ -1324,59 +1348,63 @@ pub(crate) fn append_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Internal
     }
 
     if !filter.media_types.is_empty() {
-        qb.push(" AND ");
+        sink.push(" AND ");
         let media: Vec<String> = filter
             .media_types
             .iter()
             .copied()
             .map(media_type_name)
             .collect();
-        push_in_list(qb, r#"bi."MediaType""#, &media);
+        push_list(sink, r#"bi."MediaType""#, &media);
     }
 
     if !filter.item_ids.is_empty() {
-        qb.push(" AND ");
-        push_in_list(qb, r#"bi."Id""#, &to_guid_strings(&filter.item_ids));
+        sink.push(" AND ");
+        push_list(sink, r#"bi."Id""#, &to_guid_strings(&filter.item_ids));
     }
     if !filter.exclude_item_ids.is_empty() {
-        qb.push(" AND NOT ");
-        push_in_list(qb, r#"bi."Id""#, &to_guid_strings(&filter.exclude_item_ids));
+        sink.push(" AND NOT ");
+        push_list(
+            sink,
+            r#"bi."Id""#,
+            &to_guid_strings(&filter.exclude_item_ids),
+        );
     }
 
-    append_ancestor_predicates(qb, filter);
+    append_ancestor_predicates(sink, filter);
 
     if let Some(key) = non_blank(filter.series_presentation_unique_key.as_ref()) {
-        qb.push(r#" AND bi."SeriesPresentationUniqueKey" = "#)
-            .push_bind(key.to_owned());
+        sink.push(r#" AND bi."SeriesPresentationUniqueKey" = "#)
+            .push_bind_owned(key.to_owned());
     }
 
     // The `IsDead*` filters only narrow when explicitly `true` (C# `?? false`).
     if filter.is_dead_person == Some(true) {
-        qb.push(r#" AND NOT EXISTS (SELECT 1 FROM "Peoples" p WHERE p."Name" = bi."Name")"#);
+        sink.push(r#" AND NOT EXISTS (SELECT 1 FROM "Peoples" p WHERE p."Name" = bi."Name")"#);
     }
     if filter.is_dead_genre == Some(true) {
-        append_is_dead_item_value(qb, &[ItemValueType::Genre]);
+        append_is_dead_item_value(sink, &[ItemValueType::Genre]);
     }
     if filter.is_dead_studio == Some(true) {
-        append_is_dead_item_value(qb, &[ItemValueType::Studios]);
+        append_is_dead_item_value(sink, &[ItemValueType::Studios]);
     }
     if filter.is_dead_artist == Some(true) {
-        append_is_dead_item_value(qb, &[ItemValueType::Artist, ItemValueType::AlbumArtist]);
+        append_is_dead_item_value(sink, &[ItemValueType::Artist, ItemValueType::AlbumArtist]);
     }
 
     if let Some(season) = filter.aired_during_season {
         if season < 1 {
-            qb.push(r#" AND bi."ParentIndexNumber" = "#)
-                .push_bind(i64::from(season));
+            sink.push(r#" AND bi."ParentIndexNumber" = "#)
+                .push_bind_i64(i64::from(season));
         } else {
             let after = format!("\"AirsAfterSeasonNumber\":{season}");
             let before = format!("\"AirsBeforeSeasonNumber\":{season}");
-            qb.push(r#" AND (bi."ParentIndexNumber" = "#)
-                .push_bind(i64::from(season))
+            sink.push(r#" AND (bi."ParentIndexNumber" = "#)
+                .push_bind_i64(i64::from(season))
                 .push(r#" OR (bi."Data" IS NOT NULL AND (bi."Data" LIKE "#)
-                .push_bind(format!("%{after}%"))
+                .push_bind_owned(format!("%{after}%"))
                 .push(r#" OR bi."Data" LIKE "#)
-                .push_bind(format!("%{before}%"))
+                .push_bind_owned(format!("%{before}%"))
                 .push(")))");
         }
     }
@@ -3174,6 +3202,59 @@ fn push_i64_in_list<S: QuerySink>(sink: &mut S, column: &str, values: &[i64]) {
             sink.push(", ");
         }
         sink.push_bind_i64(*value);
+    }
+    sink.push(")");
+}
+
+/// A value a neutral in-list can bind.
+pub(crate) trait ListValue {
+    /// Appends it, bound, to `sink`.
+    fn push_into<S: QuerySink>(&self, sink: &mut S);
+}
+
+impl ListValue for i64 {
+    fn push_into<S: QuerySink>(&self, sink: &mut S) {
+        sink.push_bind_i64(*self);
+    }
+}
+
+impl ListValue for i32 {
+    fn push_into<S: QuerySink>(&self, sink: &mut S) {
+        sink.push_bind_i64(i64::from(*self));
+    }
+}
+
+impl ListValue for String {
+    fn push_into<S: QuerySink>(&self, sink: &mut S) {
+        sink.push_bind_owned(self.clone());
+    }
+}
+
+impl ListValue for &str {
+    fn push_into<S: QuerySink>(&self, sink: &mut S) {
+        sink.push_bind_str(self);
+    }
+}
+
+impl ListValue for Uuid {
+    fn push_into<S: QuerySink>(&self, sink: &mut S) {
+        sink.push_bind_owned(guid_to_db(*self));
+    }
+}
+
+/// A `column IN (?, …)` list on a neutral sink, for any bindable value.
+fn push_list<S: QuerySink, T: ListValue>(sink: &mut S, column: &str, values: &[T]) {
+    if values.is_empty() {
+        sink.push("1 = 0");
+        return;
+    }
+    sink.push(column);
+    sink.push(" IN (");
+    for (i, value) in values.iter().enumerate() {
+        if i > 0 {
+            sink.push(", ");
+        }
+        value.push_into(sink);
     }
     sink.push(")");
 }
