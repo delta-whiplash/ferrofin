@@ -1586,27 +1586,55 @@ pub async fn retype_merged_version_links(db: &Database) -> Result<u64, ServiceEr
     if !once(db, KEY).await? {
         return Ok(0);
     }
-    let retyped = sqlx::query(
-        r#"UPDATE "LinkedChildren" SET "ChildType" = ?2
-           WHERE "ChildType" = ?1
-             AND NOT EXISTS (
-               SELECT 1 FROM "BaseItems" c
-               WHERE c."Id" = "LinkedChildren"."ChildId"
-                 AND c."OwnerId" = "LinkedChildren"."ParentId" AND c."ExtraType" IS NULL)
-             AND NOT EXISTS (
-               SELECT 1 FROM "BaseItems" p, "BaseItems" c,
-                    json_each(CASE WHEN json_valid(p."Data") THEN p."Data" ELSE '{}' END,
-                              '$.LocalAlternateVersions') v
-               WHERE p."Id" = "LinkedChildren"."ParentId"
-                 AND c."Id" = "LinkedChildren"."ChildId"
-                 AND v."value" = c."Path")"#,
-    )
-    .bind(LOCAL_ALTERNATE_VERSION)
-    .bind(LINKED_ALTERNATE_VERSION)
-    .execute(db.writer())
-    .await
-    .map_err(db_err)?
-    .rows_affected();
+    let mut connection = db
+        .acquire_writer()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    // SQLite walks the stored JSON with json_each and a path; PostgreSQL
+    // expands the same array as text, with a regex guard standing in for
+    // json_valid.
+    let text = match connection.dialect() {
+        ferrofin_db::backend::DbDialect::Sqlite => {
+            r#"UPDATE "LinkedChildren" SET "ChildType" = ?2
+               WHERE "ChildType" = ?1
+                 AND NOT EXISTS (
+                   SELECT 1 FROM "BaseItems" c
+                   WHERE c."Id" = "LinkedChildren"."ChildId"
+                     AND c."OwnerId" = "LinkedChildren"."ParentId" AND c."ExtraType" IS NULL)
+                 AND NOT EXISTS (
+                   SELECT 1 FROM "BaseItems" p, "BaseItems" c,
+                        json_each(CASE WHEN json_valid(p."Data") THEN p."Data" ELSE '{}' END,
+                                  '$.LocalAlternateVersions') v
+                   WHERE p."Id" = "LinkedChildren"."ParentId"
+                     AND c."Id" = "LinkedChildren"."ChildId"
+                     AND v."value" = c."Path")"#
+        }
+        ferrofin_db::backend::DbDialect::Postgres => {
+            r#"UPDATE "LinkedChildren" SET "ChildType" = ?2
+               WHERE "ChildType" = ?1
+                 AND NOT EXISTS (
+                   SELECT 1 FROM "BaseItems" c
+                   WHERE c."Id" = "LinkedChildren"."ChildId"
+                     AND c."OwnerId" = "LinkedChildren"."ParentId" AND c."ExtraType" IS NULL)
+                 AND NOT EXISTS (
+                   SELECT 1 FROM "BaseItems" p, "BaseItems" c,
+                        jsonb_array_elements_text(
+                          CASE WHEN p."Data" ~ '^\s*[\{\[]'
+                               THEN p."Data"::jsonb -> 'LocalAlternateVersions'
+                               ELSE '[]'::jsonb END) AS v(value)
+                   WHERE p."Id" = "LinkedChildren"."ParentId"
+                     AND c."Id" = "LinkedChildren"."ChildId"
+                     AND v."value" = c."Path")"#
+        }
+    };
+    let mut sql = Sql::new(text);
+    sql.bind(DbValue::Integer(LOCAL_ALTERNATE_VERSION));
+    sql.bind(DbValue::Integer(LINKED_ALTERNATE_VERSION));
+    let retyped = connection
+        .execute(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    drop(connection);
     done(db, KEY).await?;
     Ok(retyped)
 }
