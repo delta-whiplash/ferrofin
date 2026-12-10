@@ -3045,18 +3045,18 @@ fn append_is_dead_item_value<S: QuerySink>(sink: &mut S, types: &[ItemValueType]
 
 /// Appends provider-id presence predicates (`HasImdbId` / `HasTmdbId` /
 /// `HasTvdbId`) as `EXISTS` over `BaseItemProviders`.
-fn append_provider_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+fn append_provider_predicates<S: QuerySink>(sink: &mut S, filter: &InternalItemsQuery) {
     for (flag, provider) in [
         (filter.has_imdb_id, "imdb"),
         (filter.has_tmdb_id, "tmdb"),
         (filter.has_tvdb_id, "tvdb"),
     ] {
         if let Some(has) = flag {
-            qb.push(if has { " AND EXISTS " } else { " AND NOT EXISTS " })
+            sink.push(if has { " AND EXISTS " } else { " AND NOT EXISTS " })
                 .push(
                     r#"(SELECT 1 FROM "BaseItemProviders" p WHERE p."ItemId" = bi."Id" AND lower(p."ProviderId") = "#,
                 )
-                .push_bind(provider.to_owned())
+                .push_bind_owned(provider.to_owned())
                 .push(")");
         }
     }
@@ -3065,31 +3065,39 @@ fn append_provider_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalIt
     // it has a `BaseItemProviders` entry whose key AND value equal any requested
     // pair (case-insensitive), matching the C# `GetProviderId(..) == value` filter.
     if !filter.any_provider_id_equals.is_empty() {
-        qb.push(
+        sink.push(
             r#" AND EXISTS (SELECT 1 FROM "BaseItemProviders" p WHERE p."ItemId" = bi."Id" AND ("#,
         );
         let mut first = true;
         for (key, value) in &filter.any_provider_id_equals {
             if !first {
-                qb.push(" OR ");
+                sink.push(" OR ");
             }
             first = false;
-            qb.push(r#"(lower(p."ProviderId") = "#)
-                .push_bind(key.to_lowercase())
+            sink.push(r#"(lower(p."ProviderId") = "#)
+                .push_bind_owned(key.to_lowercase())
                 .push(r#" AND lower(p."ProviderValue") = "#)
-                .push_bind(value.to_lowercase())
+                .push_bind_owned(value.to_lowercase())
                 .push(")");
         }
-        qb.push("))");
+        sink.push("))");
     }
 
     // `ExcludeProviderIds`, `HasAnyProviderId` and `HasAnyProviderIds`
     // (`TranslateQuery.cs:1057-1070`, `JellyfinQueryHelperExtensions`).
     if let Some(ids) = &filter.exclude_provider_ids {
-        push_provider_match(qb, ids.iter().map(|(k, v)| (k.as_str(), v.as_str())), true);
+        push_provider_match(
+            sink,
+            ids.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            true,
+        );
     }
     if let Some(ids) = &filter.has_any_provider_id {
-        push_provider_match(qb, ids.iter().map(|(k, v)| (k.as_str(), v.as_str())), false);
+        push_provider_match(
+            sink,
+            ids.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            false,
+        );
     }
     if let Some(ids) = &filter.has_any_provider_ids {
         // `Flatten`: a provider with no values asks for any value of it.
@@ -3103,7 +3111,7 @@ fn append_provider_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalIt
                 .into_iter()
                 .map(move |value| (provider.as_str(), value))
         });
-        push_provider_match(qb, pairs, false);
+        push_provider_match(sink, pairs, false);
     }
 }
 
@@ -3113,8 +3121,8 @@ fn append_provider_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalIt
 /// (`ProviderId IN …`); the others match `ProviderId:ProviderValue` exactly,
 /// as EF's ordinal comparison does. No pairs push nothing. The pairs are
 /// sorted so a map's iteration order never changes the statement.
-fn push_provider_match<'a>(
-    qb: &mut QueryBuilder<Sqlite>,
+fn push_provider_match<'a, S: QuerySink>(
+    sink: &mut S,
     pairs: impl Iterator<Item = (&'a str, &'a str)>,
     invert: bool,
 ) {
@@ -3132,22 +3140,43 @@ fn push_provider_match<'a>(
     }
     any_value.sort_unstable();
     exact.sort_unstable();
-    qb.push(if invert {
+    sink.push(if invert {
         " AND NOT EXISTS "
     } else {
         " AND EXISTS "
     })
     .push(r#"(SELECT 1 FROM "BaseItemProviders" p WHERE p."ItemId" = bi."Id" AND ("#);
     if !any_value.is_empty() {
-        push_in_list(qb, r#"p."ProviderId""#, &any_value);
+        push_string_in_list(sink, r#"p."ProviderId""#, &any_value);
     }
     if !exact.is_empty() {
         if !any_value.is_empty() {
-            qb.push(" OR ");
+            sink.push(" OR ");
         }
-        push_in_list(qb, r#"p."ProviderId" || ':' || p."ProviderValue""#, &exact);
+        push_string_in_list(
+            sink,
+            r#"p."ProviderId" || ':' || p."ProviderValue""#,
+            &exact,
+        );
     }
-    qb.push("))");
+    sink.push("))");
+}
+
+/// A `column IN (?, …)` list of text values on a neutral sink.
+fn push_string_in_list<S: QuerySink>(sink: &mut S, column: &str, values: &[String]) {
+    if values.is_empty() {
+        sink.push("1 = 0");
+        return;
+    }
+    sink.push(column);
+    sink.push(" IN (");
+    for (i, value) in values.iter().enumerate() {
+        if i > 0 {
+            sink.push(", ");
+        }
+        sink.push_bind_owned(value.clone());
+    }
+    sink.push(")");
 }
 
 /// The stored type names of the by-name kinds this query can return.
