@@ -1,5 +1,7 @@
 //! Batched equivalent of Video/Series.GetExtraOwnerIds (Jellyfin 12.1).
-use crate::db_error::db_err;
+use ferrofin_db::backend::DbDialect;
+use ferrofin_db::dialect::Sql;
+use ferrofin_db::transfer::Value;
 use ferrofin_db::{Database, entities::base_items::BaseItemEntity, store::guid_to_db};
 use ferrofin_traits::error::ServiceError;
 use std::collections::{HashMap, HashSet};
@@ -7,6 +9,7 @@ use uuid::Uuid;
 
 pub(crate) const VIDEO_TYPES: &str = "'MediaBrowser.Controller.Entities.Video','MediaBrowser.Controller.Entities.Movies.Movie','MediaBrowser.Controller.Entities.TV.Episode','MediaBrowser.Controller.Entities.MusicVideo','MediaBrowser.Controller.Entities.Trailer'";
 
+#[allow(clippy::too_many_lines)] // one batch over the items and their series
 pub(crate) async fn get_extra_owner_ids_batch(
     db: &Database,
     items: &[BaseItemEntity],
@@ -38,13 +41,25 @@ pub(crate) async fn get_extra_owner_ids_batch(
         .into_iter()
         .collect();
     for chunk in ferrofin_db::padded_in_chunks(&videos) {
-        let sql = video_owners_sql(chunk.len());
-        let mut query = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql));
+        let mut connection = db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut statement = Sql::new(match connection.dialect() {
+            DbDialect::Sqlite => video_owners_sql(chunk.len()),
+            DbDialect::Postgres => video_owners_sql_postgres(chunk.len()),
+        });
         for id in chunk {
-            query = query.bind(guid_to_db(*id));
+            statement.bind(Value::Text(guid_to_db(*id)));
         }
-        for (item, owner) in query.fetch_all(db.pool()).await.map_err(db_err)? {
-            if let (Ok(item), Ok(owner)) = (Uuid::parse_str(&item), Uuid::parse_str(&owner)) {
+        for row in connection
+            .fetch_all(&statement)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+        {
+            if let (Some(item), Some(owner)) = (row.text("ItemId"), row.text("OwnerId"))
+                && let (Ok(item), Ok(owner)) = (Uuid::parse_str(item), Uuid::parse_str(owner))
+            {
                 result.entry(item).or_default().push(owner);
             }
         }
@@ -68,11 +83,24 @@ pub(crate) async fn get_extra_owner_ids_batch(
             "SELECT PresentationUniqueKey, Id FROM BaseItems WHERE PresentationUniqueKey IN ({}) AND Type='MediaBrowser.Controller.Entities.TV.Series'",
             vec!["?"; chunk.len()].join(",")
         );
-        let mut query = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql));
+        let mut statement = Sql::new(sql);
         for key in chunk {
-            query = query.bind(key);
+            statement.bind(Value::Text((*key).to_owned()));
         }
-        for (key, owner) in query.fetch_all(db.pool()).await.map_err(db_err)? {
+        let mut connection = db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        for row in connection
+            .fetch_all(&statement)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+        {
+            let (Some(key), Some(owner)) = (row.text("PresentationUniqueKey"), row.text("Id"))
+            else {
+                continue;
+            };
+            let (key, owner) = (key.to_owned(), owner.to_owned());
             if let Ok(owner) = Uuid::parse_str(&owner)
                 && let Some(ids) = series_by_key.get(key.as_str())
             {
@@ -110,6 +138,33 @@ fn video_owners_sql(count: usize) -> String {
         UNION SELECT g.ItemId, c.Id FROM grouped g
             CROSS JOIN LinkedChildren l ON l.ParentId=g.OwnerId AND l.ChildType=2
             CROSS JOIN BaseItems c ON c.Id=l.ChildId",
+        vec!["(?)"; count].join(",")
+    )
+}
+
+/// [`video_owners_sql`] for PostgreSQL: `CROSS JOIN` keeps no `ON` there, so
+/// each condition moves into the branch's `WHERE`.
+fn video_owners_sql_postgres(count: usize) -> String {
+    format!(
+        r"WITH requested(Id) AS (VALUES {}),
+        roots(ItemId, OwnerId) AS (
+            SELECT Id, Id FROM requested
+            UNION SELECT r.Id, p.Id FROM requested r
+                CROSS JOIN BaseItems v
+                CROSS JOIN BaseItems p
+                WHERE v.Id=r.Id AND p.Id=v.PrimaryVersionId AND p.Type IN ({VIDEO_TYPES})
+        ), grouped(ItemId, OwnerId) AS (
+            SELECT ItemId, OwnerId FROM roots
+            UNION SELECT r.ItemId, c.Id FROM roots r
+                CROSS JOIN LinkedChildren l
+                CROSS JOIN BaseItems c
+                WHERE l.ParentId=r.OwnerId AND l.ChildType=3 AND c.Id=l.ChildId AND c.Type IN ({VIDEO_TYPES})
+        )
+        SELECT ItemId, OwnerId FROM grouped
+        UNION SELECT g.ItemId, c.Id FROM grouped g
+            CROSS JOIN LinkedChildren l
+            CROSS JOIN BaseItems c
+            WHERE l.ParentId=g.OwnerId AND l.ChildType=2 AND c.Id=l.ChildId",
         vec!["(?)"; count].join(",")
     )
 }
