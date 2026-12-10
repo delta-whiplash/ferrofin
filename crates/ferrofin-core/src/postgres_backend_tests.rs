@@ -1297,6 +1297,33 @@ async fn seed_user(connection: &mut DbConnection, id: uuid::Uuid) {
 }
 
 #[tokio::test]
+async fn adoption_state_round_trips_on_both_backends() {
+    async fn exercise(db: &Database) {
+        assert_eq!(db.adoption_state().await.expect("state"), None);
+        assert!(
+            !db.jellyfin_migration_applied("nope")
+                .await
+                .expect("applied")
+        );
+        db.record_adoption("10.11.8").await.expect("record");
+        let state = db.adoption_state().await.expect("state").expect("some");
+        assert_eq!(state.generation, "10.11.8");
+        assert!(!state.membership_import_done);
+    }
+
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise(&test.db).await;
+    test.cleanup().await;
+}
+
+#[tokio::test]
 async fn meta_round_trips_on_both_backends() {
     async fn exercise(db: &Database) {
         db.meta_set("qa-meta", "1").await.expect("set");

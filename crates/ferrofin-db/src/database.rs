@@ -1155,6 +1155,29 @@ impl Database {
     /// # Errors
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the query fails.
     pub async fn adoption_state(&self) -> Result<Option<AdoptionState>> {
+        if self.backend() == crate::backend::DatabaseBackend::Postgres {
+            let mut connection = self.acquire().await?;
+            let exists = connection
+                .fetch_all(&Sql::new(
+                    r#"SELECT 1 AS "Present" FROM information_schema.tables
+                       WHERE table_name = 'FerrofinAdoption' AND table_schema = current_schema()"#,
+                ))
+                .await?;
+            if exists.is_empty() {
+                return Ok(None);
+            }
+            let rows = connection
+                .fetch_all(&Sql::new(
+                    r#"SELECT "Generation", "MembershipImportDone" FROM "FerrofinAdoption" LIMIT 1"#,
+                ))
+                .await?;
+            return Ok(rows.first().map(|row| AdoptionState {
+                generation: row.text("Generation").unwrap_or_default().to_owned(),
+                membership_import_done: row
+                    .integer("MembershipImportDone")
+                    .is_some_and(|done| done != 0),
+            }));
+        }
         let exists: Option<i64> = sqlx::query_scalar(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'FerrofinAdoption'",
         )
@@ -1182,6 +1205,27 @@ impl Database {
     /// # Errors
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the query fails.
     pub async fn jellyfin_migration_applied(&self, migration_id: &str) -> Result<bool> {
+        if self.backend() == crate::backend::DatabaseBackend::Postgres {
+            // The copy tool never carries Jellyfin's `__` tables, so the
+            // history normally does not exist; if one was restored by hand, ask it.
+            let mut connection = self.acquire().await?;
+            let exists = connection
+                .fetch_all(&Sql::new(
+                    r#"SELECT 1 AS "Present" FROM information_schema.tables
+                       WHERE table_name = '__EFMigrationsHistory'
+                         AND table_schema = current_schema()"#,
+                ))
+                .await?;
+            if exists.is_empty() {
+                return Ok(false);
+            }
+            let mut sql = Sql::new(
+                r#"SELECT 1 AS "Applied" FROM "__EFMigrationsHistory"
+                   WHERE "MigrationId" = ?1 LIMIT 1"#,
+            );
+            sql.bind(crate::transfer::Value::Text(migration_id.to_owned()));
+            return Ok(!connection.fetch_all(&sql).await?.is_empty());
+        }
         jellyfin_migration_applied(&mut *self.pool.acquire().await?, migration_id).await
     }
 
@@ -1194,16 +1238,19 @@ impl Database {
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the write fails.
     #[doc(hidden)]
     pub async fn record_adoption(&self, generation: &str) -> Result<()> {
-        sqlx::query(ADOPTION_TABLE_DDL)
-            .execute(&self.writer)
-            .await?;
-        sqlx::query(
+        let mut connection = self.acquire_writer().await?;
+        connection.execute(&Sql::new(ADOPTION_TABLE_DDL)).await?;
+        // PostgreSQL's CURRENT_TIMESTAMP is a timestamp, and the column is text.
+        let stamp = match self.backend() {
+            crate::backend::DatabaseBackend::Sqlite => "CURRENT_TIMESTAMP",
+            crate::backend::DatabaseBackend::Postgres => "CURRENT_TIMESTAMP::text",
+        };
+        let mut sql = Sql::new(format!(
             r#"INSERT INTO "FerrofinAdoption" ("Generation", "AdoptedAt", "MembershipImportDone")
-               VALUES (?1, CURRENT_TIMESTAMP, 0)"#,
-        )
-        .bind(generation)
-        .execute(&self.writer)
-        .await?;
+               VALUES (?1, {stamp}, 0)"#
+        ));
+        sql.bind(crate::transfer::Value::Text(generation.to_owned()));
+        connection.execute(&sql).await?;
         Ok(())
     }
 
