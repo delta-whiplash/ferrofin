@@ -284,6 +284,14 @@ These are proposals for the owner to accept or reject, not settled choices.
   query translation EF did for free is explicit: one SQLite-spelled statement
   per site plus [`ferrofin_db::dialect`] fragments, with every ported site
   tested on both backends.
+- **One query builder, two sinks.** `append_predicates` and the rest of
+  `translate_query.rs` build through `QueryBuilder<Sqlite>` today. Rather than
+  duplicating them in `Sql`, the next step is a small `QuerySink` trait
+  (`push`, `push_bind`) implemented by both `QueryBuilder<Sqlite>` and `Sql`, so
+  every existing caller is unchanged and the new neutral callers share the same
+  predicate code. This is the central refactor the remaining `latest_tv` and
+  repository ports depend on.
+
 - **Typed binds.** A neutral bind of NULL must carry the target PostgreSQL
   type: PostgreSQL fixes a parameter's type at parse time, so `None::<i64>`
   bound to a text column is an error. The executor carries the type with the
