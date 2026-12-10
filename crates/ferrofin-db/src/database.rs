@@ -1248,7 +1248,14 @@ impl Database {
     /// Returns the error when no connection can be acquired (the pool is
     /// closed, or saturated past its acquire timeout) or the query fails.
     pub async fn can_connect(&self) -> Result<()> {
-        sqlx::query("SELECT 1").execute(&self.pool).await?;
+        match self.postgres.as_ref() {
+            Some(pool) => {
+                sqlx::query("SELECT 1").execute(pool).await?;
+            }
+            None => {
+                sqlx::query("SELECT 1").execute(&self.pool).await?;
+            }
+        }
         Ok(())
     }
 
@@ -1259,6 +1266,10 @@ impl Database {
     /// host still holding it (a lingering connection closing later would
     /// checkpoint its stale WAL over a freshly restored database). Idempotent.
     pub async fn close(&self) {
+        if let Some(pool) = self.postgres.as_ref() {
+            pool.close().await;
+            return;
+        }
         self.pool.close().await;
         self.writer.close().await;
         self.snapshotter.close().await;
@@ -1305,7 +1316,10 @@ impl Database {
     /// Whether [`Database::close`] has run.
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.pool.is_closed()
+        match self.postgres.as_ref() {
+            Some(pool) => pool.is_closed(),
+            None => self.pool.is_closed(),
+        }
     }
 
     /// Writes a consistent snapshot of the database to `dest` (`VACUUM INTO`):
