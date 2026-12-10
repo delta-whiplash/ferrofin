@@ -2856,22 +2856,23 @@ pub(crate) fn push_user_data_exists<S: QuerySink>(
 /// credits row by row; a movie recommendation's "directed by" statement on a
 /// 3,000-movie library, measured alone, took about 9 ms against 0.6 ms
 /// (gl-1945).
-fn append_people_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
-    let push_person_types = |qb: &mut QueryBuilder<Sqlite>| {
-        if !filter.person_types.is_empty() {
-            qb.push(" AND ");
-            push_in_list(qb, r#"pp."PersonType""#, &filter.person_types);
-        }
-    };
+fn push_person_types<S: QuerySink>(sink: &mut S, filter: &InternalItemsQuery) {
+    if !filter.person_types.is_empty() {
+        sink.push(" AND ");
+        push_string_in_list(sink, r#"pp."PersonType""#, &filter.person_types);
+    }
+}
+
+fn append_people_predicates<S: QuerySink>(sink: &mut S, filter: &InternalItemsQuery) {
     if let Some(name) = non_blank(filter.person.as_ref()) {
-        qb.push(
+        sink.push(
             r#" AND bi."Id" IN (SELECT pm."ItemId" FROM "Peoples" pp
                 JOIN "PeopleBaseItemMap" pm ON pm."PeopleId" = pp."Id"
                 WHERE pp."Name" = "#,
         );
-        qb.push_bind(name.to_owned());
-        push_person_types(qb);
-        qb.push(")");
+        sink.push_bind_owned(name.to_owned());
+        push_person_types(sink, filter);
+        sink.push(")");
     }
     if !filter.person_ids.is_empty() {
         // `PersonIds` carries browsable `Person` *item* ids (deterministic,
@@ -2884,17 +2885,17 @@ fn append_people_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItem
         // both disjuncts on `Peoples` (a `MULTI-INDEX OR` over its id and name
         // indexes); split across the two tables, the `OR` scanned the map.
         let ids = to_guid_strings(&filter.person_ids);
-        qb.push(
+        sink.push(
             r#" AND bi."Id" IN (SELECT pm."ItemId" FROM "Peoples" pp
                 JOIN "PeopleBaseItemMap" pm ON pm."PeopleId" = pp."Id"
                 WHERE ("#,
         );
-        push_in_list(qb, r#"pp."Id""#, &ids);
-        qb.push(r#" OR pp."Name" IN (SELECT "Name" FROM "BaseItems" WHERE "#);
-        push_in_list(qb, r#""Id""#, &ids);
-        qb.push("))");
-        push_person_types(qb);
-        qb.push(")");
+        push_string_in_list(sink, r#"pp."Id""#, &ids);
+        sink.push(r#" OR pp."Name" IN (SELECT "Name" FROM "BaseItems" WHERE "#);
+        push_string_in_list(sink, r#""Id""#, &ids);
+        sink.push("))");
+        push_person_types(sink, filter);
+        sink.push(")");
     }
 }
 
