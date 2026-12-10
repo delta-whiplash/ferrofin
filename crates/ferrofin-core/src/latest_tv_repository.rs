@@ -26,13 +26,12 @@ use ferrofin_db::transfer::Value;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::InternalItemsQuery;
-use sqlx::{QueryBuilder, Sqlite};
 use uuid::Uuid;
 
 use crate::db_error::db_err;
 use crate::item_type_lookup::stored_type_name;
 use crate::translate_query::{
-    append_parental_restrictions, build_latest_tv_episodes_query, build_latest_tv_series_query,
+    append_parental_restrictions_sql, build_latest_tv_episodes_query, build_latest_tv_series_query,
     has_parental_restrictions,
 };
 
@@ -363,30 +362,36 @@ fn count_children_query(
 
 /// Of `ids`, the ones `filter`'s parental restrictions let through
 /// (`ApplyParentalRestrictions` over the containers, `Querying.cs:461-468`).
-async fn allowed_ids(
+pub(crate) async fn allowed_ids(
     db: &Database,
     filter: &InternalItemsQuery,
     ids: &[Uuid],
 ) -> Result<HashSet<Uuid>, ServiceError> {
     let mut allowed = HashSet::new();
+    let mut connection = db
+        .acquire()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     for chunk in ferrofin_db::padded_in_chunks(ids) {
-        let mut qb: QueryBuilder<Sqlite> =
-            QueryBuilder::new(r#"SELECT bi."Id" FROM "BaseItems" AS bi WHERE bi."Id" IN ("#);
-        let mut list = qb.separated(", ");
-        for id in chunk {
-            list.push_bind(guid_to_db(*id));
+        let mut sql = Sql::new(r#"SELECT bi."Id" FROM "BaseItems" AS bi WHERE bi."Id" IN ("#);
+        for (i, id) in chunk.iter().enumerate() {
+            if i > 0 {
+                sql.push(", ");
+            }
+            sql.push("?");
+            sql.bind(Value::Text(guid_to_db(**id)));
         }
-        qb.push(")");
-        append_parental_restrictions(&mut qb, filter, "bi");
-        let rows: Vec<(String,)> = qb
-            .build_query_as()
-            .fetch_all(db.pool())
+        sql.push(")");
+        append_parental_restrictions_sql(&mut sql, filter, "bi");
+        for row in connection
+            .fetch_all(&sql)
             .await
-            .map_err(db_err)?;
-        allowed.extend(
-            rows.into_iter()
-                .filter_map(|(id,)| Uuid::parse_str(&id).ok()),
-        );
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+        {
+            if let Some(id) = row.text("Id").and_then(|id| Uuid::parse_str(id).ok()) {
+                allowed.insert(id);
+            }
+        }
     }
     Ok(allowed)
 }
@@ -395,7 +400,7 @@ async fn allowed_ids(
 /// step joined by ` | ` — for the plan pins in the tests, kept here so the
 /// SQL stays inside the repository boundary.
 #[cfg(test)]
-pub(crate) async fn explain(db: &Database, mut qb: QueryBuilder<Sqlite>) -> String {
+pub(crate) async fn explain(db: &Database, mut qb: sqlx::QueryBuilder<sqlx::Sqlite>) -> String {
     use sqlx::{Execute as _, Row as _};
     let mut query = qb.build();
     let args = query.take_arguments().expect("arguments").expect("binds");

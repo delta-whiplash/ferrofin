@@ -37,8 +37,10 @@
 
 use ferrofin_util::string_extensions::lower_invariant;
 
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::enums::{ItemValueType, LinkedChildType, MediaStreamTypeEntity};
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
+use ferrofin_db::transfer::Value;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::SortOrder;
 use ferrofin_model::live_tv::ItemSortBy;
@@ -726,6 +728,156 @@ pub(crate) fn append_parental_restrictions(
         values.push_bind(value.json_name().into_owned());
     }
     qb.push("))");
+}
+
+/// [`append_parental_restrictions`] over a neutral [`Sql`]: the same
+/// predicates and bind order, for a query executed on either backend.
+pub(crate) fn append_parental_restrictions_sql(
+    sql: &mut Sql,
+    filter: &InternalItemsQuery,
+    alias: &str,
+) {
+    append_max_parental_rating_sql(sql, filter, alias);
+    append_inherited_tags_sql(sql, filter, alias);
+    if filter.block_unrated_items.is_empty() {
+        return;
+    }
+    sql.push(format!(
+        r#" AND ({alias}."InheritedParentalRatingValue" IS NOT NULL OR COALESCE({alias}."UnratedType", CASE {alias}."Type""#
+    ));
+    for (kind, unrated) in crate::kinds::UNRATED_KINDS {
+        if let Some(name) = stored_type_name(*kind) {
+            sql.push(" WHEN ?");
+            sql.bind(Value::Text(name.to_owned()));
+            sql.push(" THEN ?");
+            sql.bind(Value::Text(unrated.json_name().into_owned()));
+        }
+    }
+    sql.push(" ELSE CASE WHEN ");
+    sql.push(format!(
+        r#"({alias}."ChannelId" IS NOT NULL AND {alias}."ChannelId" <> '' AND {alias}."ChannelId" <> '00000000-0000-0000-0000-000000000000') OR {alias}."Type" = ?"#
+    ));
+    sql.bind(Value::Text(
+        stored_type_name(BaseItemKind::Channel)
+            .unwrap_or_default()
+            .to_owned(),
+    ));
+    sql.push(format!(r#" THEN 'ChannelContent' WHEN {alias}."Type" = ?"#));
+    sql.bind(Value::Text(
+        stored_type_name(BaseItemKind::Audio)
+            .unwrap_or_default()
+            .to_owned(),
+    ));
+    sql.push(" THEN 'Music' ELSE 'Other' END END) NOT IN (");
+    for (i, value) in filter.block_unrated_items.iter().enumerate() {
+        if i > 0 {
+            sql.push(", ");
+        }
+        sql.push("?");
+        sql.bind(Value::Text(value.json_name().into_owned()));
+    }
+    sql.push("))");
+}
+
+/// [`append_max_parental_rating`] over a neutral [`Sql`].
+fn append_max_parental_rating_sql(sql: &mut Sql, filter: &InternalItemsQuery, alias: &str) {
+    let Some((score, subscore)) = max_parental_limit(filter) else {
+        return;
+    };
+    let manual = i32::from(LinkedChildType::Manual);
+    sql.push(" AND (");
+    push_rating_limit_sql(sql, alias, score, subscore);
+    sql.push(format!(
+        r#" AND (NOT EXISTS (SELECT 1 FROM "LinkedChildren" lc
+            WHERE lc."ParentId" = {alias}."Id" AND lc."ChildType" = {manual})
+        OR EXISTS (SELECT 1 FROM "LinkedChildren" lc JOIN "BaseItems" rated ON rated."Id" = lc."ChildId"
+        WHERE lc."ParentId" = {alias}."Id" AND lc."ChildType" = {manual} AND "#
+    ));
+    push_rating_limit_sql(sql, "rated", score, subscore);
+    sql.push(")))");
+}
+
+/// [`push_rating_limit`] over a neutral [`Sql`].
+fn push_rating_limit_sql(sql: &mut Sql, alias: &str, score: i64, subscore: i64) {
+    sql.push(format!(
+        r#"({alias}."InheritedParentalRatingValue" IS NULL OR {alias}."InheritedParentalRatingValue" < ?"#
+    ));
+    sql.bind(Value::Integer(score));
+    sql.push(format!(
+        r#" OR ({alias}."InheritedParentalRatingValue" = ?"#
+    ));
+    sql.bind(Value::Integer(score));
+    sql.push(format!(
+        r#" AND COALESCE({alias}."InheritedParentalRatingSubValue", 0) <= ?"#
+    ));
+    sql.bind(Value::Integer(subscore));
+    sql.push("))");
+}
+
+/// [`append_inherited_tags`] over a neutral [`Sql`].
+fn append_inherited_tags_sql(sql: &mut Sql, filter: &InternalItemsQuery, alias: &str) {
+    for (tags, blocked) in [
+        (&filter.exclude_inherited_tags, true),
+        (&filter.include_inherited_tags, false),
+    ] {
+        if tags.is_empty() {
+            continue;
+        }
+        let tags: Vec<_> = tags.iter().map(|tag| get_clean_value(tag)).collect();
+        let join = if blocked { " AND " } else { " OR " };
+        let membership = if blocked { " NOT IN (" } else { " IN (" };
+        sql.push(" AND (");
+        for (index, column) in ["Id", "SeriesId", "TopParentId"].into_iter().enumerate() {
+            if index != 0 {
+                sql.push(join);
+                sql.push(format!("({alias}.\"{column}\" IS "));
+                sql.push(if blocked { "NULL OR " } else { "NOT NULL AND " });
+            }
+            sql.push(format!("{alias}.\"{column}\""));
+            sql.push(membership);
+            append_tagged_item_ids_sql(sql, &tags);
+            sql.push(")");
+            if index != 0 {
+                sql.push(")");
+            }
+        }
+        sql.push(join);
+        sql.push(format!(r#"{alias}."Id""#));
+        sql.push(membership);
+        sql.push(
+            r#"SELECT tag_parent."ItemId" FROM "AncestorIds" tag_parent
+            WHERE tag_parent."ParentItemId" IN ("#,
+        );
+        append_tagged_item_ids_sql(sql, &tags);
+        sql.push("))");
+        if !blocked {
+            sql.push(format!(r#" OR {alias}."Type" = ?"#));
+            sql.bind(Value::Text(
+                stored_type_name(BaseItemKind::Person)
+                    .unwrap_or_default()
+                    .to_owned(),
+            ));
+        }
+        sql.push(")");
+    }
+}
+
+/// [`append_tagged_item_ids`] over a neutral [`Sql`].
+fn append_tagged_item_ids_sql(sql: &mut Sql, tags: &[String]) {
+    sql.push(
+        r#"SELECT tag_map."ItemId" FROM "ItemValues" tag_value
+        JOIN "ItemValuesMap" tag_map ON tag_map."ItemValueId" = tag_value."ItemValueId"
+        WHERE tag_value."Type" = ? AND tag_value."CleanValue" IN ("#,
+    );
+    sql.bind(Value::Integer(i64::from(i32::from(ItemValueType::Tags))));
+    for (i, tag) in tags.iter().enumerate() {
+        if i > 0 {
+            sql.push(", ");
+        }
+        sql.push("?");
+        sql.bind(Value::Text(tag.clone()));
+    }
+    sql.push(")");
 }
 
 /// Whether an access query has any parental restriction.

@@ -1547,6 +1547,87 @@ async fn exercise_count_children(db: &Database) -> Vec<(String, i64)> {
     rows
 }
 
+/// An item carrying a tag is filtered out by an inherited-tag exclusion;
+/// the untagged one stays.
+async fn exercise_allowed_ids(db: &Database) -> Vec<String> {
+    use ferrofin_db::enums::ItemValueType;
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_traits::options::InternalItemsQuery;
+
+    use crate::latest_tv_repository::allowed_ids;
+
+    let allowed_item = uuid::Uuid::from_u128(0xF400);
+    let tagged_item = uuid::Uuid::from_u128(0xF401);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "ItemValuesMap""#))
+        .await
+        .expect("clear map");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "ItemValues""#))
+        .await
+        .expect("clear values");
+    for id in [allowed_item, tagged_item] {
+        let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?"#);
+        clear.bind(Value::Text(guid_to_db(id)));
+        connection.execute(&clear).await.expect("clear item");
+        let mut insert = Sql::new(
+            r#"INSERT INTO "BaseItems"
+               ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+                "IsSeries", "IsVirtualItem", "Type")
+               VALUES (?, 0, 0, 0, 0, 0, 0, 0, 'Movie')"#,
+        );
+        insert.bind(Value::Text(guid_to_db(id)));
+        connection.execute(&insert).await.expect("item");
+    }
+    let item_value = uuid::Uuid::new_v4();
+    let mut insert = Sql::new(
+        r#"INSERT INTO "ItemValues" ("ItemValueId", "CleanValue", "Type", "Value")
+           VALUES (?, ?, ?, 'Tag')"#,
+    );
+    insert
+        .bind(Value::Text(guid_to_db(item_value)))
+        .bind(Value::Text(crate::text_util::get_clean_value("Tag")))
+        .bind(Value::Integer(i64::from(i32::from(ItemValueType::Tags))));
+    connection.execute(&insert).await.expect("value");
+    let mut insert =
+        Sql::new(r#"INSERT INTO "ItemValuesMap" ("ItemValueId", "ItemId") VALUES (?, ?)"#);
+    insert
+        .bind(Value::Text(guid_to_db(item_value)))
+        .bind(Value::Text(guid_to_db(tagged_item)));
+    connection.execute(&insert).await.expect("map");
+    drop(connection);
+
+    let filter = InternalItemsQuery {
+        exclude_inherited_tags: vec!["Tag".to_owned()],
+        ..InternalItemsQuery::default()
+    };
+    let mut ids: Vec<String> = allowed_ids(db, &filter, &[allowed_item, tagged_item])
+        .await
+        .expect("allowed")
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[tokio::test]
+async fn allowed_ids_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let expected = exercise_allowed_ids(&sqlite).await;
+    assert_eq!(expected, vec![uuid::Uuid::from_u128(0xF400).to_string()]);
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let actual = exercise_allowed_ids(&test.db).await;
+    test.cleanup().await;
+    assert_eq!(expected, actual);
+}
+
 #[tokio::test]
 async fn count_children_runs_on_both_backends() {
     let sqlite = Database::connect_in_memory().await.expect("sqlite");
