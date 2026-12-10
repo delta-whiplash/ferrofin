@@ -2571,19 +2571,20 @@ fn push_leaf_is_played_per_row<S: QuerySink>(sink: &mut S, alias: &str, user_id:
 /// for one statement counting both per row.
 /// This rule's own cost on that corpus is unmeasured; the release
 /// measurement reads it.
-pub(crate) fn push_is_played_by(qb: &mut QueryBuilder<Sqlite>, id: &str, user_id: &str) {
-    qb.push(format!(
+pub(crate) fn push_is_played_by<S: QuerySink>(sink: &mut S, id: &str, user_id: &str) {
+    sink.push(format!(
         r#"(EXISTS (SELECT 1 FROM "UserData" ud WHERE ud."ItemId" = {id} AND ud."UserId" = "#
     ))
-    .push_bind(user_id.to_owned())
+    .push_bind_owned(user_id.to_owned())
     // `CROSS JOIN`: the item's few links stay the outer loop, never the
-    // user's played rows.
+    // user's played rows. Its ON condition is in the WHERE, which
+    // PostgreSQL accepts.
     .push(format!(
-        r#" AND ud."Played" = 1) OR EXISTS (SELECT 1 FROM "LinkedChildren" vl CROSS JOIN "UserData" vu ON vu."ItemId" = vl."ChildId" WHERE vl."ParentId" = {id} AND vl."ChildType" IN ({}, {}) AND vu."UserId" = "#,
+        r#" AND ud."Played" = 1) OR EXISTS (SELECT 1 FROM "LinkedChildren" vl CROSS JOIN "UserData" vu WHERE vl."ParentId" = {id} AND vl."ChildType" IN ({}, {}) AND vu."ItemId" = vl."ChildId" AND vu."UserId" = "#,
         i32::from(LinkedChildType::LocalAlternateVersion),
         i32::from(LinkedChildType::LinkedAlternateVersion)
     ))
-    .push_bind(user_id.to_owned())
+    .push_bind_owned(user_id.to_owned())
     .push(r#" AND vu."Played" = 1))"#);
 }
 
