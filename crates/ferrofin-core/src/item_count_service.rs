@@ -1444,25 +1444,35 @@ impl FerrofinItemCountService {
                     access_filter.user.is_some(),
                     include_virtual,
                 );
-                let mut query =
-                    sqlx::query_as::<_, (String, String, Option<String>)>(sqlx::AssertSqlSafe(sql));
+                let mut statement = Sql::new(sql);
                 for id in &chunk {
-                    query = query.bind(id.as_str());
+                    statement.bind(DbValue::Text(id.as_str().to_owned()));
                 }
-                let mut query = restrict_count_query(query, access_filter, None)?;
-                let rows: Vec<(String, String, Option<String>)> = query
-                    .build_query_as()
-                    .fetch_all(self.db.pool())
+                let restricted = restrict_count_query_sql(statement, access_filter, None)?;
+                let mut connection = self
+                    .db
+                    .acquire()
                     .await
-                    .map_err(db_err)?;
-                for (parent, id, key) in rows {
-                    let key = match key.filter(|key| !key.is_empty()) {
-                        Some(key) => key,
-                        // `Id.ToString("N")`.
-                        None => Uuid::parse_str(&id).map_or(id, |id| id.simple().to_string()),
+                    .map_err(|e| ServiceError::Backend(e.to_string()))?;
+                for row in connection
+                    .fetch_all(&restricted)
+                    .await
+                    .map_err(|e| ServiceError::Backend(e.to_string()))?
+                {
+                    let (Some(DbValue::Text(parent)), Some(DbValue::Text(id))) =
+                        (row.at(0), row.at(1))
+                    else {
+                        continue;
                     };
-                    keys_by_member.entry(parent).or_default().push(key);
+                    let key = match row.at(2) {
+                        Some(DbValue::Text(key)) if !key.is_empty() => key.clone(),
+                        // `Id.ToString("N")`.
+                        _ => Uuid::parse_str(id)
+                            .map_or_else(|_| id.clone(), |id| id.simple().to_string()),
+                    };
+                    keys_by_member.entry(parent.clone()).or_default().push(key);
                 }
+                drop(connection);
             }
         }
         Ok(groups
