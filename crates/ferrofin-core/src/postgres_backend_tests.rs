@@ -1324,6 +1324,86 @@ async fn exercise_api_keys(db: &Database) {
     assert_eq!(manager.get_api_keys().await.expect("keys").len(), 0);
 }
 
+/// Saves, replaces and deletes an item's keyframe row.
+async fn exercise_keyframes(db: &Database) {
+    use ferrofin_db::entities::base_items::KeyframeDataEntity;
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_traits::persistence::KeyframeRepository as _;
+
+    use crate::keyframe_repository::FerrofinKeyframeRepository;
+
+    let item = uuid::Uuid::from_u128(0xF000);
+    let stored = guid_to_db(item);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    for table in ["KeyframeData", "BaseItems"] {
+        let column = if table == "BaseItems" { "Id" } else { "ItemId" };
+        let mut clear = Sql::new(format!("DELETE FROM \"{table}\" WHERE \"{column}\" = ?"));
+        clear.bind(Value::Text(stored.clone()));
+        connection.execute(&clear).await.expect("clear");
+    }
+    let mut insert = Sql::new(
+        r#"INSERT INTO "BaseItems"
+           ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+            "IsSeries", "IsVirtualItem", "Type")
+           VALUES (?, 0, 0, 0, 0, 0, 0, 0, 'Movie')"#,
+    );
+    insert.bind(Value::Text(stored.clone()));
+    connection.execute(&insert).await.expect("item");
+    drop(connection);
+
+    let repository = FerrofinKeyframeRepository::new(db.clone());
+    let data = KeyframeDataEntity {
+        item_id: stored.clone(),
+        keyframe_ticks: Some("[0, 100]".to_owned()),
+        total_duration: 1000,
+    };
+    repository
+        .save_keyframe_data(item, &data)
+        .await
+        .expect("save");
+    let read = repository.get_keyframe_data(item).await.expect("get");
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].keyframe_ticks.as_deref(), Some("[0, 100]"));
+    assert_eq!(read[0].total_duration, 1000);
+
+    // A save replaces the row, NULL included.
+    repository
+        .save_keyframe_data(
+            item,
+            &KeyframeDataEntity {
+                keyframe_ticks: None,
+                total_duration: 2000,
+                ..data
+            },
+        )
+        .await
+        .expect("save again");
+    let read = repository.get_keyframe_data(item).await.expect("get");
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].total_duration, 2000);
+    assert_eq!(read[0].keyframe_ticks, None);
+
+    repository.delete_keyframe_data(item).await.expect("delete");
+    assert_eq!(
+        repository.get_keyframe_data(item).await.expect("get").len(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn keyframes_run_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_keyframes(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_keyframes(&test.db).await;
+    test.cleanup().await;
+}
+
 #[tokio::test]
 async fn api_keys_run_on_both_backends() {
     let sqlite = Database::connect_in_memory().await.expect("sqlite");

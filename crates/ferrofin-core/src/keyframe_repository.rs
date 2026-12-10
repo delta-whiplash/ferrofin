@@ -17,8 +17,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::base_items::KeyframeDataEntity;
+use ferrofin_db::executor::DbRow;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::transfer::Value;
 use ferrofin_util::change_watch::{ChangeWatch, Watch};
 use uuid::Uuid;
 
@@ -53,20 +56,34 @@ impl FerrofinKeyframeRepository {
     }
 }
 
+/// One `KeyframeData` row from a neutral row.
+fn keyframe_row(row: &DbRow) -> Result<KeyframeDataEntity, ServiceError> {
+    let missing = || ServiceError::Backend("a KeyframeData row lost a column".to_owned());
+    Ok(KeyframeDataEntity {
+        item_id: row.text("ItemId").ok_or_else(missing)?.to_owned(),
+        keyframe_ticks: row.text("KeyframeTicks").map(str::to_owned),
+        total_duration: row.integer("TotalDuration").ok_or_else(missing)?,
+    })
+}
+
 #[async_trait]
 impl KeyframeRepository for FerrofinKeyframeRepository {
     async fn get_keyframe_data(
         &self,
         item_id: Uuid,
     ) -> Result<Vec<KeyframeDataEntity>, ServiceError> {
-        let rows = sqlx::query_as::<_, KeyframeDataEntity>(
-            r#"SELECT * FROM "KeyframeData" WHERE "ItemId" = ?1"#,
-        )
-        .bind(guid_to_db(item_id))
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
-        Ok(rows)
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(r#"SELECT * FROM "KeyframeData" WHERE "ItemId" = ?1"#);
+        sql.bind(Value::Text(guid_to_db(item_id)));
+        let rows = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        rows.iter().map(keyframe_row).collect()
     }
 
     async fn save_keyframe_data(
@@ -74,34 +91,48 @@ impl KeyframeRepository for FerrofinKeyframeRepository {
         item_id: Uuid,
         data: &KeyframeDataEntity,
     ) -> Result<(), ServiceError> {
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        sqlx::query(r#"DELETE FROM "KeyframeData" WHERE "ItemId" = ?1"#)
-            .bind(guid_to_db(item_id))
-            .execute(&mut *tx)
+        let mut tx = self
+            .db
+            .begin()
             .await
-            .map_err(db_err)?;
-        sqlx::query(
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut delete = Sql::new(r#"DELETE FROM "KeyframeData" WHERE "ItemId" = ?1"#);
+        delete.bind(Value::Text(guid_to_db(item_id)));
+        tx.execute(&delete)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut insert = Sql::new(
             r#"INSERT INTO "KeyframeData" ("ItemId", "KeyframeTicks", "TotalDuration")
                VALUES (?1, ?2, ?3)"#,
-        )
-        .bind(guid_to_db(item_id))
-        .bind(&data.keyframe_ticks)
-        .bind(data.total_duration)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)?;
+        );
+        insert.bind(Value::Text(guid_to_db(item_id)));
+        match &data.keyframe_ticks {
+            Some(ticks) => insert.bind(Value::Text(ticks.clone())),
+            None => insert.bind_typed(Value::Null, "text"),
+        };
+        insert.bind(Value::Integer(data.total_duration));
+        tx.execute(&insert)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(())
     }
 
     async fn delete_keyframe_data(&self, item_id: Uuid) -> Result<(), ServiceError> {
-        let delete = sqlx::query(r#"DELETE FROM "KeyframeData" WHERE "ItemId" = ?1"#)
-            .bind(guid_to_db(item_id))
-            .execute(self.db.writer());
+        let mut connection = self
+            .db
+            .acquire_writer()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(r#"DELETE FROM "KeyframeData" WHERE "ItemId" = ?1"#);
+        sql.bind(Value::Text(guid_to_db(item_id)));
+        let delete = connection.execute(&sql);
         self.extractions
             .change(&item_id, delete)
             .await
-            .map_err(db_err)?;
+            .map_err(|e| db_err(e.into()))?;
         Ok(())
     }
 
