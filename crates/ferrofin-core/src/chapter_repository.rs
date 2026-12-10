@@ -15,14 +15,15 @@
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::base_items::ChapterEntity;
-use ferrofin_db::store::{guid_to_db, opt_datetime_to_db};
+use ferrofin_db::executor::DbRow;
+use ferrofin_db::store::{guid_to_db, opt_datetime_from_db, opt_datetime_to_db};
+use ferrofin_db::transfer::Value;
 use uuid::Uuid;
 
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::persistence::ChapterRepository;
-
-use crate::db_error::db_err;
 
 /// The columns a `Chapters` insert writes, in bind order.
 const CHAPTER_COLUMNS: &str =
@@ -49,14 +50,33 @@ impl FerrofinChapterRepository {
     }
 }
 
+/// One `Chapters` row from a neutral row.
+fn chapter_row(row: &DbRow) -> Result<ChapterEntity, ServiceError> {
+    let missing = || ServiceError::Backend("a Chapters row lost a column".to_owned());
+    Ok(ChapterEntity {
+        item_id: row.text("ItemId").ok_or_else(missing)?.to_owned(),
+        chapter_index: row.integer("ChapterIndex").ok_or_else(missing)?,
+        image_date_modified: opt_datetime_from_db(row.text("ImageDateModified")),
+        image_path: row.text("ImagePath").map(str::to_owned),
+        name: row.text("Name").map(str::to_owned),
+        start_position_ticks: row.integer("StartPositionTicks").ok_or_else(missing)?,
+    })
+}
+
 #[async_trait]
 impl ChapterRepository for FerrofinChapterRepository {
     async fn delete_chapters(&self, item_id: Uuid) -> Result<(), ServiceError> {
-        sqlx::query(r#"DELETE FROM "Chapters" WHERE "ItemId" = ?1"#)
-            .bind(guid_to_db(item_id))
-            .execute(self.db.writer())
+        let mut connection = self
+            .db
+            .acquire_writer()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(r#"DELETE FROM "Chapters" WHERE "ItemId" = ?1"#);
+        sql.bind(Value::Text(guid_to_db(item_id)));
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(())
     }
 
@@ -65,12 +85,16 @@ impl ChapterRepository for FerrofinChapterRepository {
         item_id: Uuid,
         chapters: &[ChapterEntity],
     ) -> Result<(), ServiceError> {
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        sqlx::query(r#"DELETE FROM "Chapters" WHERE "ItemId" = ?1"#)
-            .bind(guid_to_db(item_id))
-            .execute(&mut *tx)
+        let mut tx = self
+            .db
+            .begin()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut delete = Sql::new(r#"DELETE FROM "Chapters" WHERE "ItemId" = ?1"#);
+        delete.bind(Value::Text(guid_to_db(item_id)));
+        tx.execute(&delete)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         // Many rows per statement (gl-1181): a scan saves every item's
         // chapters, one awaited statement per chapter otherwise.
         let item_id = guid_to_db(item_id);
@@ -83,32 +107,52 @@ impl ChapterRepository for FerrofinChapterRepository {
                 r#"INSERT INTO "Chapters" ({CHAPTER_COLUMNS}) VALUES {}"#,
                 ferrofin_db::values_rows(chunk.len(), columns)
             );
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+            let mut statement = Sql::new(sql);
             for chapter in chunk {
-                query = query
-                    .bind(&item_id)
-                    .bind(index)
-                    .bind(opt_datetime_to_db(chapter.image_date_modified))
-                    .bind(&chapter.image_path)
-                    .bind(&chapter.name)
-                    .bind(chapter.start_position_ticks);
+                statement.bind(Value::Text(item_id.clone()));
+                statement.bind(Value::Integer(index));
+                match opt_datetime_to_db(chapter.image_date_modified) {
+                    Some(date) => statement.bind(Value::Text(date)),
+                    None => statement.bind_typed(Value::Null, "text"),
+                };
+                match &chapter.image_path {
+                    Some(path) => statement.bind(Value::Text(path.clone())),
+                    None => statement.bind_typed(Value::Null, "text"),
+                };
+                match &chapter.name {
+                    Some(name) => statement.bind(Value::Text(name.clone())),
+                    None => statement.bind_typed(Value::Null, "text"),
+                };
+                statement.bind(Value::Integer(chapter.start_position_ticks));
                 index += 1;
             }
-            query.execute(&mut *tx).await.map_err(db_err)?;
+            tx.execute(&statement)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
         }
-        tx.commit().await.map_err(db_err)?;
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(())
     }
 
     async fn get_chapters(&self, item_id: Uuid) -> Result<Vec<ChapterEntity>, ServiceError> {
-        let rows = sqlx::query_as::<_, ChapterEntity>(
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(
             r#"SELECT * FROM "Chapters" WHERE "ItemId" = ?1 ORDER BY "StartPositionTicks""#,
-        )
-        .bind(guid_to_db(item_id))
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
-        Ok(rows)
+        );
+        sql.bind(Value::Text(guid_to_db(item_id)));
+        connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .map(chapter_row)
+            .collect()
     }
 
     async fn get_chapters_batch(
@@ -126,13 +170,24 @@ impl ChapterRepository for FerrofinChapterRepository {
                 r#"SELECT * FROM "Chapters" WHERE "ItemId" IN ({ph})
                    ORDER BY "ItemId", "StartPositionTicks""#,
             );
-            let mut query = sqlx::query_as::<_, ChapterEntity>(sqlx::AssertSqlSafe(sql));
+            let mut statement = Sql::new(sql);
             for id in chunk {
-                query = query.bind(guid_to_db(*id));
+                statement.bind(Value::Text(guid_to_db(*id)));
             }
-            for row in query.fetch_all(self.db.pool()).await.map_err(db_err)? {
-                if let Ok(id) = Uuid::parse_str(&row.item_id) {
-                    map.entry(id).or_default().push(row);
+            for chapter in self
+                .db
+                .acquire()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?
+                .fetch_all(&statement)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?
+                .iter()
+                .map(chapter_row)
+                .collect::<Result<Vec<_>, _>>()?
+            {
+                if let Ok(id) = Uuid::parse_str(&chapter.item_id) {
+                    map.entry(id).or_default().push(chapter);
                 }
             }
         }
@@ -144,15 +199,22 @@ impl ChapterRepository for FerrofinChapterRepository {
         item_id: Uuid,
         index: i32,
     ) -> Result<Option<ChapterEntity>, ServiceError> {
-        let row = sqlx::query_as::<_, ChapterEntity>(
-            r#"SELECT * FROM "Chapters" WHERE "ItemId" = ?1 AND "ChapterIndex" = ?2"#,
-        )
-        .bind(guid_to_db(item_id))
-        .bind(i64::from(index))
-        .fetch_optional(self.db.pool())
-        .await
-        .map_err(db_err)?;
-        Ok(row)
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql =
+            Sql::new(r#"SELECT * FROM "Chapters" WHERE "ItemId" = ?1 AND "ChapterIndex" = ?2"#);
+        sql.bind(Value::Text(guid_to_db(item_id)));
+        sql.bind(Value::Integer(i64::from(index)));
+        connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .first()
+            .map(chapter_row)
+            .transpose()
     }
 }
 

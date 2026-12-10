@@ -1390,6 +1390,95 @@ async fn exercise_keyframes(db: &Database) {
     );
 }
 
+/// Saves, reads (alone, by index and in a batch) and deletes an item's
+/// chapters.
+async fn exercise_chapters(db: &Database) {
+    use ferrofin_db::entities::base_items::ChapterEntity;
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_traits::persistence::ChapterRepository as _;
+
+    use crate::chapter_repository::FerrofinChapterRepository;
+
+    let item = uuid::Uuid::from_u128(0xF100);
+    let stored = guid_to_db(item);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    for table in ["Chapters", "BaseItems"] {
+        let column = if table == "BaseItems" { "Id" } else { "ItemId" };
+        let mut clear = Sql::new(format!("DELETE FROM \"{table}\" WHERE \"{column}\" = ?"));
+        clear.bind(Value::Text(stored.clone()));
+        connection.execute(&clear).await.expect("clear");
+    }
+    let mut insert = Sql::new(
+        r#"INSERT INTO "BaseItems"
+           ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+            "IsSeries", "IsVirtualItem", "Type")
+           VALUES (?, 0, 0, 0, 0, 0, 0, 0, 'Movie')"#,
+    );
+    insert.bind(Value::Text(stored.clone()));
+    connection.execute(&insert).await.expect("item");
+    drop(connection);
+
+    let repository = FerrofinChapterRepository::new(db.clone());
+    let chapters = vec![
+        ChapterEntity {
+            item_id: stored.clone(),
+            chapter_index: 0,
+            image_date_modified: None,
+            image_path: None,
+            name: Some("One".to_owned()),
+            start_position_ticks: 10,
+        },
+        ChapterEntity {
+            item_id: stored.clone(),
+            chapter_index: 1,
+            image_date_modified: None,
+            image_path: Some("/art.jpg".to_owned()),
+            name: None,
+            start_position_ticks: 5,
+        },
+    ];
+    repository
+        .save_chapters(item, &chapters)
+        .await
+        .expect("save");
+    let read = repository.get_chapters(item).await.expect("get");
+    assert_eq!(read.len(), 2);
+    assert_eq!(read[0].start_position_ticks, 5, "ordered by start");
+    assert_eq!(read[1].name.as_deref(), Some("One"));
+
+    let one = repository
+        .get_chapter(item, 0)
+        .await
+        .expect("one")
+        .expect("some");
+    assert_eq!(one.name.as_deref(), Some("One"));
+    assert_eq!(one.image_path, None);
+
+    let batch = repository
+        .get_chapters_batch(&[item, uuid::Uuid::new_v4()])
+        .await
+        .expect("batch");
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[&item].len(), 2);
+
+    repository.delete_chapters(item).await.expect("delete");
+    assert_eq!(repository.get_chapters(item).await.expect("get").len(), 0);
+}
+
+#[tokio::test]
+async fn chapters_run_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_chapters(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_chapters(&test.db).await;
+    test.cleanup().await;
+}
+
 #[tokio::test]
 async fn keyframes_run_on_both_backends() {
     let sqlite = Database::connect_in_memory().await.expect("sqlite");
