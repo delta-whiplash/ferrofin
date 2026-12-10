@@ -2821,8 +2821,8 @@ fn push_resumable_predicate(
 
 /// Appends `AND [NOT] EXISTS (SELECT 1 FROM UserData ud WHERE ud.ItemId = bi.Id
 /// AND ud.UserId = <uid> AND <cond>)`.
-pub(crate) fn push_user_data_exists(
-    qb: &mut QueryBuilder<Sqlite>,
+pub(crate) fn push_user_data_exists<S: QuerySink>(
+    sink: &mut S,
     user_id: &str,
     cond: &str,
     want: bool,
@@ -2837,13 +2837,13 @@ pub(crate) fn push_user_data_exists(
     // Measured there: 1.364 ms → 0.013 ms (105×); plan `SCAN bi` →
     // `SEARCH bi (Id=?)`. NOT IN is NULL-safe here because UserData.ItemId
     // is NOT NULL (primary-key component in the pinned Jellyfin schema).
-    qb.push(if want {
+    sink.push(if want {
         r#" AND bi."Id" IN "#
     } else {
         r#" AND bi."Id" NOT IN "#
     })
     .push(r#"(SELECT ud."ItemId" FROM "UserData" ud WHERE ud."UserId" = "#)
-    .push_bind(user_id.to_owned())
+    .push_bind_owned(user_id.to_owned())
     .push(format!(" AND {cond})"));
 }
 
