@@ -2237,23 +2237,23 @@ impl MediaTable {
 /// (languages.Contains("und") && string.IsNullOrEmpty(Language)))`.
 ///
 /// Internal and external streams both count (`IsExternal = null`).
-fn push_stream_match(
-    qb: &mut QueryBuilder<Sqlite>,
+fn push_stream_match<S: QuerySink>(
+    sink: &mut S,
     alias: &str,
     stream_type: MediaStreamTypeEntity,
     languages: &[String],
 ) {
-    qb.push(format!(
+    sink.push(format!(
         r#"{alias}."StreamType" = {} AND ("#,
         i32::from(stream_type)
     ));
-    push_in_list(qb, &format!(r#"{alias}."Language""#), languages);
+    push_string_in_list(sink, &format!(r#"{alias}."Language""#), languages);
     if languages.iter().any(|l| l == UNDETERMINED_LANGUAGE) {
-        qb.push(format!(
+        sink.push(format!(
             r#" OR {alias}."Language" IS NULL OR {alias}."Language" = ''"#
         ));
     }
-    qb.push(")");
+    sink.push(")");
 }
 
 /// Pushes v12's item-or-version-or-folder roll-up for a media criteria
