@@ -341,37 +341,54 @@ pub(crate) fn client_capabilities_to_dto(caps: &ClientCapabilities) -> ClientCap
 #[async_trait]
 impl DeviceManager for FerrofinDeviceManager {
     async fn create_device(&self, device: &DeviceEntity) -> Result<DeviceEntity, ServiceError> {
-        sqlx::query(
+        let mut connection = self
+            .db
+            .acquire_writer()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(
             r#"INSERT INTO "Devices"
                ("AccessToken", "AppName", "AppVersion", "DateCreated",
                 "DateLastActivity", "DateModified", "DeviceId", "DeviceName",
                 "IsActive", "UserId")
                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"#,
-        )
-        .bind(&device.access_token)
-        .bind(&device.app_name)
-        .bind(&device.app_version)
-        .bind(datetime_to_db(device.date_created))
-        .bind(datetime_to_db(device.date_last_activity))
-        .bind(datetime_to_db(device.date_modified))
-        .bind(&device.device_id)
-        .bind(&device.device_name)
-        .bind(device.is_active)
-        .bind(&device.user_id)
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
+        );
+        sql.bind(Value::Text(device.access_token.clone()));
+        sql.bind(Value::Text(device.app_name.clone()));
+        sql.bind(Value::Text(device.app_version.clone()));
+        sql.bind(Value::Text(datetime_to_db(device.date_created)));
+        sql.bind(Value::Text(datetime_to_db(device.date_last_activity)));
+        sql.bind(Value::Text(datetime_to_db(device.date_modified)));
+        sql.bind(Value::Text(device.device_id.clone()));
+        sql.bind(Value::Text(device.device_name.clone()));
+        sql.bind(Value::Integer(i64::from(device.is_active)));
+        sql.bind(Value::Text(device.user_id.clone()));
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        drop(connection);
         // A token cached as matching nothing must resolve to this device on the
         // next request.
         self.auth_cache.invalidate_token(&device.access_token);
 
-        sqlx::query_as::<_, DeviceEntity>(
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(
             r#"SELECT * FROM "Devices" WHERE "AccessToken" = ?1 ORDER BY "Id" DESC LIMIT 1"#,
-        )
-        .bind(&device.access_token)
-        .fetch_one(self.db.pool())
-        .await
-        .map_err(db_err)
+        );
+        sql.bind(Value::Text(device.access_token.clone()));
+        connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .first()
+            .map(crate::device_repository::device_row)
+            .transpose()?
+            .ok_or_else(|| ServiceError::Backend("the created device is missing".to_owned()))
     }
 
     async fn save_capabilities(

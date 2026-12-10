@@ -169,7 +169,7 @@ fn matching_statement(user_id: Option<&str>, device_id: Option<&str>) -> Sql {
 }
 
 /// One `Devices` row from a neutral row.
-fn device_row(row: &DbRow) -> Result<DeviceEntity, ServiceError> {
+pub(crate) fn device_row(row: &DbRow) -> Result<DeviceEntity, ServiceError> {
     let missing = || ServiceError::Backend("a Devices row lost a column".to_owned());
     Ok(DeviceEntity {
         id: row.integer("Id").ok_or_else(missing)?,
