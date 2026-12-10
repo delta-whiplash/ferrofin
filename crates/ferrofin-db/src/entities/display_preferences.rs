@@ -119,3 +119,31 @@ pub struct CustomItemDisplayPreferencesEntity {
     /// The stored preference value (`Value`), if any.
     pub value: Option<String>,
 }
+
+impl DisplayPreferencesEntity {
+    /// Hydrates one row read from either backend (the neutral
+    /// [`DbRow`](crate::executor::DbRow)).
+    #[must_use]
+    pub fn from_db_row(row: &crate::executor::DbRow) -> Self {
+        let text = |column: &str| row.text(column).map(str::to_owned);
+        let int = |column: &str| row.integer(column);
+        let int32 = |column: &str| int(column).and_then(|value| i32::try_from(value).ok());
+        let flag = |column: &str| int(column).is_some_and(|value| value != 0);
+        Self {
+            id: int("Id").unwrap_or_default(),
+            chromecast_version: int32("ChromecastVersion").unwrap_or_default(),
+            client: text("Client").unwrap_or_default(),
+            dashboard_theme: text("DashboardTheme"),
+            enable_next_video_info_overlay: flag("EnableNextVideoInfoOverlay"),
+            index_by: int32("IndexBy"),
+            item_id: text("ItemId").unwrap_or_default(),
+            scroll_direction: int32("ScrollDirection").unwrap_or_default(),
+            show_backdrop: flag("ShowBackdrop"),
+            show_sidebar: flag("ShowSidebar"),
+            skip_backward_length: int32("SkipBackwardLength").unwrap_or_default(),
+            skip_forward_length: int32("SkipForwardLength").unwrap_or_default(),
+            tv_home: text("TvHome"),
+            user_id: text("UserId").unwrap_or_default(),
+        }
+    }
+}

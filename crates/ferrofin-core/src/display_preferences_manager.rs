@@ -74,20 +74,29 @@ impl DisplayPreferencesManager for FerrofinDisplayPreferencesManager {
         item_id: Uuid,
         client: &str,
     ) -> Result<DisplayPreferencesEntity, ServiceError> {
-        let existing = sqlx::query_as::<_, DisplayPreferencesEntity>(
-            r#"SELECT * FROM "DisplayPreferences"
-               WHERE "UserId" = ?1 AND "ItemId" = ?2 AND "Client" = ?3"#,
-        )
-        .bind(guid_to_db(user_id))
-        .bind(guid_to_db(item_id))
-        .bind(client)
-        .fetch_optional(self.db.pool())
-        .await
-        .map_err(db_err)?;
-
-        if let Some(row) = existing {
-            return Ok(row);
+        let select = || {
+            let mut sql = Sql::new(
+                r#"SELECT * FROM "DisplayPreferences"
+                   WHERE "UserId" = ?1 AND "ItemId" = ?2 AND "Client" = ?3"#,
+            );
+            sql.bind(Value::Text(guid_to_db(user_id)));
+            sql.bind(Value::Text(guid_to_db(item_id)));
+            sql.bind(Value::Text(client.to_owned()));
+            sql
+        };
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let existing = connection
+            .fetch_all(&select())
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        if let Some(row) = existing.first() {
+            return Ok(DisplayPreferencesEntity::from_db_row(row));
         }
+        drop(connection);
 
         // No row: insert the Jellyfin defaults (mirrors the C#
         // `new DisplayPreferences(userId, itemId, client)` constructor defaults)
@@ -99,7 +108,12 @@ impl DisplayPreferencesManager for FerrofinDisplayPreferencesManager {
         // the loser used to fail `IX_DisplayPreferences_UserId_ItemId_Client`
         // and 500. Yielding to the winner's row is exactly what the loser would
         // have done had it read a moment later; the re-read below returns it.
-        sqlx::query(
+        let mut connection = self
+            .db
+            .acquire_writer()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut insert = Sql::new(
             r#"INSERT INTO "DisplayPreferences"
                ("ChromecastVersion", "Client", "DashboardTheme",
                 "EnableNextVideoInfoOverlay", "IndexBy", "ItemId",
@@ -107,31 +121,37 @@ impl DisplayPreferencesManager for FerrofinDisplayPreferencesManager {
                 "SkipBackwardLength", "SkipForwardLength", "TvHome", "UserId")
                VALUES (?1, ?2, NULL, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10)
                ON CONFLICT("UserId", "ItemId", "Client") DO NOTHING"#,
-        )
-        .bind(DEFAULT_CHROMECAST_VERSION)
-        .bind(client)
-        .bind(i64::from(DEFAULT_ENABLE_NEXT_VIDEO_INFO_OVERLAY))
-        .bind(guid_to_db(item_id))
-        .bind(DEFAULT_SCROLL_DIRECTION)
-        .bind(i64::from(DEFAULT_SHOW_BACKDROP))
-        .bind(i64::from(DEFAULT_SHOW_SIDEBAR))
-        .bind(DEFAULT_SKIP_BACKWARD_LENGTH)
-        .bind(DEFAULT_SKIP_FORWARD_LENGTH)
-        .bind(guid_to_db(user_id))
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
+        );
+        insert.bind(Value::Integer(i64::from(DEFAULT_CHROMECAST_VERSION)));
+        insert.bind(Value::Text(client.to_owned()));
+        insert.bind(Value::Integer(i64::from(
+            DEFAULT_ENABLE_NEXT_VIDEO_INFO_OVERLAY,
+        )));
+        insert.bind(Value::Text(guid_to_db(item_id)));
+        insert.bind(Value::Integer(i64::from(DEFAULT_SCROLL_DIRECTION)));
+        insert.bind(Value::Integer(i64::from(DEFAULT_SHOW_BACKDROP)));
+        insert.bind(Value::Integer(i64::from(DEFAULT_SHOW_SIDEBAR)));
+        insert.bind(Value::Integer(i64::from(DEFAULT_SKIP_BACKWARD_LENGTH)));
+        insert.bind(Value::Integer(i64::from(DEFAULT_SKIP_FORWARD_LENGTH)));
+        insert.bind(Value::Text(guid_to_db(user_id)));
+        connection
+            .execute(&insert)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        drop(connection);
 
-        sqlx::query_as::<_, DisplayPreferencesEntity>(
-            r#"SELECT * FROM "DisplayPreferences"
-               WHERE "UserId" = ?1 AND "ItemId" = ?2 AND "Client" = ?3"#,
-        )
-        .bind(guid_to_db(user_id))
-        .bind(guid_to_db(item_id))
-        .bind(client)
-        .fetch_one(self.db.pool())
-        .await
-        .map_err(db_err)
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let rows = connection
+            .fetch_all(&select())
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        rows.first()
+            .map(DisplayPreferencesEntity::from_db_row)
+            .ok_or_else(|| ServiceError::Backend("the inserted preferences are missing".to_owned()))
     }
 
     async fn get_item_display_preferences(
