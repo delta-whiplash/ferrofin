@@ -1449,14 +1449,11 @@ fn append_linked_descendant_predicate(
 /// Anchored on the partial `PrimaryVersionId` index, so it reads only the few
 /// items that are second files. `PrimaryVersionId IS NOT NULL` also keeps a
 /// `NOT IN` over it free of SQL's NULL trap.
-fn push_versions_matching_dimension(
-    qb: &mut QueryBuilder<Sqlite>,
-    push_bound: impl FnOnce(&mut QueryBuilder<Sqlite>),
-) {
-    qb.push(
+fn push_versions_matching_dimension<S: QuerySink>(sink: &mut S, push_bound: impl FnOnce(&mut S)) {
+    sink.push(
         r#"SELECT v."PrimaryVersionId" FROM "BaseItems" v WHERE v."PrimaryVersionId" IS NOT NULL AND "#,
     );
-    push_bound(qb);
+    push_bound(sink);
 }
 
 /// Appends `MinWidth` / `MinHeight` / `MaxWidth` / `MaxHeight`
@@ -1528,18 +1525,18 @@ impl Resolution {
 
 /// Pushes `{id} IN` (or `NOT IN`) the primaries with an alternate version in
 /// `bucket`.
-fn push_versions_in_bucket(
-    qb: &mut QueryBuilder<Sqlite>,
+fn push_versions_in_bucket<S: QuerySink>(
+    sink: &mut S,
     id: &str,
     negated: bool,
     bucket: Resolution,
 ) {
     let op = if negated { "NOT IN" } else { "IN" };
-    qb.push(format!(" {id} {op} ("));
-    push_versions_matching_dimension(qb, |qb| {
-        qb.push(bucket.version_bound());
+    sink.push(format!(" {id} {op} ("));
+    push_versions_matching_dimension(sink, |inner| {
+        inner.push(bucket.version_bound());
     });
-    qb.push(")");
+    sink.push(")");
 }
 
 /// Pushes the selected buckets, OR-ed, for the row aliased `row` whose id is
@@ -1554,8 +1551,8 @@ fn push_versions_in_bucket(
 /// The HD arm's "not itself 4K" is a `CASE … THEN 0 ELSE 1`, the form EF
 /// lowers it to: an unprobed row (NULL dimensions) reads as not 4K rather
 /// than as an unknown that drops the row.
-fn push_resolution_buckets(
-    qb: &mut QueryBuilder<Sqlite>,
+fn push_resolution_buckets<S: QuerySink>(
+    sink: &mut S,
     buckets: ResolutionBuckets,
     row: &str,
     id: &str,
@@ -1564,31 +1561,31 @@ fn push_resolution_buckets(
     let row_is_4k = format!(r#"{row}."Width" >= {UHD_WIDTH} OR {row}."Height" >= {UHD_HEIGHT}"#);
     let mut separator = "(";
     if buckets.standard_def {
-        qb.push(format!(
+        sink.push(format!(
             r#"{separator}((({row}."Width" > 0 AND {row}."Width" < {HD_WIDTH}) OR"#
         ));
-        push_versions_in_bucket(qb, id, false, Standard);
-        qb.push(") AND");
-        push_versions_in_bucket(qb, id, true, High);
-        qb.push(" AND");
-        push_versions_in_bucket(qb, id, true, Ultra);
-        qb.push(")");
+        push_versions_in_bucket(sink, id, false, Standard);
+        sink.push(") AND");
+        push_versions_in_bucket(sink, id, true, High);
+        sink.push(" AND");
+        push_versions_in_bucket(sink, id, true, Ultra);
+        sink.push(")");
         separator = " OR ";
     }
     if buckets.high_def {
-        qb.push(format!(r#"{separator}(({row}."Width" >= {HD_WIDTH} OR"#));
-        push_versions_in_bucket(qb, id, false, High);
-        qb.push(format!(") AND CASE WHEN {row_is_4k} THEN 0 ELSE 1 END AND"));
-        push_versions_in_bucket(qb, id, true, Ultra);
-        qb.push(")");
+        sink.push(format!(r#"{separator}(({row}."Width" >= {HD_WIDTH} OR"#));
+        push_versions_in_bucket(sink, id, false, High);
+        sink.push(format!(") AND CASE WHEN {row_is_4k} THEN 0 ELSE 1 END AND"));
+        push_versions_in_bucket(sink, id, true, Ultra);
+        sink.push(")");
         separator = " OR ";
     }
     if buckets.ultra_hd {
-        qb.push(format!("{separator}({row_is_4k} OR"));
-        push_versions_in_bucket(qb, id, false, Ultra);
-        qb.push(")");
+        sink.push(format!("{separator}({row_is_4k} OR"));
+        push_versions_in_bucket(sink, id, false, Ultra);
+        sink.push(")");
     }
-    qb.push(")");
+    sink.push(")");
 }
 
 /// Appends the `IsHD` / `Is4K` resolution filter (v12
@@ -1602,27 +1599,27 @@ fn push_resolution_buckets(
 /// `+`: the same plan pin as [`push_is_played`] on both `IsFolder` disjuncts,
 /// so a browse of three or more kinds keeps its `(Type, TopParentId)` seek
 /// instead of a `MULTI-INDEX OR` over every row of every library in scope.
-fn append_resolution_predicate(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+fn append_resolution_predicate<S: QuerySink>(sink: &mut S, filter: &InternalItemsQuery) {
     let buckets = ResolutionBuckets {
         standard_def: filter.is_hd == Some(false),
         high_def: filter.is_hd == Some(true),
         ultra_hd: filter.is_4k == Some(true),
     };
     if !(buckets.standard_def || buckets.high_def || buckets.ultra_hd) {
-        qb.push(" AND 0");
+        sink.push(" AND 0");
         return;
     }
-    qb.push(r#" AND ((+bi."IsFolder" = 0 AND "#);
-    push_resolution_buckets(qb, buckets, "bi", r#"bi."Id""#);
-    qb.push(
+    sink.push(r#" AND ((+bi."IsFolder" = 0 AND "#);
+    push_resolution_buckets(sink, buckets, "bi", r#"bi."Id""#);
+    sink.push(
         r#") OR (+bi."IsFolder" = 1 AND (EXISTS (SELECT 1 FROM "AncestorIds" a JOIN "BaseItems" c ON c."Id" = a."ItemId" WHERE a."ParentItemId" = bi."Id" AND "#,
     );
-    push_resolution_buckets(qb, buckets, "c", r#"a."ItemId""#);
-    qb.push(
+    push_resolution_buckets(sink, buckets, "c", r#"a."ItemId""#);
+    sink.push(
         r#") OR EXISTS (SELECT 1 FROM "LinkedChildren" lc JOIN "BaseItems" c ON c."Id" = lc."ChildId" WHERE lc."ParentId" = bi."Id" AND "#,
     );
-    push_resolution_buckets(qb, buckets, "c", r#"lc."ChildId""#);
-    qb.push("))))");
+    push_resolution_buckets(sink, buckets, "c", r#"lc."ChildId""#);
+    sink.push("))))");
 }
 
 /// Appends `IncludeItemTypes` / `ExcludeItemTypes` as `Type` in/not-in lists.
