@@ -1418,8 +1418,8 @@ pub(crate) fn linked_descendant_binds(roots: &DescendantQueryRoots) -> [String; 
 /// Composes the resolved closure and linked membership with every outer filter.
 /// The repository loads only root folders; leaf IDs stay in this sub-select,
 /// and the same resolved query supplies count, sort and page statements.
-fn append_linked_descendant_predicate(
-    qb: &mut QueryBuilder<Sqlite>,
+fn append_linked_descendant_predicate<S: QuerySink>(
+    sink: &mut S,
     filter: &InternalItemsQuery,
     parent: Uuid,
 ) {
@@ -1430,17 +1430,17 @@ fn append_linked_descendant_predicate(
     else {
         // An unresolved logical filter must not silently turn into a global
         // browse. Repository/count entry points resolve it before translation.
-        qb.push(" AND 0 = 1");
+        sink.push(" AND 0 = 1");
         return;
     };
-    qb.push(r#" AND bi."Id" IN ("#);
+    sink.push(r#" AND bi."Id" IN ("#);
     for (sql, bind) in LINKED_DESCENDANT_IDS
         .iter()
         .zip(linked_descendant_binds(roots))
     {
-        qb.push(*sql).push_bind(bind);
+        sink.push(*sql).push_bind_owned(bind);
     }
-    qb.push(")");
+    sink.push(")");
 }
 
 /// Pushes v12 `VersionsMatchingDimension` (`TranslateQuery.cs:73-79`): the
