@@ -274,10 +274,9 @@ impl ExternalIdentityStore for FerrofinExternalIdentityStore {
         // two first sign-ins writing at once from losing an entry.
         let mut tx = self
             .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
+            .begin()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         if !user_exists(&mut tx, &user).await? {
             return Err(ServiceError::not_found(format!("user {user_id}")));
         }
@@ -286,28 +285,30 @@ impl ExternalIdentityStore for FerrofinExternalIdentityStore {
         // map was LDAP's own, so here both are scoped to the provider, and the
         // user's is scoped to the issuer too: LDAP's is always empty, and an
         // OIDC user keeps their link at another identity provider.
-        sqlx::query(
+        let mut delete = Sql::new(
             r#"DELETE FROM "FerrofinExternalIdentities"
                WHERE "UserId" = ?1 AND "ProviderId" = ?2 AND "Issuer" = ?3"#,
-        )
-        .bind(&user)
-        .bind(identity.provider_id)
-        .bind(identity.issuer)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        sqlx::query(
+        );
+        delete.bind(Value::Text(user.clone()));
+        delete.bind(Value::Text(identity.provider_id.to_owned()));
+        delete.bind(Value::Text(identity.issuer.to_owned()));
+        tx.execute(&delete)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut delete = Sql::new(
             r#"DELETE FROM "FerrofinExternalIdentities"
                WHERE "ProviderId" = ?1 AND "Issuer" = ?2 AND "Subject" = ?3"#,
-        )
-        .bind(identity.provider_id)
-        .bind(identity.issuer)
-        .bind(identity.subject)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        );
+        delete.bind(Value::Text(identity.provider_id.to_owned()));
+        delete.bind(Value::Text(identity.issuer.to_owned()));
+        delete.bind(Value::Text(identity.subject.to_owned()));
+        tx.execute(&delete)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         let link = insert(&mut tx, user_id, &user, identity, avatar_hash).await?;
-        tx.commit().await.map_err(db_err)?;
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(link)
     }
 
