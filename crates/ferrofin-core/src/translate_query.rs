@@ -2637,23 +2637,23 @@ const ACCESSIBLE_LEAF: &str = r#"l."IsFolder" = 0 AND l."IsVirtualItem" = 0
 /// predicate is ever applied to are `Series` and `Season`
 /// (`_resumableFolderKinds`), and neither has linked children — the arm can
 /// never match for them.
-fn push_folders_with_leaf(
-    qb: &mut QueryBuilder<Sqlite>,
+fn push_folders_with_leaf<S: QuerySink>(
+    sink: &mut S,
     uid: &str,
     leaf_set: &str,
     ud_cond: &str,
     filter: &InternalItemsQuery,
 ) {
-    qb.push(format!(
+    sink.push(format!(
         r#"bi."Id" IN (SELECT a."ParentItemId" FROM "UserData" ud
             JOIN "BaseItems" l ON l."Id" = ud."ItemId" AND {leaf_set}
             JOIN "AncestorIds" a ON a."ItemId" = ud."ItemId"
             WHERE ud."UserId" = "#
     ))
-    .push_bind(uid.to_owned())
+    .push_bind_owned(uid.to_owned())
     .push(format!(" AND {ud_cond}"));
-    append_parental_restrictions(qb, filter, "l");
-    qb.push(")");
+    append_parental_restrictions(sink, filter, "l");
+    sink.push(")");
 }
 
 /// Pushes the v12 `folderIsResumableFilter` minus its leading `IsFolder`
@@ -2666,7 +2666,7 @@ fn push_folders_with_leaf(
 /// in-progress check ([`COUNTABLE_LEAF`], `includeOwnedItems: true`); towards
 /// the played/unplayed one ([`ACCESSIBLE_LEAF`]) only a version whose primary
 /// is not in its library does.
-fn push_folder_is_resumable(qb: &mut QueryBuilder<Sqlite>, uid: &str, filter: &InternalItemsQuery) {
+fn push_folder_is_resumable<S: QuerySink>(sink: &mut S, uid: &str, filter: &InternalItemsQuery) {
     // `_resumableFolderKinds` (v12 `BaseItemRepository.cs:66-72`): "the only
     // folder kinds whose children form a single viewing sequence, so playback
     // progress on a child rolls up to them".
@@ -2674,33 +2674,33 @@ fn push_folder_is_resumable(qb: &mut QueryBuilder<Sqlite>, uid: &str, filter: &I
         .into_iter()
         .filter_map(|kind| stored_type_name(kind).map(str::to_owned))
         .collect();
-    qb.push("(");
-    push_in_list(qb, r#"bi."Type""#, &kinds);
-    qb.push(" AND (");
+    sink.push("(");
+    push_string_in_list(sink, r#"bi."Type""#, &kinds);
+    sink.push(" AND (");
     push_folders_with_leaf(
-        qb,
+        sink,
         uid,
         COUNTABLE_LEAF,
         r#"ud."PlaybackPositionTicks" > 0"#,
         filter,
     );
-    qb.push(" OR (");
+    sink.push(" OR (");
     // The played arm (v12.2 `TranslateQuery.cs:574-577`,
     // `BuildLeafIsPlayedFilter`): a leaf counts as played across its version
     // group, so a play recorded on a hidden alternate reaches the primary.
     // `CROSS JOIN` pins the drive from the materialized played-leaf list
     // through the leaf's primary key, then its closure; as an `IN` test the
     // planner walks every leaf in the library (`IsFolder=?`) instead.
-    qb.push(r#"bi."Id" IN (SELECT a."ParentItemId" FROM "#);
-    push_played_leaf_ids(qb, uid);
-    qb.push(
-        r#" pl CROSS JOIN "BaseItems" l ON l."Id" = pl."ItemId"
-            CROSS JOIN "AncestorIds" a ON a."ItemId" = l."Id"
-            WHERE "#,
+    sink.push(r#"bi."Id" IN (SELECT a."ParentItemId" FROM "#);
+    push_played_leaf_ids(sink, uid);
+    sink.push(
+        r#" pl CROSS JOIN "BaseItems" l
+            CROSS JOIN "AncestorIds" a
+            WHERE l."Id" = pl."ItemId" AND a."ItemId" = l."Id" AND "#,
     )
     .push(ACCESSIBLE_LEAF);
-    append_parental_restrictions(qb, filter, "l");
-    qb.push(")");
+    append_parental_restrictions(sink, filter, "l");
+    sink.push(")");
     // "Has an unplayed leaf descendant" is the one arm that cannot be driven
     // from the user's rows (the leaf has none), so it walks the folder's
     // descendants — evaluated only for the folders the played arm let through,
@@ -2710,16 +2710,16 @@ fn push_folder_is_resumable(qb: &mut QueryBuilder<Sqlite>, uid: &str, filter: &I
     // (`IX_BaseItems_IsFolder_…`, `IsFolder=?`) and probes the closure per
     // leaf per folder — 1.3 s for the unfiltered Resume count on the bench
     // library, 2 ms pinned.
-    qb.push(
+    sink.push(
         r#" AND EXISTS (SELECT 1 FROM "AncestorIds" a
-                CROSS JOIN "BaseItems" l ON l."Id" = a."ItemId"
-                WHERE a."ParentItemId" = bi."Id" AND "#,
+                CROSS JOIN "BaseItems" l
+                WHERE l."Id" = a."ItemId" AND a."ParentItemId" = bi."Id" AND "#,
     )
     .push(ACCESSIBLE_LEAF);
-    append_parental_restrictions(qb, filter, "l");
-    qb.push(" AND NOT ");
-    push_leaf_is_played(qb, "l", uid);
-    qb.push("))))");
+    append_parental_restrictions(sink, filter, "l");
+    sink.push(" AND NOT ");
+    push_leaf_is_played(sink, "l", uid);
+    sink.push("))))");
 }
 
 /// Appends the v12 `IsResumable` predicate
