@@ -17,9 +17,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::ItemValueType;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::transfer::Value as DbValue;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::ItemCounts;
 use sqlx::{Execute, QueryBuilder, Sqlite};
@@ -398,11 +400,25 @@ impl FerrofinItemCountService {
     ) -> Result<HashMap<Uuid, Vec<Uuid>>, ServiceError> {
         let ids: Vec<String> = folder_ids.iter().copied().map(guid_to_db).collect();
         let page = serde_json::to_string(&ids).map_err(ServiceError::backend_source)?;
-        let rows: Vec<(String, String)> = sqlx::query_as(presentation_key_groups_sql())
-            .bind(page)
-            .fetch_all(self.db.pool())
+        let mut connection = self
+            .db
+            .acquire()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(presentation_key_groups_sql(connection.dialect()));
+        sql.bind(DbValue::Text(page));
+        let rows: Vec<(String, String)> = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    row.text("FolderId")?.to_owned(),
+                    row.text("MemberId")?.to_owned(),
+                ))
+            })
+            .collect();
         let parse =
             |id: &str| Uuid::parse_str(id).map_err(|e| ServiceError::backend(e.to_string()));
         let mut groups: HashMap<Uuid, Vec<Uuid>> = HashMap::with_capacity(folder_ids.len());
@@ -1487,11 +1503,27 @@ fn people_name_counts_sql(names: usize, types: usize) -> String {
 /// per page id, then an `IX_BaseItems_PresentationUniqueKey` seek. The `+`
 /// keeps the planner off the `IsFolder`-led composites. `EXPLAIN QUERY PLAN`
 /// pinned by `the_presentation_key_groups_seek_by_key`.
-fn presentation_key_groups_sql() -> &'static str {
-    r#"SELECT r."Id", m."Id" FROM json_each(?1) AS page
-       CROSS JOIN "BaseItems" r ON r."Id" = page.value
-       CROSS JOIN "BaseItems" m ON m."PresentationUniqueKey" = r."PresentationUniqueKey"
-       WHERE r."PresentationUniqueKey" <> '' AND +m."IsFolder""#
+fn presentation_key_groups_sql(dialect: ferrofin_db::backend::DbDialect) -> String {
+    match dialect {
+        ferrofin_db::backend::DbDialect::Sqlite => {
+            r#"SELECT r."Id" AS "FolderId", m."Id" AS "MemberId" FROM json_each(?1) AS page
+               CROSS JOIN "BaseItems" r ON r."Id" = page.value
+               CROSS JOIN "BaseItems" m ON m."PresentationUniqueKey" = r."PresentationUniqueKey"
+               WHERE r."PresentationUniqueKey" <> '' AND +m."IsFolder""#
+                .to_owned()
+        }
+        // PostgreSQL: the ids expand as text, and CROSS JOIN takes no ON.
+        ferrofin_db::backend::DbDialect::Postgres => {
+            r#"SELECT r."Id" AS "FolderId", m."Id" AS "MemberId"
+               FROM jsonb_array_elements_text(?1::jsonb) AS page(value)
+               CROSS JOIN "BaseItems" r
+               CROSS JOIN "BaseItems" m
+               WHERE r."Id" = page.value
+                 AND m."PresentationUniqueKey" = r."PresentationUniqueKey"
+                 AND r."PresentationUniqueKey" <> '' AND +m."IsFolder""#
+                .to_owned()
+        }
+    }
 }
 
 /// The grouped leaf-descendant count for a page of folders, the total arm of
@@ -4718,7 +4750,12 @@ mod tests {
     #[tokio::test]
     async fn the_presentation_key_groups_seek_by_key() {
         let db = test_db().await;
-        let plan = query_plan(&db, super::presentation_key_groups_sql(), 1).await;
+        let plan = query_plan(
+            &db,
+            &super::presentation_key_groups_sql(ferrofin_db::backend::DbDialect::Sqlite),
+            1,
+        )
+        .await;
         assert!(
             !plan
                 .iter()
