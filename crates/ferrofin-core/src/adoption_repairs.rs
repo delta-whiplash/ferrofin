@@ -18,7 +18,7 @@
 use std::path::{Path, PathBuf};
 
 use ferrofin_db::Database;
-use ferrofin_db::dialect::Sql;
+use ferrofin_db::dialect::{Sql, json_array_values};
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::playback::UserDataEntity;
 use ferrofin_db::executor::DbExec;
@@ -1102,27 +1102,39 @@ pub async fn cleanup_deleted_item_data(
     let json = |values: Vec<&str>| {
         serde_json::to_string(&values).map_err(|e| ServiceError::Backend(e.to_string()))
     };
-    let stored: HashSet<String> = sqlx::query_scalar(
-        r#"SELECT "Id" FROM "BaseItems" WHERE "Id" IN (SELECT "value" FROM json_each(?1))"#,
-    )
-    .bind(json(noted.iter().map(|row| row.id.as_str()).collect())?)
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)?
-    .into_iter()
-    .collect();
-    let in_use: HashSet<String> = sqlx::query_scalar(
-        r#"SELECT DISTINCT "Path" FROM "BaseItems"
-           WHERE "Path" IN (SELECT "value" FROM json_each(?1))"#,
-    )
-    .bind(json(
+    let mut connection = db
+        .acquire()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let dialect = connection.dialect();
+    let mut stored_sql = Sql::new(format!(
+        r#"SELECT "Id" FROM "BaseItems" WHERE "Id" IN ({})"#,
+        json_array_values("?1", dialect, "text")
+    ));
+    stored_sql.bind(DbValue::Text(json(
+        noted.iter().map(|row| row.id.as_str()).collect(),
+    )?));
+    let stored: HashSet<String> = connection
+        .fetch_all(&stored_sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .iter()
+        .filter_map(|row| row.text("Id").map(str::to_owned))
+        .collect();
+    let mut in_use_sql = Sql::new(format!(
+        r#"SELECT DISTINCT "Path" FROM "BaseItems" WHERE "Path" IN ({})"#,
+        json_array_values("?1", dialect, "text")
+    ));
+    in_use_sql.bind(DbValue::Text(json(
         noted.iter().filter_map(|row| row.path.as_deref()).collect(),
-    )?)
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)?
-    .into_iter()
-    .collect();
+    )?));
+    let in_use: HashSet<String> = connection
+        .fetch_all(&in_use_sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .iter()
+        .filter_map(|row| row.text("Path").map(str::to_owned))
+        .collect();
     let mut seen = HashSet::new();
     let rows: Vec<BaseItemEntity> = noted
         .into_iter()
@@ -1141,11 +1153,15 @@ pub async fn cleanup_deleted_item_data(
             row.path.as_ref().is_some_and(|path| in_use.contains(path))
         })
         .await;
-    sqlx::query(r#"DELETE FROM "FerrofinMeta" WHERE "Key" = ?1"#)
-        .bind(DELETED_ROWS_KEY)
-        .execute(db.writer())
+    drop(connection);
+    let mut delete = Sql::new(r#"DELETE FROM "FerrofinMeta" WHERE "Key" = ?1"#);
+    delete.bind(DbValue::Text(DELETED_ROWS_KEY.to_owned()));
+    db.acquire_writer()
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .execute(&delete)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(rows.len())
 }
 
