@@ -4518,7 +4518,7 @@ async fn rekey_to_owner_kind(
 /// version (`versions`) also the owner as `PrimaryVersionId`, its N-format
 /// id as the key, and a `ChildType` 2 link.
 async fn place_differs(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     pair: &OwnedPair,
     versions: bool,
 ) -> Result<bool, ServiceError> {
@@ -4529,24 +4529,32 @@ async fn place_differs(
         ..
     } = pair;
     let key = simple_key(&owner.id)?;
-    let row: bool = sqlx::query_scalar(
-        r#"SELECT EXISTS (SELECT 1 FROM "BaseItems" c, "BaseItems" o
+    let text = r#"SELECT EXISTS (SELECT 1 FROM "BaseItems" c, "BaseItems" o
            WHERE c."Id" = ?1 AND o."Id" = ?2
              AND (c."OwnerId" IS NOT o."Id" OR c."ParentId" IS NOT o."ParentId"
                   OR c."TopParentId" IS NOT o."TopParentId"
-                  OR ((?3 OR ?4 OR c."ParentId" IS NULL)
+                  OR ((?3 <> 0 OR ?4 <> 0 OR c."ParentId" IS NULL)
                       AND c."IsInMixedFolder" IS NOT o."IsInMixedFolder")
-                  OR (?3 AND (c."PrimaryVersionId" IS NOT o."Id"
-                              OR c."PresentationUniqueKey" IS NOT ?5))))"#,
-    )
-    .bind(&child.id)
-    .bind(&owner.id)
-    .bind(versions)
-    .bind(rekeyed)
-    .bind(&key)
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(db_err)?;
+                  OR (?3 <> 0 AND (c."PrimaryVersionId" IS NOT o."Id"
+                              OR c."PresentationUniqueKey" IS NOT ?5)))) AS "Differs""#;
+    let text = match conn.dialect() {
+        ferrofin_db::backend::DbDialect::Sqlite => text.to_owned(),
+        // PostgreSQL has no `IS NOT` between values.
+        ferrofin_db::backend::DbDialect::Postgres => text.replace(" IS NOT ", " IS DISTINCT FROM "),
+    };
+    let mut sql = Sql::new(text);
+    sql.bind(DbValue::Text(child.id.clone()));
+    sql.bind(DbValue::Text(owner.id.clone()));
+    sql.bind(DbValue::Integer(i64::from(versions)));
+    sql.bind(DbValue::Integer(i64::from(*rekeyed)));
+    sql.bind(DbValue::Text(key));
+    let row = conn
+        .fetch_all(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .first()
+        .and_then(|row| row.integer("Differs"))
+        .is_some_and(|value| value != 0);
     if row || ancestors_differ(conn, &owner.id, &child.id).await? {
         return Ok(true);
     }
@@ -4646,19 +4654,22 @@ async fn place_owned(
 
 /// Whether `child`'s ancestors are not `owner`'s.
 async fn ancestors_differ(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     owner: &str,
     child: &str,
 ) -> Result<bool, ServiceError> {
     let mut of = Vec::with_capacity(2);
     for id in [owner, child] {
-        let ancestors: Vec<String> = sqlx::query_scalar(
-            r#"SELECT "ParentItemId" FROM "AncestorIds" WHERE "ItemId" = ?1 ORDER BY 1"#,
-        )
-        .bind(id)
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(db_err)?;
+        let mut sql =
+            Sql::new(r#"SELECT "ParentItemId" FROM "AncestorIds" WHERE "ItemId" = ?1 ORDER BY 1"#);
+        sql.bind(DbValue::Text(id.to_owned()));
+        let ancestors: Vec<String> = conn
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .filter_map(|row| row.text("ParentItemId").map(str::to_owned))
+            .collect();
         of.push(ancestors);
     }
     Ok(of[0] != of[1])
@@ -4666,18 +4677,21 @@ async fn ancestors_differ(
 
 /// The `ChildType` of the link of `child` under `owner`, if any.
 async fn link_type(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     owner: &str,
     child: &str,
 ) -> Result<Option<i64>, ServiceError> {
-    sqlx::query_scalar(
+    let mut sql = Sql::new(
         r#"SELECT "ChildType" FROM "LinkedChildren" WHERE "ParentId" = ?1 AND "ChildId" = ?2"#,
-    )
-    .bind(owner)
-    .bind(child)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(db_err)
+    );
+    sql.bind(DbValue::Text(owner.to_owned()));
+    sql.bind(DbValue::Text(child.to_owned()));
+    Ok(conn
+        .fetch_all(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .first()
+        .and_then(|row| row.integer("ChildType")))
 }
 
 /// Links `child` under `owner` as a local version (`ChildType` 2): a linked
