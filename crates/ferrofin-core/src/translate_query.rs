@@ -1806,11 +1806,11 @@ fn append_name_predicates<S: QuerySink>(
 /// (both sides lower-cased). The `OriginalTitle` side lower-cases both sides
 /// (Unicode), where upstream's SQLite `LIKE` folds ASCII case only; that
 /// difference is kept and recorded in the divergence lists.
-pub(crate) fn push_search_term(qb: &mut QueryBuilder<Sqlite>, term: &str) {
-    qb.push(r#" AND (bi."CleanName" LIKE "#)
-        .push_bind(format!("%{}%", get_clean_value(term)))
+pub(crate) fn push_search_term<S: QuerySink>(sink: &mut S, term: &str) {
+    sink.push(r#" AND (bi."CleanName" LIKE "#)
+        .push_bind_owned(format!("%{}%", get_clean_value(term)))
         .push(r#" OR (bi."OriginalTitle" IS NOT NULL AND ferrofin_lower_invariant(bi."OriginalTitle") LIKE "#)
-        .push_bind(format!("%{}%", lower_invariant(term)))
+        .push_bind_owned(format!("%{}%", lower_invariant(term)))
         .push("))");
 }
 
