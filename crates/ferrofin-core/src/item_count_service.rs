@@ -592,25 +592,31 @@ impl FerrofinItemCountService {
 
         let mut by_year: HashMap<i64, HashMap<String, i32>> = HashMap::new();
         for chunk in ferrofin_db::padded_in_chunks(&distinct_years) {
-            let sql = production_year_counts_sql(chunk.len(), type_names.len());
-            let mut query = sqlx::query_as::<_, (i64, String, i64)>(sqlx::AssertSqlSafe(sql));
+            let mut connection = self
+                .db
+                .acquire()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            let mut statement = Sql::new(production_year_counts_sql(chunk.len(), type_names.len()));
             for year in chunk {
-                query = query.bind(*year);
+                statement.bind(DbValue::Integer(*year));
             }
             for t in &type_names {
-                query = query.bind(*t);
+                statement.bind(DbValue::Text((*t).to_owned()));
             }
-            let mut restricted = access_filtered_count_query(query, access_filter)?;
-            for (year, type_, count) in restricted
-                .build_query_as::<(i64, String, i64)>()
-                .fetch_all(self.db.pool())
+            let restricted = access_filtered_count_query_sql(statement, access_filter)?;
+            for row in connection
+                .fetch_all(&restricted)
                 .await
-                .map_err(db_err)?
+                .map_err(|e| ServiceError::Backend(e.to_string()))?
             {
                 by_year
-                    .entry(year)
+                    .entry(row.integer("ProductionYear").unwrap_or_default())
                     .or_default()
-                    .insert(type_, i32::try_from(count).unwrap_or(i32::MAX));
+                    .insert(
+                        row.text("Type").unwrap_or_default().to_owned(),
+                        i32::try_from(row.integer("N").unwrap_or_default()).unwrap_or(i32::MAX),
+                    );
             }
         }
 
@@ -1911,7 +1917,7 @@ fn by_name_count_value_types(kind: BaseItemKind) -> Option<&'static [ItemValueTy
 /// statement. `access_filtered_name_counts_keep_their_seeks` pins the walk.
 fn production_year_counts_sql(years: usize, types: usize) -> String {
     let mut sql = format!(
-        r#"SELECT bi."ProductionYear", bi."Type", COUNT(DISTINCT bi."Id")
+        r#"SELECT bi."ProductionYear", bi."Type", COUNT(DISTINCT bi."Id") AS "N"
            FROM "BaseItems" bi
            WHERE bi."ProductionYear" IN ({})"#,
         placeholders(years)
