@@ -21,7 +21,7 @@ use ferrofin_db::Database;
 use ferrofin_db::dialect::{Sql, json_array_values};
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::playback::UserDataEntity;
-use ferrofin_db::executor::DbExec;
+use ferrofin_db::executor::{DbExec, DbRow};
 use ferrofin_db::store::guid_to_db;
 use ferrofin_db::transfer::Value as DbValue;
 use ferrofin_model::data::BaseItemKind;
@@ -5125,25 +5125,28 @@ async fn harmonize_groups(
 ) -> Result<usize, ServiceError> {
     // Reads before it writes: lock first (see `Database::writer`).
     let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
+        .begin()
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     let mut updated = 0u64;
     for (item, user) in groups {
-        let rows: Vec<UserDataEntity> =
-            sqlx::query_as(r#"SELECT * FROM "UserData" WHERE "ItemId" = ?1 AND "UserId" = ?2"#)
-                .bind(item)
-                .bind(user)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(db_err)?;
+        let mut read =
+            Sql::new(r#"SELECT * FROM "UserData" WHERE "ItemId" = ?1 AND "UserId" = ?2"#);
+        read.bind(DbValue::Text(item.clone()));
+        read.bind(DbValue::Text(user.clone()));
+        let rows: Vec<UserDataEntity> = tx
+            .fetch_all(&read)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .map(user_data_from_row)
+            .collect();
         let Some(winner) = rows.iter().max_by(|a, b| winner_order(a, b)) else {
             continue;
         };
         // The date as the winner stores it: a re-format would change EF's
         // trimmed text and leave the group differing as text.
-        updated += sqlx::query(
+        let mut update = Sql::new(
             r#"UPDATE "UserData" SET
                  "AudioStreamIndex" = ?1, "IsFavorite" = ?2,
                  "LastPlayedDate" = (
@@ -5152,25 +5155,65 @@ async fn harmonize_groups(
                  "Likes" = ?3, "PlaybackPositionTicks" = ?4, "PlayCount" = ?5,
                  "Played" = ?6, "Rating" = ?7, "SubtitleStreamIndex" = ?8
                WHERE "ItemId" = ?9 AND "UserId" = ?10 AND "CustomDataKey" <> ?11"#,
-        )
-        .bind(winner.audio_stream_index)
-        .bind(winner.is_favorite)
-        .bind(winner.likes)
-        .bind(winner.playback_position_ticks)
-        .bind(winner.play_count)
-        .bind(winner.played)
-        .bind(winner.rating)
-        .bind(winner.subtitle_stream_index)
-        .bind(item)
-        .bind(user)
-        .bind(&winner.custom_data_key)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?
-        .rows_affected();
+        );
+        match winner.audio_stream_index {
+            Some(value) => update.bind(DbValue::Integer(i64::from(value))),
+            None => update.bind_typed(DbValue::Null, "bigint"),
+        };
+        update.bind(DbValue::Integer(i64::from(winner.is_favorite)));
+        match winner.likes {
+            Some(value) => update.bind(DbValue::Integer(i64::from(value))),
+            None => update.bind_typed(DbValue::Null, "bigint"),
+        };
+        update.bind(DbValue::Integer(winner.playback_position_ticks));
+        update.bind(DbValue::Integer(i64::from(winner.play_count)));
+        update.bind(DbValue::Integer(i64::from(winner.played)));
+        match winner.rating {
+            Some(value) => update.bind(DbValue::Real(value)),
+            None => update.bind_typed(DbValue::Null, "double precision"),
+        };
+        match winner.subtitle_stream_index {
+            Some(value) => update.bind(DbValue::Integer(i64::from(value))),
+            None => update.bind_typed(DbValue::Null, "bigint"),
+        };
+        update.bind(DbValue::Text(item.clone()));
+        update.bind(DbValue::Text(user.clone()));
+        update.bind(DbValue::Text(winner.custom_data_key.clone()));
+        updated += tx
+            .execute(&update)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
     }
-    tx.commit().await.map_err(db_err)?;
+    tx.commit()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(usize::try_from(updated).unwrap_or(usize::MAX))
+}
+
+/// One `UserData` row from a neutral row.
+fn user_data_from_row(row: &DbRow) -> UserDataEntity {
+    UserDataEntity {
+        item_id: row.text("ItemId").unwrap_or_default().to_owned(),
+        user_id: row.text("UserId").unwrap_or_default().to_owned(),
+        custom_data_key: row.text("CustomDataKey").unwrap_or_default().to_owned(),
+        audio_stream_index: row
+            .integer("AudioStreamIndex")
+            .and_then(|value| i32::try_from(value).ok()),
+        is_favorite: row.integer("IsFavorite").is_some_and(|value| value != 0),
+        last_played_date: ferrofin_db::store::opt_datetime_from_db(row.text("LastPlayedDate")),
+        likes: row.integer("Likes").map(|value| value != 0),
+        play_count: i32::try_from(row.integer("PlayCount").unwrap_or_default()).unwrap_or_default(),
+        playback_position_ticks: row.integer("PlaybackPositionTicks").unwrap_or_default(),
+        played: row.integer("Played").is_some_and(|value| value != 0),
+        rating: match row.get("Rating") {
+            Some(DbValue::Real(value)) => Some(*value),
+            _ => None,
+        },
+        retention_date: ferrofin_db::store::opt_datetime_from_db(row.text("RetentionDate")),
+        subtitle_stream_index: row
+            .integer("SubtitleStreamIndex")
+            .and_then(|value| i32::try_from(value).ok()),
+    }
 }
 
 /// The harmonize winner rule as an ordering, greatest wins: `LastPlayedDate`
