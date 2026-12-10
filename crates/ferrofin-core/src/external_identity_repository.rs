@@ -18,7 +18,6 @@ use ferrofin_traits::external_identities::{
     ConditionalLink, ExternalIdentity, ExternalIdentityKey, ExternalIdentityStore, LinkBy,
 };
 use sha2::{Digest, Sha256};
-use sqlx::SqliteConnection;
 use uuid::Uuid;
 
 use crate::db_error::db_err;
@@ -116,7 +115,7 @@ async fn user_exists(conn: &mut dyn DbExec, user: &str) -> Result<bool, ServiceE
 
 /// Inserts the link of `identity` to `user_id` (stored as `user`).
 async fn insert(
-    tx: &mut SqliteConnection,
+    conn: &mut dyn DbExec,
     user_id: Uuid,
     user: &str,
     identity: ExternalIdentityKey<'_>,
@@ -128,16 +127,24 @@ async fn insert(
            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
            RETURNING {COLUMNS}"#
     );
-    let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .bind(user)
-        .bind(identity.provider_id)
-        .bind(identity.issuer)
-        .bind(identity.subject)
-        .bind(stored_hash(avatar_hash))
-        .bind(datetime_to_db(Utc::now()))
-        .fetch_one(tx)
+    let mut statement = Sql::new(sql);
+    statement.bind(Value::Text(user.to_owned()));
+    statement.bind(Value::Text(identity.provider_id.to_owned()));
+    statement.bind(Value::Text(identity.issuer.to_owned()));
+    statement.bind(Value::Text(identity.subject.to_owned()));
+    match stored_hash(avatar_hash) {
+        Some(hash) => statement.bind(Value::Text(hash.to_owned())),
+        None => statement.bind_typed(Value::Null, "text"),
+    };
+    statement.bind(Value::Text(datetime_to_db(Utc::now())));
+    let row: Row = conn
+        .fetch_all(&statement)
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .first()
+        .map(Row::from_db_row)
+        .transpose()?
+        .ok_or_else(|| ServiceError::Backend("the inserted identity is missing".to_owned()))?;
     Ok(ExternalIdentity {
         user_id,
         provider_id: row.provider_id,
