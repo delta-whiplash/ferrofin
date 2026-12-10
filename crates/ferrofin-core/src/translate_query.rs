@@ -3157,6 +3157,23 @@ fn push_provider_match<'a, S: QuerySink>(
     sink.push("))");
 }
 
+/// A `column IN (?, …)` list of integer values on a neutral sink.
+fn push_i64_in_list<S: QuerySink>(sink: &mut S, column: &str, values: &[i64]) {
+    if values.is_empty() {
+        sink.push("1 = 0");
+        return;
+    }
+    sink.push(column);
+    sink.push(" IN (");
+    for (i, value) in values.iter().enumerate() {
+        if i > 0 {
+            sink.push(", ");
+        }
+        sink.push_bind_i64(*value);
+    }
+    sink.push(")");
+}
+
 /// A `column IN (?, …)` list of text values on a neutral sink.
 fn push_string_in_list<S: QuerySink>(sink: &mut S, column: &str, values: &[String]) {
     if values.is_empty() {
@@ -3202,8 +3219,8 @@ fn item_by_name_types_in_query(filter: &InternalItemsQuery) -> Vec<String> {
 /// user's libraries and satisfies their parental restrictions
 /// (`ApplyItemByNameAccessFiltering`). Skipped when nothing is hidden from the
 /// user, as upstream gates it on `UserHasContentRestrictions`.
-fn append_by_name_access(
-    qb: &mut QueryBuilder<Sqlite>,
+fn append_by_name_access<S: QuerySink>(
+    sink: &mut S,
     filter: &InternalItemsQuery,
     kinds: &[String],
 ) {
@@ -3226,25 +3243,27 @@ fn append_by_name_access(
         if !kinds.iter().any(|value| value == name) {
             continue;
         }
-        qb.push(r#" AND (bi."Type" <> "#)
-            .push_bind(name.to_owned())
+        sink.push(r#" AND (bi."Type" <> "#)
+            .push_bind_owned(name.to_owned())
             .push(" OR EXISTS (");
         if kind == BaseItemKind::Person {
-            qb.push(
+            sink.push(
                 r#"SELECT 1 FROM "Peoples" p
-                CROSS JOIN "PeopleBaseItemMap" m ON m."PeopleId" = p."Id"
-                CROSS JOIN "BaseItems" related ON related."Id" = m."ItemId"
-                WHERE p."Name" = bi."Name""#,
+                CROSS JOIN "PeopleBaseItemMap" m
+                CROSS JOIN "BaseItems" related
+                WHERE m."PeopleId" = p."Id" AND related."Id" = m."ItemId"
+                  AND p."Name" = bi."Name""#,
             );
         } else {
-            qb.push(
+            sink.push(
                 r#"SELECT 1 FROM "ItemValues" v
-                CROSS JOIN "ItemValuesMap" m ON m."ItemValueId" = v."ItemValueId"
-                CROSS JOIN "BaseItems" related ON related."Id" = m."ItemId"
-                WHERE v."CleanValue" = bi."CleanName" AND "#,
+                CROSS JOIN "ItemValuesMap" m
+                CROSS JOIN "BaseItems" related
+                WHERE m."ItemValueId" = v."ItemValueId" AND related."Id" = m."ItemId"
+                  AND v."CleanValue" = bi."CleanName" AND "#,
             );
-            push_in_list(
-                qb,
+            push_i64_in_list(
+                sink,
                 r#"v."Type""#,
                 &values
                     .iter()
@@ -3252,15 +3271,15 @@ fn append_by_name_access(
                     .collect::<Vec<_>>(),
             );
         }
-        qb.push(" AND ");
-        push_in_list(
-            qb,
+        sink.push(" AND ");
+        push_string_in_list(
+            sink,
             r#"+related."TopParentId""#,
             &to_guid_strings(&filter.top_parent_ids),
         );
         // IncludeOwnedItems is true upstream: credits on alternate versions count.
-        append_parental_restrictions(qb, filter, "related");
-        qb.push("))");
+        append_parental_restrictions(sink, filter, "related");
+        sink.push("))");
     }
 }
 
