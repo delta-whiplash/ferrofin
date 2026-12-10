@@ -2398,13 +2398,13 @@ fn append_user_data_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalI
 /// more kinds turns the two disjuncts into a `MULTI-INDEX OR` over
 /// `IX_BaseItems_TopParentId_IsFolder_…`, whose two halves are every row of
 /// every library in scope, instead of its `(Type, TopParentId)` seek.
-pub(crate) fn push_is_played(
-    qb: &mut QueryBuilder<Sqlite>,
+pub(crate) fn push_is_played<S: QuerySink>(
+    sink: &mut S,
     alias: &str,
     user_id: &str,
     filter: &InternalItemsQuery,
 ) {
-    push_is_played_with(qb, alias, user_id, filter, push_leaf_is_played);
+    push_is_played_with(sink, alias, user_id, filter, push_leaf_is_played);
 }
 
 /// [`push_is_played`] with `leaf` testing a leaf's own state:
