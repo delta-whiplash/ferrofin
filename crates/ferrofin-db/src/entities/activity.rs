@@ -34,3 +34,27 @@ pub struct ActivityLogEntity {
     /// The associated user's `Guid`, hyphenated (`UserId`).
     pub user_id: String,
 }
+
+impl ActivityLogEntity {
+    /// Hydrates one row read from either backend (the neutral
+    /// [`DbRow`](crate::executor::DbRow)).
+    #[must_use]
+    pub fn from_db_row(row: &crate::executor::DbRow) -> Self {
+        Self {
+            id: row.integer("Id").unwrap_or_default(),
+            date_created: crate::store::opt_datetime_from_db(row.text("DateCreated"))
+                .unwrap_or(chrono::DateTime::UNIX_EPOCH),
+            item_id: row.text("ItemId").map(str::to_owned),
+            log_severity: row
+                .integer("LogSeverity")
+                .and_then(|value| i32::try_from(value).ok())
+                .unwrap_or_default(),
+            name: row.text("Name").unwrap_or_default().to_owned(),
+            overview: row.text("Overview").map(str::to_owned),
+            row_version: row.integer("RowVersion").unwrap_or_default(),
+            short_overview: row.text("ShortOverview").map(str::to_owned),
+            type_: row.text("Type").unwrap_or_default().to_owned(),
+            user_id: row.text("UserId").unwrap_or_default().to_owned(),
+        }
+    }
+}

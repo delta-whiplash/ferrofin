@@ -36,8 +36,6 @@ use ferrofin_traits::activity::{
 use ferrofin_traits::error::ServiceError;
 use uuid::Uuid;
 
-use crate::db_error::db_err;
-
 /// The empty `Guid` string a user-less activity entry stores in `UserId`.
 const EMPTY_GUID: &str = "00000000-0000-0000-0000-000000000000";
 
@@ -181,13 +179,24 @@ impl ActivityManager for FerrofinActivityManager {
         };
 
         let count_sql = format!(
-            r#"SELECT COUNT(*) FROM "ActivityLogs" a LEFT JOIN "Users" u ON a."UserId" = u."Id"{where_sql}"#
+            r#"SELECT COUNT(*) AS "N" FROM "ActivityLogs" a LEFT JOIN "Users" u ON a."UserId" = u."Id"{where_sql}"#
         );
-        let mut count_q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_sql));
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut count_q = Sql::new(count_sql);
         for b in &binds {
-            count_q = count_q.bind(b);
+            count_q.bind(Value::Text(b.clone()));
         }
-        let total: i64 = count_q.fetch_one(self.db.pool()).await.map_err(db_err)?;
+        let total: i64 = connection
+            .fetch_all(&count_q)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .first()
+            .and_then(|row| row.integer("N"))
+            .unwrap_or_default();
 
         let skip = query.start_index.unwrap_or(0).max(0);
         let limit = query.limit.unwrap_or(DEFAULT_LIMIT).max(0);
@@ -196,15 +205,21 @@ impl ActivityManager for FerrofinActivityManager {
                LIMIT ? OFFSET ?"#,
             order = order_by_clause(&query.order_by)
         );
-        let mut select_q = sqlx::query_as::<_, ActivityLogEntity>(sqlx::AssertSqlSafe(select_sql));
+        let mut select_q = Sql::new(select_sql);
         for b in &binds {
-            select_q = select_q.bind(b);
+            select_q.bind(Value::Text(b.clone()));
         }
-        select_q = select_q.bind(i64::from(limit)).bind(i64::from(skip));
-        let rows: Vec<ActivityLogEntity> =
-            select_q.fetch_all(self.db.pool()).await.map_err(db_err)?;
-
-        let items: Vec<ActivityLogEntry> = rows.into_iter().map(to_entry).collect();
+        select_q
+            .bind(Value::Integer(i64::from(limit)))
+            .bind(Value::Integer(i64::from(skip)));
+        let items: Vec<ActivityLogEntry> = connection
+            .fetch_all(&select_q)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .map(ActivityLogEntity::from_db_row)
+            .map(to_entry)
+            .collect();
         Ok(QueryResult::new(
             Some(skip),
             Some(i32::try_from(total).unwrap_or(i32::MAX)),
