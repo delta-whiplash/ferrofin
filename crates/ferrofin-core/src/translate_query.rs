@@ -1461,30 +1461,34 @@ fn push_versions_matching_dimension<S: QuerySink>(sink: &mut S, push_bound: impl
 /// version group offers: a lower bound is met when the item or any alternate
 /// version meets it, an upper bound only when the item does and no alternate
 /// version breaches it.
-fn append_dimension_bounds(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+fn append_dimension_bounds<S: QuerySink>(sink: &mut S, filter: &InternalItemsQuery) {
     for (column, bound) in [("Width", filter.min_width), ("Height", filter.min_height)] {
         let Some(bound) = bound.map(i64::from) else {
             continue;
         };
-        qb.push(format!(r#" AND (bi."{column}" >= "#))
-            .push_bind(bound)
+        sink.push(format!(r#" AND (bi."{column}" >= "#))
+            .push_bind_i64(bound)
             .push(r#" OR bi."Id" IN ("#);
-        push_versions_matching_dimension(qb, |qb| {
-            qb.push(format!(r#"v."{column}" >= "#)).push_bind(bound);
+        push_versions_matching_dimension(sink, |inner| {
+            inner
+                .push(format!(r#"v."{column}" >= "#))
+                .push_bind_i64(bound);
         });
-        qb.push("))");
+        sink.push("))");
     }
     for (column, bound) in [("Width", filter.max_width), ("Height", filter.max_height)] {
         let Some(bound) = bound.map(i64::from) else {
             continue;
         };
-        qb.push(format!(r#" AND (bi."{column}" <= "#))
-            .push_bind(bound)
+        sink.push(format!(r#" AND (bi."{column}" <= "#))
+            .push_bind_i64(bound)
             .push(r#" AND bi."Id" NOT IN ("#);
-        push_versions_matching_dimension(qb, |qb| {
-            qb.push(format!(r#"v."{column}" > "#)).push_bind(bound);
+        push_versions_matching_dimension(sink, |inner| {
+            inner
+                .push(format!(r#"v."{column}" > "#))
+                .push_bind_i64(bound);
         });
-        qb.push("))");
+        sink.push("))");
     }
 }
 
