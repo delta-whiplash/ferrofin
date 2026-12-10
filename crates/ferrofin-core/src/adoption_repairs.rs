@@ -649,23 +649,23 @@ async fn import_video_alternate_versions(
 }
 
 async fn append_link(
-    tx: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     parent_db: &str,
     child_db: &str,
     child_type: i64,
 ) -> Result<(), ServiceError> {
-    sqlx::query(
+    let mut sql = Sql::new(
         r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
            VALUES (?1,
                (SELECT COALESCE(MAX("SortOrder"), -1) + 1 FROM "LinkedChildren" WHERE "ParentId" = ?1),
                ?2, ?3)"#,
-    )
-    .bind(parent_db)
-    .bind(child_db)
-    .bind(child_type)
-    .execute(&mut *tx)
-    .await
-    .map_err(db_err)?;
+    );
+    sql.bind(DbValue::Text(parent_db.to_owned()));
+    sql.bind(DbValue::Text(child_db.to_owned()));
+    sql.bind(DbValue::Integer(child_type));
+    conn.execute(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 
@@ -1299,24 +1299,36 @@ pub async fn backfill_alternate_version_links(db: &Database) -> Result<usize, Se
     if !once(db, KEY).await? {
         return Ok(0);
     }
-    let pairs: Vec<(String, String)> = sqlx::query_as(
-        r#"SELECT a."Id", a."PrimaryVersionId" FROM "BaseItems" a
-           WHERE a."PrimaryVersionId" IS NOT NULL
-             AND a."PrimaryVersionId" IN (SELECT "Id" FROM "BaseItems")
-             AND NOT EXISTS (SELECT 1 FROM "LinkedChildren" lc
-                             WHERE lc."ParentId" = a."PrimaryVersionId" AND lc."ChildId" = a."Id"
-                               AND lc."ChildType" IN (2, 3))
-           ORDER BY a."PrimaryVersionId", a."Id""#,
-    )
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)?;
-    // Reads before it writes: lock first (see `Database::writer`).
+    let pairs: Vec<(String, String)> = {
+        let mut connection = db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        connection
+            .fetch_all(&Sql::new(
+                r#"SELECT a."Id", a."PrimaryVersionId" FROM "BaseItems" a
+                   WHERE a."PrimaryVersionId" IS NOT NULL
+                     AND a."PrimaryVersionId" IN (SELECT "Id" FROM "BaseItems")
+                     AND NOT EXISTS (SELECT 1 FROM "LinkedChildren" lc
+                                     WHERE lc."ParentId" = a."PrimaryVersionId" AND lc."ChildId" = a."Id"
+                                       AND lc."ChildType" IN (2, 3))
+                   ORDER BY a."PrimaryVersionId", a."Id""#,
+            ))
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    row.text("Id")?.to_owned(),
+                    row.text("PrimaryVersionId")?.to_owned(),
+                ))
+            })
+            .collect()
+    };
     let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
+        .begin()
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     let mut written = 0usize;
     for (child, primary) in &pairs {
         let (Ok(child_id), Ok(primary_id)) = (Uuid::parse_str(child), Uuid::parse_str(primary))
@@ -1327,7 +1339,9 @@ pub async fn backfill_alternate_version_links(db: &Database) -> Result<usize, Se
         append_link(&mut tx, primary, child, child_type).await?;
         written += 1;
     }
-    tx.commit().await.map_err(db_err)?;
+    tx.commit()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     done(db, KEY).await?;
     Ok(written)
 }

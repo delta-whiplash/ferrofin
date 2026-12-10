@@ -6766,20 +6766,22 @@ async fn apply_local_version_writes(
 /// (3), what a merge writes wherever the files are
 /// (`VideosController.MergeVersions` → `LinkedAlternateVersions`).
 pub(crate) async fn alternate_version_child_type(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     item_id: Uuid,
     primary_id: Uuid,
 ) -> Result<i64, ServiceError> {
-    let owned: Option<i64> = sqlx::query_scalar(
-        r#"SELECT 1 FROM "BaseItems"
+    let mut sql = Sql::new(
+        r#"SELECT 1 AS "Owned" FROM "BaseItems"
            WHERE "Id" = ?1 AND "OwnerId" = ?2 AND "ExtraType" IS NULL"#,
-    )
-    .bind(guid_to_db(item_id))
-    .bind(guid_to_db(primary_id))
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(db_err)?;
-    Ok(if owned.is_some() {
+    );
+    sql.bind(Value::Text(guid_to_db(item_id)));
+    sql.bind(Value::Text(guid_to_db(primary_id)));
+    let owned = !conn
+        .fetch_all(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .is_empty();
+    Ok(if owned {
         LOCAL_ALTERNATE_VERSION
     } else {
         LINKED_ALTERNATE_VERSION
