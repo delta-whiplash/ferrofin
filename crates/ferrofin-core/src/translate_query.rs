@@ -2533,14 +2533,14 @@ pub(crate) fn push_is_played_by(qb: &mut QueryBuilder<Sqlite>, id: &str, user_id
 /// The ids [`push_leaf_is_played`] holds for, as one uncorrelated list: the
 /// user's own played rows, the played groups' primaries, and every version of
 /// those primaries.
-fn push_played_leaf_ids(qb: &mut QueryBuilder<Sqlite>, user_id: &str) {
-    qb.push(r#"(SELECT ud."ItemId" FROM "UserData" ud WHERE ud."UserId" = "#)
-        .push_bind(user_id.to_owned())
+fn push_played_leaf_ids<S: QuerySink>(sink: &mut S, user_id: &str) {
+    sink.push(r#"(SELECT ud."ItemId" FROM "UserData" ud WHERE ud."UserId" = "#)
+        .push_bind_owned(user_id.to_owned())
         .push(r#" AND ud."Played" = 1 UNION SELECT g."PrimaryVersionId" FROM "#);
-    push_played_groups(qb, user_id);
-    qb.push(r#" g UNION SELECT v2."Id" FROM "BaseItems" v2 WHERE v2."PrimaryVersionId" IN "#);
-    push_played_groups(qb, user_id);
-    qb.push(")");
+    push_played_groups(sink, user_id);
+    sink.push(r#" g UNION SELECT v2."Id" FROM "BaseItems" v2 WHERE v2."PrimaryVersionId" IN "#);
+    push_played_groups(sink, user_id);
+    sink.push(")");
 }
 
 /// v12.2 `BuildHasDescendantFilter` (`QueryBuilding.cs:707-721`) over the
