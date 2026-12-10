@@ -50,6 +50,35 @@ pub fn datetime_to_db(instant: DateTime<Utc>) -> String {
     format!("{seconds}.{}", fraction.trim_end_matches('0'))
 }
 
+/// The instant [`datetime_to_db`] wrote, read back: the neutral reader for a
+/// stored date text. `None` for text in no other form.
+#[must_use]
+pub fn datetime_from_db(text: &str) -> Option<DateTime<Utc>> {
+    use chrono::Timelike as _;
+
+    let text = text.trim();
+    let (seconds, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let naive = chrono::NaiveDateTime::parse_from_str(seconds, "%Y-%m-%d %H:%M:%S").ok()?;
+    let nanos = if fraction.is_empty() {
+        0
+    } else if fraction.len() <= 9 && fraction.bytes().all(|b| b.is_ascii_digit()) {
+        let mut padded = fraction.to_owned();
+        while padded.len() < 9 {
+            padded.push('0');
+        }
+        padded.parse::<u32>().ok()?
+    } else {
+        return None;
+    };
+    naive.and_utc().with_nanosecond(nanos)
+}
+
+/// [`datetime_from_db`] lifted over `Option`, for nullable `DateTime` columns.
+#[must_use]
+pub fn opt_datetime_from_db(text: Option<&str>) -> Option<DateTime<Utc>> {
+    text.and_then(datetime_from_db)
+}
+
 /// [`datetime_to_db`] lifted over `Option`, for nullable `DateTime` columns.
 #[must_use]
 pub fn opt_datetime_to_db(instant: Option<DateTime<Utc>>) -> Option<String> {
@@ -61,6 +90,23 @@ mod tests {
     use chrono::TimeZone;
 
     use super::*;
+
+    #[test]
+    fn datetime_text_round_trips() {
+        let instant = Utc
+            .with_ymd_and_hms(2020, 1, 1, 0, 0, 0)
+            .single()
+            .expect("instant");
+        assert_eq!(datetime_from_db(&datetime_to_db(instant)), Some(instant));
+        let instant = Utc
+            .with_ymd_and_hms(2020, 1, 1, 0, 0, 9)
+            .single()
+            .expect("instant")
+            + chrono::Duration::nanoseconds(533_000_000);
+        assert_eq!(datetime_from_db(&datetime_to_db(instant)), Some(instant));
+        assert_eq!(datetime_from_db("not a date"), None);
+        assert_eq!(opt_datetime_from_db(None), None);
+    }
 
     #[test]
     fn guid_is_uppercase_hyphenated() {
