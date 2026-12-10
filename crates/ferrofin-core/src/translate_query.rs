@@ -2486,20 +2486,20 @@ fn push_version_group_played<S: QuerySink>(sink: &mut S, user_id: &str) {
 /// [`push_is_played_by`], is per row for the same reason. The `IsPlayed`
 /// filter and sort keys elsewhere keep the list form, which suits the large
 /// result sets they range over.
-fn push_leaf_is_played_per_row(qb: &mut QueryBuilder<Sqlite>, alias: &str, user_id: &str) {
-    qb.push(format!(
+fn push_leaf_is_played_per_row<S: QuerySink>(sink: &mut S, alias: &str, user_id: &str) {
+    sink.push(format!(
         r#"(EXISTS (SELECT 1 FROM "UserData" ud WHERE ud."ItemId" = {alias}."Id" AND ud."UserId" = "#
     ))
-    .push_bind(user_id.to_owned())
+    .push_bind_owned(user_id.to_owned())
     .push(format!(
         r#" AND ud."Played" = 1) OR EXISTS (SELECT 1 FROM "BaseItems" v WHERE v."PrimaryVersionId" = {alias}."Id" AND "#
     ));
-    push_version_group_played(qb, user_id);
-    qb.push(format!(
+    push_version_group_played(sink, user_id);
+    sink.push(format!(
         r#") OR ({alias}."PrimaryVersionId" IS NOT NULL AND EXISTS (SELECT 1 FROM "BaseItems" v WHERE v."PrimaryVersionId" = {alias}."PrimaryVersionId" AND "#
     ));
-    push_version_group_played(qb, user_id);
-    qb.push(")))");
+    push_version_group_played(sink, user_id);
+    sink.push(")))");
 }
 
 /// v12.4 `DescendantQueryHelper.IsPlayedBy` on the row whose id is `id`, the
@@ -2561,38 +2561,43 @@ fn push_played_leaf_ids(qb: &mut QueryBuilder<Sqlite>, user_id: &str) {
 /// stops at the first unplayed leaf; `CROSS JOIN` keeps the leaf a primary-key
 /// probe, so the planner never starts from every leaf in the library (the
 /// pin [`push_folder_is_resumable`] measures).
-fn push_has_unplayed_leaf(
-    qb: &mut QueryBuilder<Sqlite>,
+fn push_unplayed_leaf<S: QuerySink>(sink: &mut S, filter: &InternalItemsQuery, user_id: &str) {
+    sink.push(ACCESSIBLE_LEAF);
+    append_parental_restrictions(sink, filter, "l");
+    sink.push(" AND NOT ");
+    push_leaf_is_played(sink, "l", user_id);
+}
+
+fn push_has_unplayed_leaf<S: QuerySink>(
+    sink: &mut S,
     alias: &str,
     user_id: &str,
     filter: &InternalItemsQuery,
 ) {
-    let unplayed_leaf = |qb: &mut QueryBuilder<Sqlite>| {
-        qb.push(ACCESSIBLE_LEAF);
-        append_parental_restrictions(qb, filter, "l");
-        qb.push(" AND NOT ");
-        push_leaf_is_played(qb, "l", user_id);
-    };
-    qb.push(format!(
+    // CROSS JOIN with the condition in WHERE, not CROSS JOIN ... ON: SQLite
+    // accepts ON but PostgreSQL does not, and keeping CROSS JOIN preserves
+    // SQLite's join order (the plan pins).
+    sink.push(format!(
         r#"(EXISTS (SELECT 1 FROM "AncestorIds" a
-            CROSS JOIN "BaseItems" l ON l."Id" = a."ItemId"
-            WHERE a."ParentItemId" = {alias}."Id" AND "#
+            CROSS JOIN "BaseItems" l
+            WHERE l."Id" = a."ItemId" AND a."ParentItemId" = {alias}."Id" AND "#
     ));
-    unplayed_leaf(qb);
-    qb.push(format!(
+    push_unplayed_leaf(sink, filter, user_id);
+    sink.push(format!(
         r#") OR EXISTS (SELECT 1 FROM "LinkedChildren" lc
-            CROSS JOIN "BaseItems" l ON l."Id" = lc."ChildId"
-            WHERE lc."ParentId" = {alias}."Id" AND "#
+            CROSS JOIN "BaseItems" l
+            WHERE l."Id" = lc."ChildId" AND lc."ParentId" = {alias}."Id" AND "#
     ));
-    unplayed_leaf(qb);
-    qb.push(format!(
+    push_unplayed_leaf(sink, filter, user_id);
+    sink.push(format!(
         r#") OR EXISTS (SELECT 1 FROM "LinkedChildren" lc
-            CROSS JOIN "AncestorIds" a ON a."ParentItemId" = lc."ChildId"
-            CROSS JOIN "BaseItems" l ON l."Id" = a."ItemId"
-            WHERE lc."ParentId" = {alias}."Id" AND "#
+            CROSS JOIN "AncestorIds" a
+            CROSS JOIN "BaseItems" l
+            WHERE a."ParentItemId" = lc."ChildId" AND l."Id" = a."ItemId"
+              AND lc."ParentId" = {alias}."Id" AND "#
     ));
-    unplayed_leaf(qb);
-    qb.push("))");
+    push_unplayed_leaf(sink, filter, user_id);
+    sink.push("))");
 }
 
 /// The in-progress `UserData` rows of the user: `PlaybackPositionTicks > 0`
