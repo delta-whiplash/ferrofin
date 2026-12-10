@@ -416,14 +416,24 @@ impl DeviceManager for FerrofinDeviceManager {
     async fn get_device(&self, id: &str) -> Result<Option<DeviceInfoDto>, ServiceError> {
         // Most recently active row for this reported device id (C# orders by
         // DateLastActivity descending).
-        let device = sqlx::query_as::<_, DeviceEntity>(
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(
             r#"SELECT * FROM "Devices" WHERE "DeviceId" = ?1
                ORDER BY "DateLastActivity" DESC LIMIT 1"#,
-        )
-        .bind(id)
-        .fetch_optional(self.db.pool())
-        .await
-        .map_err(db_err)?;
+        );
+        sql.bind(Value::Text(id.to_owned()));
+        let device = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .first()
+            .map(crate::device_repository::device_row)
+            .transpose()?;
+        drop(connection);
 
         let Some(device) = device else {
             return Ok(None);
