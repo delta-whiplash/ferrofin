@@ -2360,29 +2360,29 @@ fn push_primary_versions_matching(
 /// blocks at `BaseItemRepository.TranslateQuery.cs:514-603` (v12).
 ///
 /// `IsPlayed` is [`push_is_played`]: a leaf's own state, a folder's roll-up.
-fn append_user_data_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+fn append_user_data_predicates<S: QuerySink>(sink: &mut S, filter: &InternalItemsQuery) {
     let Some(user_id) = filter.user_id() else {
         return;
     };
     let uid = guid_to_db(user_id);
 
     if let Some(want) = filter.is_favorite {
-        push_user_data_exists(qb, &uid, r#"ud."IsFavorite" = 1"#, want);
+        push_user_data_exists(sink, &uid, r#"ud."IsFavorite" = 1"#, want);
     }
     if let Some(want) = filter.is_favorite_or_liked {
-        push_user_data_exists(qb, &uid, r#"ud."IsFavorite" = 1"#, want);
+        push_user_data_exists(sink, &uid, r#"ud."IsFavorite" = 1"#, want);
     }
     if let Some(want) = filter.is_liked {
         // `UserItemData.MinLikeValue` is 6.5 on the 0-10 rating scale, not 7 — a
         // 6.5 rating is "liked" upstream.
-        push_user_data_exists(qb, &uid, r#"ud."Rating" >= 6.5"#, want);
+        push_user_data_exists(sink, &uid, r#"ud."Rating" >= 6.5"#, want);
     }
     if let Some(want) = filter.is_played {
-        qb.push(if want { " AND " } else { " AND NOT " });
-        push_is_played(qb, "bi", &uid, filter);
+        sink.push(if want { " AND " } else { " AND NOT " });
+        push_is_played(sink, "bi", &uid, filter);
     }
     if let Some(want) = filter.is_resumable {
-        push_resumable_predicate(qb, &uid, want, filter);
+        push_resumable_predicate(sink, &uid, want, filter);
     }
 }
 
