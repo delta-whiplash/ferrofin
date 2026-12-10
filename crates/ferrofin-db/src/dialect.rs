@@ -317,6 +317,12 @@ impl Sql {
         }
     }
 
+    /// Appends a bind as it was recorded, its PostgreSQL type included.
+    pub fn bind_recorded(&mut self, bind: Bind) -> &mut Self {
+        self.binds.push(bind);
+        self
+    }
+
     /// The text and its values.
     #[must_use]
     pub fn into_parts(self) -> (String, Vec<Bind>) {

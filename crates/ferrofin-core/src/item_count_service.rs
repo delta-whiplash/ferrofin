@@ -120,6 +120,45 @@ fn restrict_count_query<'q>(
 /// The library scope is a residual check: each statement already reaches
 /// `BaseItems` from the names asked for, by primary key or by `Type`, and
 /// keeps that plan (`access_filtered_name_counts_keep_their_seeks`).
+fn before_group_by_sql(sql: Sql, push: impl FnOnce(&mut Sql)) -> Result<Sql, ServiceError> {
+    let (text, binds) = sql.into_parts();
+    let (prefix, suffix) = text
+        .rsplit_once("GROUP BY")
+        .map_or((text.as_str(), None), |(prefix, suffix)| {
+            (prefix, Some(suffix))
+        });
+    if let Some(suffix) = suffix.filter(|suffix| suffix.contains(['?', '(', ')'])) {
+        return Err(ServiceError::backend(format!(
+            "cannot add predicates before a GROUP BY followed by a bind or a parenthesis: {}",
+            suffix.trim()
+        )));
+    }
+    let mut out = Sql::new(prefix);
+    for bind in binds {
+        out.bind_recorded(bind);
+    }
+    push(&mut out);
+    if let Some(suffix) = suffix {
+        out.push(" GROUP BY").push(suffix);
+    }
+    Ok(out)
+}
+
+/// [`access_filtered_count_query`] over a neutral [`Sql`].
+fn access_filtered_count_query_sql(
+    sql: Sql,
+    filter: &InternalItemsQuery,
+) -> Result<Sql, ServiceError> {
+    before_group_by_sql(sql, |sink| {
+        push_access_filter(
+            sink,
+            filter,
+            &filter.top_parent_ids,
+            TopParentTerm::Residual,
+        );
+    })
+}
+
 fn access_filtered_count_query<'q>(
     query: impl Execute<'q, Sqlite>,
     filter: &InternalItemsQuery,
@@ -473,26 +512,35 @@ impl FerrofinItemCountService {
 
         let mut by_name: HashMap<String, HashMap<String, i32>> = HashMap::new();
         for chunk in ferrofin_db::padded_in_chunks(&distinct_names) {
-            let sql = people_name_counts_sql(chunk.len(), type_names.len());
-
-            let mut query = sqlx::query_as::<_, (String, String, i64)>(sqlx::AssertSqlSafe(sql));
+            let mut connection = self
+                .db
+                .acquire()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            let mut statement = Sql::new(people_name_counts_sql(
+                chunk.len(),
+                type_names.len(),
+                connection.dialect(),
+            ));
             for name in chunk {
-                query = query.bind(*name);
+                statement.bind(DbValue::Text((*name).to_owned()));
             }
             for t in &type_names {
-                query = query.bind(*t);
+                statement.bind(DbValue::Text((*t).to_owned()));
             }
-            let mut restricted = access_filtered_count_query(query, access_filter)?;
-            for (name, type_, count) in restricted
-                .build_query_as::<(String, String, i64)>()
-                .fetch_all(self.db.pool())
+            let restricted = access_filtered_count_query_sql(statement, access_filter)?;
+            for row in connection
+                .fetch_all(&restricted)
                 .await
-                .map_err(db_err)?
+                .map_err(|e| ServiceError::Backend(e.to_string()))?
             {
                 by_name
-                    .entry(name)
+                    .entry(row.text("Name").unwrap_or_default().to_owned())
                     .or_default()
-                    .insert(type_, i32::try_from(count).unwrap_or(i32::MAX));
+                    .insert(
+                        row.text("Type").unwrap_or_default().to_owned(),
+                        i32::try_from(row.integer("N").unwrap_or_default()).unwrap_or(i32::MAX),
+                    );
             }
         }
 
@@ -1480,22 +1528,38 @@ fn counts_from_type_map(by_type: &HashMap<String, i32>) -> ItemCounts {
 /// Seeded from `Peoples` it seeks `IX_Peoples_Name`, then
 /// `IX_PeopleBaseItemMap_PeopleId`, then the `BaseItems` id index, touching only
 /// the credits of the names actually asked for (0.3 ms on the same library).
-fn people_name_counts_sql(names: usize, types: usize) -> String {
-    let mut sql = format!(
-        r#"SELECT p."Name", bi."Type", COUNT(DISTINCT bi."Id")
-           FROM "Peoples" p
-           CROSS JOIN "PeopleBaseItemMap" pm ON pm."PeopleId" = p."Id"
-           CROSS JOIN "BaseItems" bi ON bi."Id" = pm."ItemId"
-           WHERE p."Name" IN ({})"#,
-        placeholders(names)
-    );
-    if types > 0 {
-        sql.push_str(r#" AND bi."Type" IN ("#);
-        sql.push_str(&placeholders(types));
-        sql.push(')');
+fn people_name_counts_sql(
+    names: usize,
+    types: usize,
+    dialect: ferrofin_db::backend::DbDialect,
+) -> String {
+    let type_filter = if types > 0 {
+        format!(r#" AND bi."Type" IN ({})"#, placeholders(types))
+    } else {
+        String::new()
+    };
+    match dialect {
+        ferrofin_db::backend::DbDialect::Sqlite => format!(
+            r#"SELECT p."Name", bi."Type", COUNT(DISTINCT bi."Id") AS "N"
+               FROM "Peoples" p
+               CROSS JOIN "PeopleBaseItemMap" pm ON pm."PeopleId" = p."Id"
+               CROSS JOIN "BaseItems" bi ON bi."Id" = pm."ItemId"
+               WHERE p."Name" IN ({}){type_filter}
+               GROUP BY p."Name", bi."Type""#,
+            placeholders(names)
+        ),
+        // PostgreSQL: CROSS JOIN takes no ON.
+        ferrofin_db::backend::DbDialect::Postgres => format!(
+            r#"SELECT p."Name", bi."Type", COUNT(DISTINCT bi."Id") AS "N"
+               FROM "Peoples" p
+               CROSS JOIN "PeopleBaseItemMap" pm
+               CROSS JOIN "BaseItems" bi
+               WHERE pm."PeopleId" = p."Id" AND bi."Id" = pm."ItemId"
+                 AND p."Name" IN ({}){type_filter}
+               GROUP BY p."Name", bi."Type""#,
+            placeholders(names)
+        ),
     }
-    sql.push_str(r#" GROUP BY p."Name", bi."Type""#);
-    sql
 }
 
 /// Each page folder (the JSON array `?1`) with every folder sharing its
@@ -4635,7 +4699,11 @@ mod tests {
         };
         let by_primary_key = "SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)";
         let statements = [
-            ("person", people_name_counts_sql(3, 2), 5),
+            (
+                "person",
+                people_name_counts_sql(3, 2, ferrofin_db::backend::DbDialect::Sqlite),
+                5,
+            ),
             (
                 "value",
                 item_value_counts_sql(3, 2, &[ItemValueType::Genre]),
@@ -4787,7 +4855,7 @@ mod tests {
 
         // At every length a padded name list takes (gl-1243).
         for n in (1..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
-            let people = people_name_counts_sql(n, 2);
+            let people = people_name_counts_sql(n, 2, ferrofin_db::backend::DbDialect::Sqlite);
             let plan = query_plan(&db, &people, n + 2).await;
             let outer = plan.first().expect("a plan step");
             assert!(

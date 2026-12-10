@@ -98,23 +98,23 @@ pub(crate) enum TopParentTerm {
 ///
 /// No item-by-name type is exempt from the library scope: the callers name
 /// none in `IncludeItemTypes`.
-pub(crate) fn push_access_filter(
-    qb: &mut QueryBuilder<Sqlite>,
+pub(crate) fn push_access_filter<S: QuerySink>(
+    sink: &mut S,
     filter: &InternalItemsQuery,
     top_parents: &[Uuid],
     term: TopParentTerm,
 ) {
     if !top_parents.is_empty() {
-        qb.push(" AND ");
+        sink.push(" AND ");
         let column = match term {
             TopParentTerm::Seek => r#"bi."TopParentId""#,
             TopParentTerm::Residual => r#"+bi."TopParentId""#,
         };
-        push_in_list(qb, column, &to_guid_strings(top_parents));
+        push_string_in_list(sink, column, &to_guid_strings(top_parents));
     }
-    append_parental_restrictions(qb, filter, "bi");
+    append_parental_restrictions(sink, filter, "bi");
     if !filter.include_owned_items {
-        qb.push(ALTERNATE_VERSION_HIDDEN)
+        sink.push(ALTERNATE_VERSION_HIDDEN)
             .push(" AND (")
             .push(NO_OWNER)
             .push(r#" OR bi."ExtraType" IS NOT NULL)"#);
