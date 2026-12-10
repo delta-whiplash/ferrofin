@@ -24,8 +24,10 @@
 use async_trait::async_trait;
 use chrono::Utc;
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::activity::ActivityLogEntity;
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
+use ferrofin_db::transfer::Value;
 use ferrofin_model::activity::{ActivityLogEntry, LogLevel};
 use ferrofin_model::querying::QueryResult;
 use ferrofin_traits::activity::{
@@ -219,23 +221,38 @@ impl ActivityManager for FerrofinActivityManager {
             .user_id
             .map_or_else(|| EMPTY_GUID.to_owned(), guid_to_db);
         let item_id = entry.item_id.map(|i| i.simple().to_string());
-        sqlx::query(
+        let mut connection = self
+            .db
+            .acquire_writer()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(
             r#"INSERT INTO "ActivityLogs"
                ("Name", "Type", "UserId", "Overview", "ShortOverview",
                 "ItemId", "LogSeverity", "DateCreated", "RowVersion")
                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)"#,
-        )
-        .bind(entry.name)
-        .bind(entry.type_)
-        .bind(user_id)
-        .bind(entry.overview)
-        .bind(entry.short_overview)
-        .bind(item_id)
-        .bind(entry.severity.json_value())
-        .bind(datetime_to_db(Utc::now()))
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
+        );
+        sql.bind(Value::Text(entry.name));
+        sql.bind(Value::Text(entry.type_));
+        sql.bind(Value::Text(user_id));
+        match entry.overview {
+            Some(value) => sql.bind(Value::Text(value)),
+            None => sql.bind_typed(Value::Null, "text"),
+        };
+        match entry.short_overview {
+            Some(value) => sql.bind(Value::Text(value)),
+            None => sql.bind_typed(Value::Null, "text"),
+        };
+        match item_id {
+            Some(value) => sql.bind(Value::Text(value)),
+            None => sql.bind_typed(Value::Null, "text"),
+        };
+        sql.bind(Value::Integer(i64::from(entry.severity.json_value())));
+        sql.bind(Value::Text(datetime_to_db(Utc::now())));
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         // `CreateAsync` raises `EntryCreated` only once `SaveChangesAsync` has
         // succeeded. Nobody subscribed is not an error.
         let _ = self.entry_created.send(());
@@ -254,12 +271,17 @@ impl ActivityManager for FerrofinActivityManager {
         // exact for rows in that form. A row an older build wrote padded
         // (`….0000000`) sorts after the same instant's trimmed cutoff and
         // waits for the next run.
-        let result = sqlx::query(r#"DELETE FROM "ActivityLogs" WHERE "DateCreated" <= ?1"#)
-            .bind(datetime_to_db(before))
-            .execute(self.db.writer())
+        let mut connection = self
+            .db
+            .acquire_writer()
             .await
-            .map_err(db_err)?;
-        Ok(result.rows_affected())
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(r#"DELETE FROM "ActivityLogs" WHERE "DateCreated" <= ?1"#);
+        sql.bind(Value::Text(datetime_to_db(before)));
+        Ok(connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?)
     }
 }
 
