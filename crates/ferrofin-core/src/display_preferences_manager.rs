@@ -164,52 +164,76 @@ impl DisplayPreferencesManager for FerrofinDisplayPreferencesManager {
         // defaults under that item (`new ItemDisplayPreferences(userId,
         // itemId, client)`, jellyfin/jellyfin#18259). An empty-GUID row an
         // older build stored is left alone: no item reads it.
-        let select = r#"SELECT * FROM "ItemDisplayPreferences"
-               WHERE "UserId" = ?1 AND "ItemId" = ?2 AND "Client" = ?3
-               ORDER BY "Id" LIMIT 1"#;
-        let existing = sqlx::query_as::<_, ItemDisplayPreferencesEntity>(select)
-            .bind(guid_to_db(user_id))
-            .bind(guid_to_db(item_id))
-            .bind(client)
-            .fetch_optional(self.db.pool())
+        let select = || {
+            let mut sql = Sql::new(
+                r#"SELECT * FROM "ItemDisplayPreferences"
+                   WHERE "UserId" = ?1 AND "ItemId" = ?2 AND "Client" = ?3
+                   ORDER BY "Id" LIMIT 1"#,
+            );
+            sql.bind(Value::Text(guid_to_db(user_id)));
+            sql.bind(Value::Text(guid_to_db(item_id)));
+            sql.bind(Value::Text(client.to_owned()));
+            sql
+        };
+        let mut connection = self
+            .db
+            .acquire()
             .await
-            .map_err(db_err)?;
-
-        if let Some(row) = existing {
-            return Ok(row);
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let existing = connection
+            .fetch_all(&select())
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        if let Some(row) = existing.first() {
+            return Ok(ItemDisplayPreferencesEntity::from_db_row(row));
         }
+        drop(connection);
 
         // The table has no unique index to dedupe on (only
         // `IX_ItemDisplayPreferences_UserId`), so the insert checks for the
         // row itself: two concurrent first GETs for the same item, serialised
         // by the single writer, store one row, and both re-read it.
-        sqlx::query(
+        let mut connection = self
+            .db
+            .acquire_writer()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut insert = Sql::new(
             r#"INSERT INTO "ItemDisplayPreferences"
                ("Client", "IndexBy", "ItemId", "RememberIndexing",
                 "RememberSorting", "SortBy", "SortOrder", "UserId", "ViewType")
                SELECT ?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8
                WHERE NOT EXISTS (SELECT 1 FROM "ItemDisplayPreferences"
                                  WHERE "UserId" = ?7 AND "ItemId" = ?2 AND "Client" = ?1)"#,
-        )
-        .bind(client)
-        .bind(guid_to_db(item_id))
-        .bind(i64::from(DEFAULT_REMEMBER_INDEXING))
-        .bind(i64::from(DEFAULT_REMEMBER_SORTING))
-        .bind(DEFAULT_SORT_BY)
-        .bind(DEFAULT_SORT_ORDER)
-        .bind(guid_to_db(user_id))
-        .bind(DEFAULT_VIEW_TYPE)
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
-
-        sqlx::query_as::<_, ItemDisplayPreferencesEntity>(select)
-            .bind(guid_to_db(user_id))
-            .bind(guid_to_db(item_id))
-            .bind(client)
-            .fetch_one(self.db.pool())
+        );
+        insert.bind(Value::Text(client.to_owned()));
+        insert.bind(Value::Text(guid_to_db(item_id)));
+        insert.bind(Value::Integer(i64::from(DEFAULT_REMEMBER_INDEXING)));
+        insert.bind(Value::Integer(i64::from(DEFAULT_REMEMBER_SORTING)));
+        insert.bind(Value::Text(DEFAULT_SORT_BY.to_owned()));
+        insert.bind(Value::Integer(i64::from(DEFAULT_SORT_ORDER)));
+        insert.bind(Value::Text(guid_to_db(user_id)));
+        insert.bind(Value::Integer(i64::from(DEFAULT_VIEW_TYPE)));
+        connection
+            .execute(&insert)
             .await
-            .map_err(db_err)
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        drop(connection);
+
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let rows = connection
+            .fetch_all(&select())
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        rows.first()
+            .map(ItemDisplayPreferencesEntity::from_db_row)
+            .ok_or_else(|| {
+                ServiceError::Backend("the inserted item preferences are missing".to_owned())
+            })
     }
 
     async fn list_custom_item_display_preferences(

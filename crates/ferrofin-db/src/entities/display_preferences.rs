@@ -147,3 +147,27 @@ impl DisplayPreferencesEntity {
         }
     }
 }
+
+impl ItemDisplayPreferencesEntity {
+    /// Hydrates one row read from either backend (the neutral
+    /// [`DbRow`](crate::executor::DbRow)).
+    #[must_use]
+    pub fn from_db_row(row: &crate::executor::DbRow) -> Self {
+        let text = |column: &str| row.text(column).map(str::to_owned);
+        let int = |column: &str| row.integer(column);
+        let int32 = |column: &str| int(column).and_then(|value| i32::try_from(value).ok());
+        let flag = |column: &str| int(column).is_some_and(|value| value != 0);
+        Self {
+            id: int("Id").unwrap_or_default(),
+            client: text("Client").unwrap_or_default(),
+            index_by: int32("IndexBy"),
+            item_id: text("ItemId").unwrap_or_default(),
+            remember_indexing: flag("RememberIndexing"),
+            remember_sorting: flag("RememberSorting"),
+            sort_by: text("SortBy").unwrap_or_default(),
+            sort_order: int32("SortOrder").unwrap_or_default(),
+            user_id: text("UserId").unwrap_or_default(),
+            view_type: int32("ViewType").unwrap_or_default(),
+        }
+    }
+}
