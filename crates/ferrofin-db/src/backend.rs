@@ -228,4 +228,38 @@ mod tests {
         .await
         .ok();
     }
+
+    #[tokio::test]
+    async fn postgres_snapshot_is_a_restorable_dump() {
+        let Ok(url) = std::env::var("FERROFIN_TEST_DATABASE_URL") else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL probe");
+            return;
+        };
+        if std::process::Command::new("pg_dump")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("pg_dump is not installed; skipping the snapshot probe");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = crate::Database::connect_postgres(&url)
+            .await
+            .expect("postgres handle");
+        let dest = dir.path().join("dump.pg");
+        db.snapshot_to(&dest).await.expect("snapshot");
+        assert!(dest.exists(), "the dump was written");
+        let listed = std::process::Command::new("pg_restore")
+            .arg("--list")
+            .arg(&dest)
+            .output()
+            .expect("pg_restore");
+        assert!(
+            listed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&listed.stderr)
+        );
+        db.close().await;
+    }
 }

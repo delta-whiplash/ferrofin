@@ -117,6 +117,9 @@ pub struct Database {
     /// unused in-memory database, and [`Database::pool`] refuses them rather
     /// than read an empty one.
     postgres: Option<sqlx::PgPool>,
+    /// The PostgreSQL connection URL, when this handle is a PostgreSQL
+    /// database: [`Database::snapshot_to`] hands it to `pg_dump`.
+    postgres_url: Option<String>,
     /// What the writer's WAL hook, the checkpoint task and
     /// [`Database::truncate_wal`] share.
     pub(crate) checkpoints: Arc<crate::wal_checkpoints::WalCheckpoints>,
@@ -325,6 +328,7 @@ impl Database {
             maintenance: Arc::default(),
             rows: Arc::new(crate::row_cache::RowCache::new()),
             postgres: None,
+            postgres_url: None,
             file_path: None,
         })
     }
@@ -370,6 +374,7 @@ impl Database {
             .await?;
         let mut database = Self::connect_in_memory().await?;
         database.postgres = Some(pool);
+        database.postgres_url = Some(url.to_owned());
         Ok(database)
     }
 
@@ -441,6 +446,7 @@ impl Database {
             maintenance: Arc::default(),
             rows: Arc::new(crate::row_cache::RowCache::new()),
             postgres: None,
+            postgres_url: None,
             file_path,
         })
     }
@@ -1392,6 +1398,30 @@ impl Database {
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the statement fails
     /// (including when `dest` already exists).
     pub async fn snapshot_to(&self, dest: &std::path::Path) -> Result<()> {
+        // A PostgreSQL database is dumped by its own tool: a custom-format
+        // archive `pg_restore` reads back.
+        if self.postgres.is_some() {
+            let url = self.postgres_url.as_deref().ok_or_else(|| {
+                sqlx::Error::Configuration("the PostgreSQL handle has no URL".into())
+            })?;
+            let output = tokio::process::Command::new("pg_dump")
+                .arg("--dbname")
+                .arg(url)
+                .arg("--format=custom")
+                .arg("--file")
+                .arg(dest)
+                .output()
+                .await
+                .map_err(sqlx::Error::Io)?;
+            if !output.status.success() {
+                return Err(sqlx::Error::Protocol(format!(
+                    "pg_dump failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                ))
+                .into());
+            }
+            return Ok(());
+        }
         let _turn = if let Ok(turn) = Arc::clone(&self.maintenance).try_lock_owned() {
             turn
         } else {
