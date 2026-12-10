@@ -689,6 +689,40 @@ async fn append_link(
     Ok(())
 }
 
+/// The id and name of the `type_name` rows with no stored path, in a stable
+/// order (rowid on SQLite, id on PostgreSQL, which has none).
+async fn pathless_rows(
+    db: &Database,
+    type_name: &str,
+) -> Result<Vec<(String, Option<String>)>, ServiceError> {
+    let order = match db.dialect() {
+        ferrofin_db::backend::DbDialect::Sqlite => "rowid",
+        ferrofin_db::backend::DbDialect::Postgres => r#""Id""#,
+    };
+    let mut connection = db
+        .acquire()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut sql = Sql::new(format!(
+        r#"SELECT "Id", "Name" FROM "BaseItems"
+           WHERE "Type" = ?1 AND ("Path" IS NULL OR "Path" = '')
+           ORDER BY {order}"#
+    ));
+    sql.bind(DbValue::Text(type_name.to_owned()));
+    Ok(connection
+        .fetch_all(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .iter()
+        .map(|row| {
+            (
+                row.text("Id").unwrap_or_default().to_owned(),
+                row.text("Name").map(str::to_owned),
+            )
+        })
+        .collect())
+}
+
 /// `CleanupOrphanedExtras`: delete every item whose `OwnerId` is the
 /// placeholder — where 0032 (`AddForeignKeyToOwnerId`) re-pointed owners that
 /// no longer exist. Links are cleared first; the rows' children cascade.
@@ -2245,15 +2279,7 @@ pub async fn rekey_pathless_playlists(
         return Ok(0);
     }
     let playlist_type = stored_type_name(BaseItemKind::Playlist).unwrap_or_default();
-    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-        r#"SELECT "Id", "Name" FROM "BaseItems"
-           WHERE "Type" = ?1 AND ("Path" IS NULL OR "Path" = '')
-           ORDER BY rowid"#,
-    )
-    .bind(playlist_type)
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)?;
+    let rows = pathless_rows(db, playlist_type).await?;
     if rows.is_empty() {
         done(db, KEY).await?;
         return Ok(0);
@@ -3084,15 +3110,7 @@ pub async fn rekey_pathless_box_sets(
         return Ok(0);
     }
     let box_set_type = stored_type_name(BaseItemKind::BoxSet).unwrap_or_default();
-    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-        r#"SELECT "Id", "Name" FROM "BaseItems"
-           WHERE "Type" = ?1 AND ("Path" IS NULL OR "Path" = '')
-           ORDER BY rowid"#,
-    )
-    .bind(box_set_type)
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)?;
+    let rows = pathless_rows(db, box_set_type).await?;
     if rows.is_empty() {
         done(db, KEY).await?;
         return Ok(0);
