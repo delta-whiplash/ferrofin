@@ -284,6 +284,13 @@ These are proposals for the owner to accept or reject, not settled choices.
   query translation EF did for free is explicit: one SQLite-spelled statement
   per site plus [`ferrofin_db::dialect`] fragments, with every ported site
   tested on both backends.
+- **`ferrofin_lower_invariant` needs a PostgreSQL definition.** SQLite
+  registers it as a .NET-invariant case fold; PostgreSQL's `lower()` follows the
+  database locale, so an exact port needs a mapping table or an owner-accepted
+  divergence (the Turkish dotted I is the documented difference). Until then,
+  `append_name_predicates` is converted at the text level and verified on
+  SQLite only.
+
 - **One query builder, two sinks.** `append_predicates` and the rest of
   `translate_query.rs` build through `QueryBuilder<Sqlite>` today. Rather than
   duplicating them in `Sql`, the next step is a small `QuerySink` trait
