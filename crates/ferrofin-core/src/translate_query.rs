@@ -595,40 +595,56 @@ pub(crate) fn build_latest_tv_episodes_query(
     series_names: &[String],
     cutoff: Option<chrono::DateTime<chrono::Utc>>,
 ) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("");
+    build_latest_tv_episodes_query_into(&mut qb, filter, series_names, cutoff);
+    qb
+}
+
+/// [`build_latest_tv_episodes_query`] into any [`QuerySink`].
+pub(crate) fn build_latest_tv_episodes_query_into<S: QuerySink>(
+    sink: &mut S,
+    filter: &InternalItemsQuery,
+    series_names: &[String],
+    cutoff: Option<chrono::DateTime<chrono::Utc>>,
+) {
+    sink.push(
         r#"SELECT bi."Id" AS "Id", bi."SeriesName" AS "SeriesName",
                   bi."DateCreated" AS "DateCreated", bi."SeasonId" AS "SeasonId",
                   bi."SeriesId" AS "SeriesId"
            FROM "BaseItems" AS bi WHERE bi."Id" <> "#,
     );
-    qb.push_bind(PLACEHOLDER_ID);
+    sink.push_bind_str(PLACEHOLDER_ID);
     let without_played = InternalItemsQuery {
         is_played: None,
         ..filter.clone()
     };
-    append_predicates(&mut qb, &without_played);
+    append_predicates(sink, &without_played);
     if let (Some(user_id), Some(want)) = (filter.user_id(), filter.is_played) {
-        qb.push(if want { " AND " } else { " AND NOT " });
+        sink.push(if want { " AND " } else { " AND NOT " });
         push_is_played_with(
-            &mut qb,
+            sink,
             "bi",
             &guid_to_db(user_id),
             filter,
             push_leaf_is_played_per_row,
         );
     }
-    qb.push(r#" AND bi."SeriesName" IN ("#);
-    let mut names = qb.separated(", ");
-    for name in ferrofin_db::padded_in_list(series_names) {
-        names.push_bind(name.clone());
+    sink.push(r#" AND bi."SeriesName" IN ("#);
+    for (i, name) in ferrofin_db::padded_in_list(series_names)
+        .into_iter()
+        .enumerate()
+    {
+        if i > 0 {
+            sink.push(", ");
+        }
+        sink.push_bind_owned(name.clone());
     }
-    qb.push(")");
+    sink.push(")");
     if let Some(cutoff) = cutoff {
-        qb.push(r#" AND bi."DateCreated" >= "#)
-            .push_bind(ferrofin_db::store::datetime_to_db(cutoff));
+        sink.push(r#" AND bi."DateCreated" >= "#)
+            .push_bind_owned(ferrofin_db::store::datetime_to_db(cutoff));
     }
-    qb.push(r#" ORDER BY bi."DateCreated" DESC, bi."Id" DESC"#);
-    qb
+    sink.push(r#" ORDER BY bi."DateCreated" DESC, bi."Id" DESC"#);
 }
 
 /// Builds the "latest media" statement for a **music** library — the music arm
