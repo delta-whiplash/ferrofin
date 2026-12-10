@@ -3995,17 +3995,30 @@ async fn items_in_missing_libraries(
         .filter_map(|folder| folder.name.as_deref())
         .map(|name| ordinal_ignore_case_key(&Path::new(user_views).join(name).to_string_lossy()))
         .collect();
-    let libraries: Vec<(String, String)> = sqlx::query_as(
-        r#"SELECT "Id", "Path" FROM "BaseItems" WHERE "Type" = ?1 AND "Path" IS NOT NULL"#,
-    )
-    .bind(
-        stored_type_name(BaseItemKind::CollectionFolder).ok_or_else(|| {
-            ServiceError::Backend("no stored type name for CollectionFolder".to_owned())
-        })?,
-    )
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)?;
+    let mut connection = db
+        .acquire()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let dialect = connection.dialect();
+    let libraries: Vec<(String, String)> = {
+        let mut sql = Sql::new(
+            r#"SELECT "Id", "Path" FROM "BaseItems" WHERE "Type" = ?1 AND "Path" IS NOT NULL"#,
+        );
+        sql.bind(DbValue::Text(
+            stored_type_name(BaseItemKind::CollectionFolder)
+                .ok_or_else(|| {
+                    ServiceError::Backend("no stored type name for CollectionFolder".to_owned())
+                })?
+                .to_owned(),
+        ));
+        connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .filter_map(|row| Some((row.text("Id")?.to_owned(), row.text("Path")?.to_owned())))
+            .collect()
+    };
     let missing: Vec<String> = libraries
         .into_iter()
         .filter(|(_, path)| !live.contains(&ordinal_ignore_case_key(&paths.expand(path))))
@@ -4021,13 +4034,20 @@ async fn items_in_missing_libraries(
     );
     let missing =
         serde_json::to_string(&missing).map_err(|e| ServiceError::Backend(e.to_string()))?;
-    let items: Vec<String> = sqlx::query_scalar(
-        r#"SELECT "ItemId" FROM "AncestorIds" WHERE "ParentItemId" IN (SELECT value FROM json_each(?1))"#,
-    )
-    .bind(missing)
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)?;
+    let items: Vec<String> = {
+        let mut sql = Sql::new(format!(
+            r#"SELECT "ItemId" FROM "AncestorIds" WHERE "ParentItemId" IN ({})"#,
+            json_array_values("?1", dialect, "text")
+        ));
+        sql.bind(DbValue::Text(missing));
+        connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .filter_map(|row| row.text("ItemId").map(str::to_owned))
+            .collect()
+    };
     Ok(items
         .iter()
         .filter_map(|id| Uuid::parse_str(id).ok())
