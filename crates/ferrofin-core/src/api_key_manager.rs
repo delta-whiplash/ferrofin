@@ -88,7 +88,7 @@ fn to_authentication_info(key: ApiKeyEntity) -> AuthenticationInfo {
 }
 
 /// One `ApiKeys` row from a neutral row.
-fn api_key_row(row: &DbRow) -> Result<ApiKeyEntity, ServiceError> {
+pub(crate) fn api_key_row(row: &DbRow) -> Result<ApiKeyEntity, ServiceError> {
     let missing = || ServiceError::Backend("an ApiKeys row lost a column".to_owned());
     Ok(ApiKeyEntity {
         id: row.integer("Id").ok_or_else(missing)?,

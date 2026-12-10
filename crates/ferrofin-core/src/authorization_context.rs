@@ -34,8 +34,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::Utc;
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::security::{ApiKeyEntity, DeviceEntity};
 use ferrofin_db::store::datetime_to_db;
+use ferrofin_db::transfer::Value;
 use ferrofin_util::string_extensions::equals_ordinal_ignore_case;
 use uuid::Uuid;
 
@@ -47,7 +49,6 @@ use ferrofin_traits::options::AuthorizationInfo;
 use ferrofin_traits::system::ServerApplicationHost;
 
 use crate::auth_cache::AuthCache;
-use crate::db_error::db_err;
 
 /// How stale a device's `DateLastActivity` may be before a request touch
 /// refreshes it (C# `> 3` minutes). Beyond this window the device row's
@@ -310,43 +311,65 @@ impl FerrofinAuthorizationContext {
 
     /// Looks up the most-recently-active device row bearing this access token.
     async fn device_by_token(&self, token: &str) -> Result<Option<DeviceEntity>, ServiceError> {
-        sqlx::query_as::<_, DeviceEntity>(
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(
             r#"SELECT * FROM "Devices" WHERE "AccessToken" = ?1
                ORDER BY "DateLastActivity" DESC LIMIT 1"#,
-        )
-        .bind(token)
-        .fetch_optional(self.db.pool())
-        .await
-        .map_err(db_err)
+        );
+        sql.bind(Value::Text(token.to_owned()));
+        connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .first()
+            .map(crate::device_repository::device_row)
+            .transpose()
     }
 
     /// Looks up the api-key row bearing this access token.
     async fn api_key_by_token(&self, token: &str) -> Result<Option<ApiKeyEntity>, ServiceError> {
-        sqlx::query_as::<_, ApiKeyEntity>(
-            r#"SELECT * FROM "ApiKeys" WHERE "AccessToken" = ?1 LIMIT 1"#,
-        )
-        .bind(token)
-        .fetch_optional(self.db.pool())
-        .await
-        .map_err(db_err)
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(r#"SELECT * FROM "ApiKeys" WHERE "AccessToken" = ?1 LIMIT 1"#);
+        sql.bind(Value::Text(token.to_owned()));
+        connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .first()
+            .map(crate::api_key_manager::api_key_row)
+            .transpose()
     }
 
     /// Persists a device row's refreshed name/version/activity (C#
     /// `IDeviceManager.UpdateDevice`). Kept local so the context needs no
     /// `DeviceManager` handle just to write back the columns it touched.
     async fn update_device(&self, device: &DeviceEntity) -> Result<(), ServiceError> {
-        sqlx::query(
+        let mut connection = self
+            .db
+            .acquire_writer()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(
             r#"UPDATE "Devices" SET
                 "DeviceName" = ?2, "AppVersion" = ?3, "DateLastActivity" = ?4
                WHERE "Id" = ?1"#,
-        )
-        .bind(device.id)
-        .bind(&device.device_name)
-        .bind(&device.app_version)
-        .bind(datetime_to_db(device.date_last_activity))
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
+        );
+        sql.bind(Value::Integer(device.id));
+        sql.bind(Value::Text(device.device_name.clone()));
+        sql.bind(Value::Text(device.app_version.clone()));
+        sql.bind(Value::Text(datetime_to_db(device.date_last_activity)));
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(())
     }
 }
