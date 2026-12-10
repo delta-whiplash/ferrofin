@@ -3030,10 +3030,17 @@ fn push_referenced_item(
 
 /// Appends the `IsDead*` by-name predicate: the by-name item's `Name` no longer
 /// appears as any `ItemValues` value of the given types.
-fn append_is_dead_item_value(qb: &mut QueryBuilder<Sqlite>, types: &[ItemValueType]) {
-    qb.push(r#" AND NOT EXISTS (SELECT 1 FROM "ItemValues" iv WHERE iv."Value" = bi."Name" AND "#);
-    push_in_list(qb, r#"iv."Type""#, &item_value_type_ints(types));
-    qb.push(")");
+fn append_is_dead_item_value<S: QuerySink>(sink: &mut S, types: &[ItemValueType]) {
+    sink.push(
+        r#" AND NOT EXISTS (SELECT 1 FROM "ItemValues" iv WHERE iv."Value" = bi."Name" AND iv."Type" IN ("#,
+    );
+    for (i, value) in item_value_type_ints(types).iter().enumerate() {
+        if i > 0 {
+            sink.push(", ");
+        }
+        sink.push_bind_i64(*value);
+    }
+    sink.push("))");
 }
 
 /// Appends provider-id presence predicates (`HasImdbId` / `HasTmdbId` /
