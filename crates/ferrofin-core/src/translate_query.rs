@@ -1937,7 +1937,7 @@ fn build_box_set_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryB
 /// Ports of C# `TranslateQuery`'s `HasSubtitles`, `HasChapterImages`,
 /// `ImageTypes` and the owned-extra filters; the anti-join
 /// (`not_offered_to_plugin`) is Ferrofin's own.
-fn append_media_attribute_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+fn append_media_attribute_predicates<S: QuerySink>(sink: &mut S, filter: &InternalItemsQuery) {
     // Subtitle presence (v12 `TranslateQuery.cs:897-918`, criteria
     // `HasSubtitles`): an item matches on its own subtitle streams or an
     // alternate version's, a folder on a matching item anywhere below it.
@@ -1946,9 +1946,9 @@ fn append_media_attribute_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Int
     // column and id the roll-up reads is NOT NULL, so `NOT (…)` is that
     // complement in SQL too.
     if let Some(want) = filter.has_subtitles {
-        qb.push(if want { " AND " } else { " AND NOT " });
-        push_item_version_or_folder_matching(qb, MediaTable::Streams, &|qb, alias| {
-            qb.push(format!(
+        sink.push(if want { " AND " } else { " AND NOT " });
+        push_item_version_or_folder_matching(sink, MediaTable::Streams, &|sink, alias| {
+            sink.push(format!(
                 r#"{alias}."StreamType" = {}"#,
                 i32::from(MediaStreamTypeEntity::Subtitle)
             ));
@@ -1957,9 +1957,9 @@ fn append_media_attribute_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Int
     // Chapter pictures (`TranslateQuery.cs:946-968`, criteria
     // `HasChapterImages`): the same roll-up over the chapter rows.
     if let Some(want) = filter.has_chapter_images {
-        qb.push(if want { " AND " } else { " AND NOT " });
-        push_item_version_or_folder_matching(qb, MediaTable::Chapters, &|qb, alias| {
-            qb.push(format!(r#"{alias}."ImagePath" IS NOT NULL"#));
+        sink.push(if want { " AND " } else { " AND NOT " });
+        push_item_version_or_folder_matching(sink, MediaTable::Chapters, &|sink, alias| {
+            sink.push(format!(r#"{alias}."ImagePath" IS NOT NULL"#));
         });
     }
     // The plugin media-analysis pass's anti-join (Ferrofin's own; Jellyfin has
@@ -1967,11 +1967,11 @@ fn append_media_attribute_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Int
     // probe per row, as the table's key leads with `ItemId`
     // (`not_offered_items_probe_the_offered_key` pins it).
     if let Some(plugin) = filter.not_offered_to_plugin {
-        qb.push(
+        sink.push(
             r#" AND NOT EXISTS (SELECT 1 FROM "FerrofinPluginOfferedItems" po
                 WHERE po."ItemId" = bi."Id" AND po."PluginId" = "#,
         )
-        .push_bind(guid_to_db(plugin))
+        .push_bind_owned(guid_to_db(plugin))
         .push(")");
     }
 
@@ -1985,12 +1985,12 @@ fn append_media_attribute_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Int
             .iter()
             .map(|t| i64::from(crate::item_repository::image_type_to_disc(*t)))
             .collect();
-        qb.push(
+        sink.push(
             r#" AND EXISTS (SELECT 1 FROM "BaseItemImageInfos" ii
                 WHERE ii."ItemId" = bi."Id" AND "#,
         );
-        push_in_list(qb, r#"ii."ImageType""#, &discs);
-        qb.push(")");
+        push_i64_in_list(sink, r#"ii."ImageType""#, &discs);
+        sink.push(")");
     }
 
     // Owned extras (`TranslateQuery.cs:1210-1274`): `ExtraType` discriminants
@@ -2006,54 +2006,54 @@ fn append_media_attribute_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Int
         (filter.has_theme_video, r#"x."ExtraType" = 9"#),
     ] {
         if let Some(want) = want {
-            qb.push(if want { " AND " } else { " AND NOT " });
-            push_item_or_descendant_matching(qb, &|qb, alias| {
-                push_extra_owner(qb, alias, extra_type);
+            sink.push(if want { " AND " } else { " AND NOT " });
+            push_item_or_descendant_matching(sink, &|sink, alias| {
+                push_extra_owner(sink, alias, extra_type);
             });
         }
     }
 
-    append_data_blob_predicates(qb, filter);
+    append_data_blob_predicates(sink, filter);
 }
 
 /// The filters matched inside the serialized `Data` blob, by ordinal
 /// substring as C# does: video types, 3D and placeholders (rolled up), series
 /// statuses and box-set library folders.
-fn append_data_blob_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+fn append_data_blob_predicates<S: QuerySink>(sink: &mut S, filter: &InternalItemsQuery) {
     // `"VideoType":"<t>"` or `"IsoType":"<t>"` in `Data` (a disc is a folder
     // rip or an image), and `Video3DFormat`, rolled up like `HasOfficialRating`
     // (`TranslateQuery.cs:1181-1199`).
     if !filter.video_types.is_empty() {
-        qb.push(" AND ");
-        push_item_or_descendant_matching(qb, &|qb, alias| {
-            qb.push("(");
+        sink.push(" AND ");
+        push_item_or_descendant_matching(sink, &|sink, alias| {
+            sink.push("(");
             for (i, vt) in filter.video_types.iter().enumerate() {
                 if i > 0 {
-                    qb.push(" OR ");
+                    sink.push(" OR ");
                 }
                 let name = vt.json_name();
-                qb.push(format!(r#"instr({alias}."Data", "#))
-                    .push_bind(format!("\"VideoType\":\"{name}\""))
+                sink.push(format!(r#"instr({alias}."Data", "#))
+                    .push_bind_owned(format!("\"VideoType\":\"{name}\""))
                     .push(format!(r#") > 0 OR instr({alias}."Data", "#))
-                    .push_bind(format!("\"IsoType\":\"{name}\""))
+                    .push_bind_owned(format!("\"IsoType\":\"{name}\""))
                     .push(") > 0");
             }
-            qb.push(")");
+            sink.push(")");
         });
     }
     if let Some(want) = filter.is_3d {
-        qb.push(if want { " AND " } else { " AND NOT " });
-        push_item_or_descendant_matching(qb, &|qb, alias| {
-            qb.push(format!(r#"instr({alias}."Data", 'Video3DFormat') > 0"#));
+        sink.push(if want { " AND " } else { " AND NOT " });
+        push_item_or_descendant_matching(sink, &|sink, alias| {
+            sink.push(format!(r#"instr({alias}."Data", 'Video3DFormat') > 0"#));
         });
     }
     // `e.Data!.Contains("IsPlaceHolder\":true")`, rolled up like
     // `HasOfficialRating` (`TranslateQuery.cs:1201-1208`).
     if let Some(want) = filter.is_place_holder {
-        qb.push(if want { " AND " } else { " AND NOT " });
-        push_item_or_descendant_matching(qb, &|qb, alias| {
-            qb.push(format!(r#"instr({alias}."Data", "#))
-                .push_bind("IsPlaceHolder\":true")
+        sink.push(if want { " AND " } else { " AND NOT " });
+        push_item_or_descendant_matching(sink, &|sink, alias| {
+            sink.push(format!(r#"instr({alias}."Data", "#))
+                .push_bind_str("IsPlaceHolder\":true")
                 .push(") > 0");
         });
     }
@@ -2061,30 +2061,30 @@ fn append_data_blob_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalI
     // the status name anywhere in `Data`. EF's `Contains` is `instr`, so the
     // match is ordinal.
     if !filter.series_statuses.is_empty() {
-        qb.push(" AND (");
+        sink.push(" AND (");
         for (index, status) in filter.series_statuses.iter().enumerate() {
             if index > 0 {
-                qb.push(" OR ");
+                sink.push(" OR ");
             }
-            qb.push(r#"instr(bi."Data", "#)
-                .push_bind(crate::library_scan::series_status_name(*status))
+            sink.push(r#"instr(bi."Data", "#)
+                .push_bind_str(crate::library_scan::series_status_name(*status))
                 .push(") > 0");
         }
-        qb.push(")");
+        sink.push(")");
     }
     // `boxsetFolders.Any(f => e.Data!.Contains(f))`, each folder id in its "N"
     // form (`TranslateQuery.cs:1174-1179`).
     if !filter.box_set_library_folders.is_empty() {
-        qb.push(" AND (");
+        sink.push(" AND (");
         for (index, folder) in filter.box_set_library_folders.iter().enumerate() {
             if index > 0 {
-                qb.push(" OR ");
+                sink.push(" OR ");
             }
-            qb.push(r#"instr(bi."Data", "#)
-                .push_bind(folder.simple().to_string())
+            sink.push(r#"instr(bi."Data", "#)
+                .push_bind_owned(folder.simple().to_string())
                 .push(") > 0");
         }
-        qb.push(")");
+        sink.push(")");
     }
 }
 
@@ -2116,8 +2116,8 @@ fn push_item_or_descendant_matching<S: QuerySink>(sink: &mut S, condition: &dyn 
 /// (`WithPrimaryVersions`: an extra named after a version belongs to that
 /// version). The owners are read once into `o`, and each owner's row is
 /// sought by id for its `PrimaryVersionId`.
-fn push_extra_owner(qb: &mut QueryBuilder<Sqlite>, alias: &str, extra_type: &str) {
-    qb.push(format!(
+fn push_extra_owner<S: QuerySink>(sink: &mut S, alias: &str, extra_type: &str) {
+    sink.push(format!(
         r#"{alias}."Id" IN (WITH o("Id") AS MATERIALIZED (SELECT x."OwnerId" FROM "BaseItems" x WHERE x."OwnerId" IS NOT NULL AND {extra_type})
         SELECT "Id" FROM o
         UNION ALL SELECT v."PrimaryVersionId" FROM "BaseItems" v WHERE v."PrimaryVersionId" IS NOT NULL AND v."Id" IN (SELECT "Id" FROM o))"#
