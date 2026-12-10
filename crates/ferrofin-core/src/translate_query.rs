@@ -838,19 +838,19 @@ fn max_parental_limit(filter: &InternalItemsQuery) -> Option<(i64, i64)> {
 /// v12.2 `TranslateQuery`'s `MinParentalRating` bound
 /// (`TranslateQuery.cs:690-701`): an unrated item, or one rated above the
 /// minimum, or at its score with at least its sub-score.
-fn append_min_parental_rating(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+fn append_min_parental_rating<S: QuerySink>(sink: &mut S, filter: &InternalItemsQuery) {
     let Some(min) = filter.min_parental_rating.as_ref() else {
         return;
     };
     let score = i64::from(min.score);
-    qb.push(
+    sink.push(
         r#" AND (bi."InheritedParentalRatingValue" IS NULL OR bi."InheritedParentalRatingValue" > "#,
     )
-    .push_bind(score)
+    .push_bind_i64(score)
     .push(r#" OR (bi."InheritedParentalRatingValue" = "#)
-    .push_bind(score)
+    .push_bind_i64(score)
     .push(r#" AND COALESCE(bi."InheritedParentalRatingSubValue", 0) >= "#)
-    .push_bind(i64::from(min.sub_score.unwrap_or(0)))
+    .push_bind_i64(i64::from(min.sub_score.unwrap_or(0)))
     .push("))");
 }
 
