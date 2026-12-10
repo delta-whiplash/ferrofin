@@ -2145,7 +2145,7 @@ const UNDETERMINED_LANGUAGE: &str = "und";
 /// `StreamType`/`Language` index serves the `IN`. Empty lists and blank
 /// languages push nothing: the statement is byte-identical to one without
 /// the filters.
-fn append_stream_language_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+fn append_stream_language_predicates<S: QuerySink>(sink: &mut S, filter: &InternalItemsQuery) {
     for (languages, stream_type) in [
         (&filter.subtitle_languages, MediaStreamTypeEntity::Subtitle),
         (&filter.audio_languages, MediaStreamTypeEntity::Audio),
@@ -2153,9 +2153,9 @@ fn append_stream_language_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Int
         if languages.is_empty() {
             continue;
         }
-        qb.push(" AND ");
-        push_item_version_or_folder_matching(qb, MediaTable::Streams, &|qb, alias| {
-            push_stream_match(qb, alias, stream_type, languages);
+        sink.push(" AND ");
+        push_item_version_or_folder_matching(sink, MediaTable::Streams, &|sink, alias| {
+            push_stream_match(sink, alias, stream_type, languages);
         });
     }
     // The single-language absence filters (`TranslateQuery.cs:826-895`): an
@@ -2188,11 +2188,11 @@ fn append_stream_language_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Int
             continue;
         };
         let languages = [normalize_language(language)];
-        qb.push(" AND NOT ");
-        push_item_version_or_folder_matching(qb, MediaTable::Streams, &|qb, alias| {
-            push_stream_match(qb, alias, stream_type, &languages);
+        sink.push(" AND NOT ");
+        push_item_version_or_folder_matching(sink, MediaTable::Streams, &|sink, alias| {
+            push_stream_match(sink, alias, stream_type, &languages);
             if let Some(external) = external {
-                qb.push(format!(
+                sink.push(format!(
                     r#" AND {alias}."IsExternal" = {}"#,
                     i32::from(external)
                 ));
@@ -2289,10 +2289,10 @@ fn push_stream_match<S: QuerySink>(
 /// `+`: the same plan pin as [`push_is_played`] on both `IsFolder` disjuncts,
 /// so a browse of three or more kinds keeps its `(Type, TopParentId)` seek
 /// instead of a `MULTI-INDEX OR` over every row of every library in scope.
-fn push_item_version_or_folder_matching(
-    qb: &mut QueryBuilder<Sqlite>,
+fn push_item_version_or_folder_matching<S: QuerySink>(
+    sink: &mut S,
     table: MediaTable,
-    matches: &dyn Fn(&mut QueryBuilder<Sqlite>, &str),
+    matches: &dyn Fn(&mut S, &str),
 ) {
     let media = table.name();
     let container_link = format!(
@@ -2300,19 +2300,19 @@ fn push_item_version_or_folder_matching(
         i32::from(LinkedChildType::LocalAlternateVersion),
         i32::from(LinkedChildType::LinkedAlternateVersion)
     );
-    qb.push(format!(
+    sink.push(format!(
         r#"((+bi."IsFolder" = 0 AND (EXISTS (SELECT 1 FROM "{media}" ms WHERE ms."ItemId" = bi."Id" AND "#
     ));
-    matches(qb, "ms");
-    qb.push(r#") OR bi."Id" IN ("#);
-    push_primary_versions_matching(qb, table, matches);
-    qb.push(format!(
+    matches(sink, "ms");
+    sink.push(r#") OR bi."Id" IN ("#);
+    push_primary_versions_matching(sink, table, matches);
+    sink.push(format!(
         r#"))) OR (+bi."IsFolder" = 1 AND bi."Id" IN (WITH RECURSIVE matched("Id") AS (SELECT ms."ItemId" FROM "{media}" ms WHERE "#
     ));
-    matches(qb, "ms");
-    qb.push(" UNION ");
-    push_primary_versions_matching(qb, table, matches);
-    qb.push(format!(
+    matches(sink, "ms");
+    sink.push(" UNION ");
+    push_primary_versions_matching(sink, table, matches);
+    sink.push(format!(
         r#"), hierarchy("Id") AS (
             SELECT DISTINCT a."ParentItemId" FROM "AncestorIds" a WHERE a."ItemId" IN (SELECT "Id" FROM matched)
         ), link_parents("Id") AS (
@@ -2340,17 +2340,17 @@ fn push_item_version_or_folder_matching(
 /// alternate version whose own rows of `table` match. Anchored on the
 /// alternates, so the partial `IX_BaseItems_PrimaryVersionId` keeps it to the
 /// few items that are second files, each costing one seek into the table.
-fn push_primary_versions_matching(
-    qb: &mut QueryBuilder<Sqlite>,
+fn push_primary_versions_matching<S: QuerySink>(
+    sink: &mut S,
     table: MediaTable,
-    matches: &dyn Fn(&mut QueryBuilder<Sqlite>, &str),
+    matches: &dyn Fn(&mut S, &str),
 ) {
-    qb.push(format!(
+    sink.push(format!(
         r#"SELECT v."PrimaryVersionId" FROM "BaseItems" v WHERE v."PrimaryVersionId" IS NOT NULL AND EXISTS (SELECT 1 FROM "{}" ms WHERE ms."ItemId" = v."Id" AND "#,
         table.name()
     ));
-    matches(qb, "ms");
-    qb.push(")");
+    matches(sink, "ms");
+    sink.push(")");
 }
 
 /// Appends the `UserData`-backed predicates (favorite / favorite-or-liked / liked
