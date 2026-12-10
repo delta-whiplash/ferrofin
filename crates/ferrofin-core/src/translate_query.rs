@@ -1755,15 +1755,15 @@ fn append_date_predicates<S: QuerySink>(sink: &mut S, filter: &InternalItemsQuer
 
 /// Appends the exact-name and name-range predicates (`Name`, `NameContains`,
 /// `NameStartsWith`, `NameStartsWithOrGreater`, `NameLessThan`).
-fn append_name_predicates(
-    qb: &mut QueryBuilder<Sqlite>,
+fn append_name_predicates<S: QuerySink>(
+    sink: &mut S,
     filter: &InternalItemsQuery,
     _tags: &[String],
     _exclude_tags: &[String],
 ) {
     if let Some(name) = non_blank(filter.name.as_ref()) {
-        qb.push(r#" AND bi."CleanName" = "#)
-            .push_bind(get_clean_value(name));
+        sink.push(r#" AND bi."CleanName" = "#)
+            .push_bind_owned(get_clean_value(name));
     }
 
     // Batch form of the exact-name match: `CleanName IN (…)`. Used to resolve a
@@ -1775,21 +1775,21 @@ fn append_name_predicates(
         .map(get_clean_value)
         .collect();
     if !clean_names.is_empty() {
-        qb.push(" AND ");
-        push_in_list(qb, r#"bi."CleanName""#, &clean_names);
+        sink.push(" AND ");
+        push_string_in_list(sink, r#"bi."CleanName""#, &clean_names);
     }
 
     if let Some(contains) = non_blank(filter.name_contains.as_ref()) {
         let clean = format!("%{}%", get_clean_value(contains).trim_matches('%'));
-        qb.push(r#" AND (bi."CleanName" LIKE "#)
-            .push_bind(clean)
+        sink.push(r#" AND (bi."CleanName" LIKE "#)
+            .push_bind_owned(clean)
             .push(r#" OR ferrofin_lower_invariant(bi."OriginalTitle") LIKE "#)
-            .push_bind(format!("%{}%", lower_invariant(contains).trim_matches('%')))
+            .push_bind_owned(format!("%{}%", lower_invariant(contains).trim_matches('%')))
             .push(")");
     }
 
     if filter.collapse_box_set_items != Some(true) {
-        append_name_ranges(qb, filter);
+        append_name_ranges(sink, filter);
     }
 }
 
