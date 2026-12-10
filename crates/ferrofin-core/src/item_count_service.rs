@@ -159,6 +159,7 @@ fn access_filtered_count_query_sql(
     })
 }
 
+#[cfg(test)]
 fn access_filtered_count_query<'q>(
     query: impl Execute<'q, Sqlite>,
     filter: &InternalItemsQuery,
@@ -747,6 +748,7 @@ fn tagged_series_episodes_query(
 }
 
 #[async_trait]
+#[allow(clippy::too_many_lines)] // one upstream counting routine, step by step
 impl ItemCountService for FerrofinItemCountService {
     async fn get_extra_counts_batch(
         &self,
@@ -946,26 +948,36 @@ impl ItemCountService for FerrofinItemCountService {
             .collect();
         let mut by_clean: HashMap<String, HashMap<String, i32>> = HashMap::new();
         for chunk in ferrofin_db::padded_in_chunks(&distinct_cleans) {
-            let sql = item_value_counts_sql(chunk.len(), type_names.len(), value_types);
-
-            let mut query = sqlx::query_as::<_, (String, String, i64)>(sqlx::AssertSqlSafe(sql));
+            let mut connection = self
+                .db
+                .acquire()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            let mut statement = Sql::new(item_value_counts_sql(
+                chunk.len(),
+                type_names.len(),
+                value_types,
+                connection.dialect(),
+            ));
             for clean in chunk {
-                query = query.bind(*clean);
+                statement.bind(DbValue::Text((*clean).to_owned()));
             }
             for t in &type_names {
-                query = query.bind(*t);
+                statement.bind(DbValue::Text((*t).to_owned()));
             }
-            let mut restricted = access_filtered_count_query(query, access_filter)?;
-            for (clean, type_, count) in restricted
-                .build_query_as::<(String, String, i64)>()
-                .fetch_all(self.db.pool())
+            let restricted = access_filtered_count_query_sql(statement, access_filter)?;
+            for row in connection
+                .fetch_all(&restricted)
                 .await
-                .map_err(db_err)?
+                .map_err(|e| ServiceError::Backend(e.to_string()))?
             {
                 by_clean
-                    .entry(clean)
+                    .entry(row.text("CleanValue").unwrap_or_default().to_owned())
                     .or_default()
-                    .insert(type_, i32::try_from(count).unwrap_or(i32::MAX));
+                    .insert(
+                        row.text("Type").unwrap_or_default().to_owned(),
+                        i32::try_from(row.integer("N").unwrap_or_default()).unwrap_or(i32::MAX),
+                    );
             }
         }
 
@@ -1857,34 +1869,54 @@ const WHOLE_SERVER_TOTAL_COUNT_SQL: &str = concat!(
 /// before the clean-value filter can reject anything, where seeding from
 /// `ItemValues` — one row per genre/studio/artist name — seeks straight to the
 /// values asked for.
-fn item_value_counts_sql(cleans: usize, types: usize, value_types: &[ItemValueType]) -> String {
-    let mut sql = format!(
-        r#"SELECT iv."CleanValue", bi."Type", COUNT(DISTINCT bi."Id")
-           FROM "ItemValues" iv
-           CROSS JOIN "ItemValuesMap" ivm ON ivm."ItemValueId" = iv."ItemValueId"
-           CROSS JOIN "BaseItems" bi ON bi."Id" = ivm."ItemId"
-           WHERE iv."CleanValue" IN ({})"#,
-        placeholders(cleans)
-    );
-    if !value_types.is_empty() {
-        sql.push_str(r#" AND iv."Type" IN ("#);
+fn item_value_counts_sql(
+    cleans: usize,
+    types: usize,
+    value_types: &[ItemValueType],
+    dialect: ferrofin_db::backend::DbDialect,
+) -> String {
+    let value_filter = if value_types.is_empty() {
+        String::new()
+    } else {
+        let mut list = String::from(r#" AND iv."Type" IN ("#);
         for (i, t) in value_types.iter().enumerate() {
             if i > 0 {
-                sql.push_str(", ");
+                list.push_str(", ");
             }
             // Bound discriminants, not user input — inlined so the binds stay
             // positional for the caller's two loops.
-            sql.push_str(&i32::from(*t).to_string());
+            list.push_str(&i32::from(*t).to_string());
         }
-        sql.push(')');
+        list.push(')');
+        list
+    };
+    let type_filter = if types > 0 {
+        format!(r#" AND bi."Type" IN ({})"#, placeholders(types))
+    } else {
+        String::new()
+    };
+    match dialect {
+        ferrofin_db::backend::DbDialect::Sqlite => format!(
+            r#"SELECT iv."CleanValue", bi."Type", COUNT(DISTINCT bi."Id") AS "N"
+               FROM "ItemValues" iv
+               CROSS JOIN "ItemValuesMap" ivm ON ivm."ItemValueId" = iv."ItemValueId"
+               CROSS JOIN "BaseItems" bi ON bi."Id" = ivm."ItemId"
+               WHERE iv."CleanValue" IN ({}){value_filter}{type_filter}
+               GROUP BY iv."CleanValue", bi."Type""#,
+            placeholders(cleans)
+        ),
+        // PostgreSQL: CROSS JOIN takes no ON.
+        ferrofin_db::backend::DbDialect::Postgres => format!(
+            r#"SELECT iv."CleanValue", bi."Type", COUNT(DISTINCT bi."Id") AS "N"
+               FROM "ItemValues" iv
+               CROSS JOIN "ItemValuesMap" ivm
+               CROSS JOIN "BaseItems" bi
+               WHERE ivm."ItemValueId" = iv."ItemValueId" AND bi."Id" = ivm."ItemId"
+                 AND iv."CleanValue" IN ({}){value_filter}{type_filter}
+               GROUP BY iv."CleanValue", bi."Type""#,
+            placeholders(cleans)
+        ),
     }
-    if types > 0 {
-        sql.push_str(r#" AND bi."Type" IN ("#);
-        sql.push_str(&placeholders(types));
-        sql.push(')');
-    }
-    sql.push_str(r#" GROUP BY iv."CleanValue", bi."Type""#);
-    sql
 }
 
 /// The `ItemValue.Type`s a by-name `kind` counts through, or [`None`] for a kind
@@ -4712,7 +4744,12 @@ mod tests {
             ),
             (
                 "value",
-                item_value_counts_sql(3, 2, &[ItemValueType::Genre]),
+                item_value_counts_sql(
+                    3,
+                    2,
+                    &[ItemValueType::Genre],
+                    ferrofin_db::backend::DbDialect::Sqlite,
+                ),
                 5,
             ),
             ("year", production_year_counts_sql(2, 2), 4),
@@ -4874,7 +4911,12 @@ mod tests {
                 "{n} names: person counts must reach BaseItems by id, got: {plan:?}"
             );
 
-            let values = item_value_counts_sql(n, 2, &[ItemValueType::Genre]);
+            let values = item_value_counts_sql(
+                n,
+                2,
+                &[ItemValueType::Genre],
+                ferrofin_db::backend::DbDialect::Sqlite,
+            );
             let plan = query_plan(&db, &values, n + 2).await;
             let outer = plan.first().expect("a plan step");
             assert!(
