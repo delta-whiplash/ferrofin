@@ -1296,6 +1296,30 @@ async fn seed_user(connection: &mut DbConnection, id: uuid::Uuid) {
     connection.execute(&insert).await.expect("user");
 }
 
+#[tokio::test]
+async fn meta_round_trips_on_both_backends() {
+    async fn exercise(db: &Database) {
+        db.meta_set("qa-meta", "1").await.expect("set");
+        db.meta_set("qa-meta", "2").await.expect("replace");
+        assert_eq!(
+            db.meta_get("qa-meta").await.expect("get"),
+            Some("2".to_owned())
+        );
+        assert_eq!(db.meta_get("qa-absent").await.expect("get"), None);
+    }
+
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise(&test.db).await;
+    test.cleanup().await;
+}
+
 /// The deleted-rows note is read, extended and rewritten, on either backend.
 async fn exercise_deleted_rows(db: &Database) -> Vec<String> {
     use crate::adoption_repairs::{DeletedRow, note_deleted_rows};

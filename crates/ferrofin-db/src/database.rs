@@ -6,6 +6,7 @@ use std::sync::Arc;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{AssertSqlSafe, SqlitePool};
 
+use crate::dialect::Sql;
 use crate::entities::display_preferences::HomeSectionEntity;
 use crate::error::Result;
 
@@ -672,14 +673,14 @@ impl Database {
     ///
     /// Returns an error if the write fails.
     pub async fn meta_set(&self, key: &str, value: &str) -> Result<()> {
-        sqlx::query(
+        let mut connection = self.acquire_writer().await?;
+        let mut sql = Sql::new(
             r#"INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, ?2)
                ON CONFLICT("Key") DO UPDATE SET "Value" = excluded."Value""#,
-        )
-        .bind(key)
-        .bind(value)
-        .execute(&self.writer)
-        .await?;
+        );
+        sql.bind(crate::transfer::Value::Text(key.to_owned()));
+        sql.bind(crate::transfer::Value::Text(value.to_owned()));
+        connection.execute(&sql).await?;
         Ok(())
     }
 
@@ -1138,12 +1139,14 @@ impl Database {
     /// # Errors
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the query fails.
     pub async fn meta_get(&self, key: &str) -> Result<Option<String>> {
-        let value =
-            sqlx::query_scalar(r#"SELECT "Value" FROM "FerrofinMeta" WHERE "Key" = ?1 LIMIT 1"#)
-                .bind(key)
-                .fetch_optional(&self.pool)
-                .await?;
-        Ok(value)
+        let mut connection = self.acquire().await?;
+        let mut sql = Sql::new(r#"SELECT "Value" FROM "FerrofinMeta" WHERE "Key" = ?1 LIMIT 1"#);
+        sql.bind(crate::transfer::Value::Text(key.to_owned()));
+        Ok(connection
+            .fetch_all(&sql)
+            .await?
+            .first()
+            .and_then(|row| row.text("Value").map(str::to_owned)))
     }
 
     /// The adoption record, if this database was adopted from a Jellyfin

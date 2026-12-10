@@ -34,6 +34,15 @@ pub enum ExecError {
     UnsupportedType(String),
 }
 
+impl From<ExecError> for crate::DbError {
+    fn from(error: ExecError) -> Self {
+        match error {
+            ExecError::Sqlx(error) => Self::from(error),
+            other => Self::from(sqlx::Error::Protocol(other.to_string())),
+        }
+    }
+}
+
 impl From<ExecError> for sqlx::Error {
     fn from(error: ExecError) -> Self {
         match error {
