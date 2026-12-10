@@ -512,13 +512,6 @@ fn push_group_tail(qb: &mut QueryBuilder<Sqlite>) {
 /// No grouping by presentation key: v12's `GetLatestItemList` builds its base
 /// query with `TranslateQuery` alone, without `ApplyGroupingFilter`. The
 /// caller's `order_by` and `start_index` play no part, as upstream.
-#[must_use]
-pub(crate) fn build_latest_tv_series_query(filter: &InternalItemsQuery) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("");
-    build_latest_tv_series_query_into(&mut qb, filter);
-    qb
-}
-
 /// [`build_latest_tv_series_query`] into any [`QuerySink`].
 pub(crate) fn build_latest_tv_series_query_into<S: QuerySink>(
     sink: &mut S,
@@ -536,6 +529,15 @@ pub(crate) fn build_latest_tv_series_query_into<S: QuerySink>(
     if let Some(limit) = filter.limit {
         sink.push(" LIMIT ").push_bind_i64(i64::from(limit).max(0));
     }
+}
+
+/// [`build_latest_tv_series_query_into`] on a SQLite builder, for the plan tests.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn build_latest_tv_series_query(filter: &InternalItemsQuery) -> QueryBuilder<Sqlite> {
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("");
+    build_latest_tv_series_query_into(&mut qb, filter);
+    qb
 }
 
 /// v12's movies "latest" (`GetLatestMovieItems`,
@@ -589,17 +591,6 @@ pub(crate) fn build_latest_movies_query(
 /// 10.6-11.5 at 7,490 (sixteen series of some 470 episodes each, all added
 /// within a day). The shorter the history, the sooner per row stops paying.
 /// Step 1 ranges over the whole library and keeps the list form.
-#[must_use]
-pub(crate) fn build_latest_tv_episodes_query(
-    filter: &InternalItemsQuery,
-    series_names: &[String],
-    cutoff: Option<chrono::DateTime<chrono::Utc>>,
-) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("");
-    build_latest_tv_episodes_query_into(&mut qb, filter, series_names, cutoff);
-    qb
-}
-
 /// [`build_latest_tv_episodes_query`] into any [`QuerySink`].
 pub(crate) fn build_latest_tv_episodes_query_into<S: QuerySink>(
     sink: &mut S,
@@ -645,6 +636,19 @@ pub(crate) fn build_latest_tv_episodes_query_into<S: QuerySink>(
             .push_bind_owned(ferrofin_db::store::datetime_to_db(cutoff));
     }
     sink.push(r#" ORDER BY bi."DateCreated" DESC, bi."Id" DESC"#);
+}
+
+/// [`build_latest_tv_episodes_query_into`] on a SQLite builder, for the plan tests.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn build_latest_tv_episodes_query(
+    filter: &InternalItemsQuery,
+    series_names: &[String],
+    cutoff: Option<chrono::DateTime<chrono::Utc>>,
+) -> QueryBuilder<Sqlite> {
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("");
+    build_latest_tv_episodes_query_into(&mut qb, filter, series_names, cutoff);
+    qb
 }
 
 /// Builds the "latest media" statement for a **music** library — the music arm

@@ -28,30 +28,16 @@ use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::InternalItemsQuery;
 use uuid::Uuid;
 
-use crate::db_error::db_err;
 use crate::item_type_lookup::stored_type_name;
 use crate::translate_query::{
-    append_parental_restrictions, build_latest_tv_episodes_query, build_latest_tv_series_query,
-    has_parental_restrictions,
+    append_parental_restrictions, build_latest_tv_episodes_query_into,
+    build_latest_tv_series_query_into, has_parental_restrictions,
 };
 
 /// Episodes added within this many hours of a series' newest one count as
 /// "recently added together" (upstream's `RecentAdditionWindowHours`, a
 /// constant there too).
 const RECENT_ADDITION_WINDOW_HOURS: i64 = 24;
-
-/// One row of the step-2 projection.
-#[derive(Debug, Clone, sqlx::FromRow)]
-#[sqlx(rename_all = "PascalCase")]
-struct EpisodeRow {
-    id: String,
-    series_name: Option<String>,
-    date_created: Option<DateTime<Utc>>,
-    #[sqlx(try_from = "ferrofin_db::entities::unset::NonNilGuid")]
-    season_id: Option<String>,
-    #[sqlx(try_from = "ferrofin_db::entities::unset::NonNilGuid")]
-    series_id: Option<String>,
-}
 
 /// An episode of the step-2 projection, ids parsed.
 #[derive(Debug, Clone, PartialEq)]
@@ -191,17 +177,31 @@ pub(crate) fn choose_cards(
 /// # Errors
 ///
 /// [`ServiceError`] on a storage failure.
+#[allow(clippy::too_many_lines)] // steps 1 to 7 read as upstream reads them
 pub(crate) async fn latest_tv_show_items(
     db: &Database,
     filter: &InternalItemsQuery,
 ) -> Result<Vec<BaseItemEntity>, ServiceError> {
     // Step 1: the newest series, and the global cutoff before which no
     // episode can be in any of their windows.
-    let top: Vec<(String, Option<DateTime<Utc>>)> = build_latest_tv_series_query(filter)
-        .build_query_as()
-        .fetch_all(db.pool())
+    let mut connection = db
+        .acquire()
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut series_sql = Sql::new("");
+    build_latest_tv_series_query_into(&mut series_sql, filter);
+    let top: Vec<(String, Option<DateTime<Utc>>)> = connection
+        .fetch_all(&series_sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .iter()
+        .filter_map(|row| {
+            Some((
+                row.text("SeriesName")?.to_owned(),
+                ferrofin_db::store::opt_datetime_from_db(row.text("MaxDate")),
+            ))
+        })
+        .collect();
     if top.is_empty() {
         return Ok(Vec::new());
     }
@@ -215,22 +215,31 @@ pub(crate) async fn latest_tv_show_items(
     let names: Vec<String> = top.into_iter().map(|(name, _)| name).collect();
 
     // Step 2: their episodes, the lightweight projection.
-    let episodes: Vec<LatestEpisode> = build_latest_tv_episodes_query(filter, &names, cutoff)
-        .build_query_as::<EpisodeRow>()
-        .fetch_all(db.pool())
+    let mut episodes_sql = Sql::new("");
+    build_latest_tv_episodes_query_into(&mut episodes_sql, filter, &names, cutoff);
+    let episodes: Vec<LatestEpisode> = connection
+        .fetch_all(&episodes_sql)
         .await
-        .map_err(db_err)?
-        .into_iter()
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .iter()
         .filter_map(|row| {
             Some(LatestEpisode {
-                id: Uuid::parse_str(&row.id).ok()?,
-                series_name: row.series_name?,
-                date_created: row.date_created,
-                season_id: row.season_id.and_then(|id| Uuid::parse_str(&id).ok()),
-                series_id: row.series_id.and_then(|id| Uuid::parse_str(&id).ok()),
+                id: Uuid::parse_str(row.text("Id")?).ok()?,
+                series_name: row.text("SeriesName")?.to_owned(),
+                date_created: ferrofin_db::store::opt_datetime_from_db(row.text("DateCreated")),
+                season_id: row
+                    .text("SeasonId")
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                    .filter(|id| !id.is_nil()),
+                series_id: row
+                    .text("SeriesId")
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                    .filter(|id| !id.is_nil()),
             })
         })
         .collect();
+    // Release before the steps that acquire their own connection.
+    drop(connection);
 
     // Steps 3-5: analyse each series and pick its card.
     let analysis = analyse_series(&episodes);
