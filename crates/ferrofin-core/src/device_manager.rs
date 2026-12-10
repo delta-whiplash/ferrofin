@@ -21,10 +21,12 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::security::{DeviceEntity, DeviceOptionsEntity};
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::{PermissionKind, PreferenceKind};
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
+use ferrofin_db::transfer::Value;
 use ferrofin_model::devices::DeviceInfo;
 use ferrofin_model::dto::{ClientCapabilitiesDto, DeviceInfoDto};
 use ferrofin_model::querying::QueryResult;
@@ -116,13 +118,20 @@ impl FerrofinDeviceManager {
         &self,
         device_id: &str,
     ) -> Result<Option<DeviceOptionsEntity>, ServiceError> {
-        sqlx::query_as::<_, DeviceOptionsEntity>(
-            r#"SELECT * FROM "DeviceOptions" WHERE "DeviceId" = ?1 LIMIT 1"#,
-        )
-        .bind(device_id)
-        .fetch_optional(self.db.pool())
-        .await
-        .map_err(db_err)
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(r#"SELECT * FROM "DeviceOptions" WHERE "DeviceId" = ?1 LIMIT 1"#);
+        sql.bind(Value::Text(device_id.to_owned()));
+        connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .first()
+            .map(crate::device_repository::device_options_row)
+            .transpose()
     }
 
     /// Assembles a [`DeviceInfo`] from a device row, resolving the owning user's

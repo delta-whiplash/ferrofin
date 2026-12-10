@@ -190,7 +190,7 @@ fn device_row(row: &DbRow) -> Result<DeviceEntity, ServiceError> {
 }
 
 /// One `DeviceOptions` row from a neutral row.
-fn device_options_row(row: &DbRow) -> Result<DeviceOptionsEntity, ServiceError> {
+pub(crate) fn device_options_row(row: &DbRow) -> Result<DeviceOptionsEntity, ServiceError> {
     let missing = || ServiceError::Backend("a DeviceOptions row lost a column".to_owned());
     Ok(DeviceOptionsEntity {
         id: row.integer("Id").ok_or_else(missing)?,
