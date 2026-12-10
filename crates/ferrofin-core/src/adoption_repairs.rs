@@ -4580,12 +4580,10 @@ async fn place_owned(
     mut copies: Option<&mut BTreeSet<Uuid>>,
 ) -> Result<usize, ServiceError> {
     let versions = copies.is_some();
-    // Reads before it writes: lock first (see `Database::writer`).
     let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
+        .begin()
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     let mut changed = 0usize;
     let mut owed = false;
     for pair in pairs {
@@ -4598,43 +4596,43 @@ async fn place_owned(
             rekeyed,
             ..
         } = pair;
-        sqlx::query(
+        let mut sql = Sql::new(
             r#"UPDATE "BaseItems" SET "OwnerId" = o."Id", "ParentId" = o."ParentId",
                    "TopParentId" = o."TopParentId",
-                   "IsInMixedFolder" = CASE WHEN ?3 OR ?4 OR "BaseItems"."ParentId" IS NULL
+                   "IsInMixedFolder" = CASE WHEN ?3 <> 0 OR ?4 <> 0 OR "BaseItems"."ParentId" IS NULL
                                             THEN o."IsInMixedFolder"
                                             ELSE "BaseItems"."IsInMixedFolder" END,
-                   "PrimaryVersionId" = CASE WHEN ?3 THEN o."Id"
+                   "PrimaryVersionId" = CASE WHEN ?3 <> 0 THEN o."Id"
                                              ELSE "BaseItems"."PrimaryVersionId" END,
-                   "PresentationUniqueKey" = CASE WHEN ?3 THEN ?5
+                   "PresentationUniqueKey" = CASE WHEN ?3 <> 0 THEN ?5
                                                   ELSE "BaseItems"."PresentationUniqueKey" END
                FROM (SELECT "Id", "ParentId", "TopParentId", "IsInMixedFolder"
                      FROM "BaseItems" WHERE "Id" = ?2) AS o
                WHERE "BaseItems"."Id" = ?1"#,
-        )
-        .bind(&child.id)
-        .bind(&owner.id)
-        .bind(versions)
-        .bind(rekeyed)
-        .bind(simple_key(&owner.id)?)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        );
+        sql.bind(DbValue::Text(child.id.clone()));
+        sql.bind(DbValue::Text(owner.id.clone()));
+        sql.bind(DbValue::Integer(i64::from(versions)));
+        sql.bind(DbValue::Integer(i64::from(*rekeyed)));
+        sql.bind(DbValue::Text(simple_key(&owner.id)?));
+        tx.execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         if ancestors_differ(&mut tx, &owner.id, &child.id).await? {
-            sqlx::query(r#"DELETE FROM "AncestorIds" WHERE "ItemId" = ?1"#)
-                .bind(&child.id)
-                .execute(&mut *tx)
+            let mut delete = Sql::new(r#"DELETE FROM "AncestorIds" WHERE "ItemId" = ?1"#);
+            delete.bind(DbValue::Text(child.id.clone()));
+            tx.execute(&delete)
                 .await
-                .map_err(db_err)?;
-            sqlx::query(
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            let mut copy = Sql::new(
                 r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId")
                    SELECT ?2, "ParentItemId" FROM "AncestorIds" WHERE "ItemId" = ?1"#,
-            )
-            .bind(&owner.id)
-            .bind(&child.id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            );
+            copy.bind(DbValue::Text(owner.id.clone()));
+            copy.bind(DbValue::Text(child.id.clone()));
+            tx.execute(&copy)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
         }
         if let Some(copies) = copies.as_deref_mut()
             && link_local_version(&mut tx, &owner.id, &child.id).await?
@@ -4648,7 +4646,9 @@ async fn place_owned(
     {
         store_copies(&mut tx, copies).await?;
     }
-    tx.commit().await.map_err(db_err)?;
+    tx.commit()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(changed)
 }
 
@@ -4697,28 +4697,28 @@ async fn link_type(
 /// Links `child` under `owner` as a local version (`ChildType` 2): a linked
 /// one (3) is re-typed, a missing one appended. Returns whether it wrote.
 async fn link_local_version(
-    tx: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     owner: &str,
     child: &str,
 ) -> Result<bool, ServiceError> {
-    let stored = link_type(tx, owner, child).await?;
+    let stored = link_type(conn, owner, child).await?;
     match stored {
         Some(LOCAL_ALTERNATE_VERSION) => Ok(false),
         Some(_) => {
-            sqlx::query(
+            let mut sql = Sql::new(
                 r#"UPDATE "LinkedChildren" SET "ChildType" = ?3
                    WHERE "ParentId" = ?1 AND "ChildId" = ?2"#,
-            )
-            .bind(owner)
-            .bind(child)
-            .bind(LOCAL_ALTERNATE_VERSION)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            );
+            sql.bind(DbValue::Text(owner.to_owned()));
+            sql.bind(DbValue::Text(child.to_owned()));
+            sql.bind(DbValue::Integer(LOCAL_ALTERNATE_VERSION));
+            conn.execute(&sql)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
             Ok(true)
         }
         None => {
-            append_link(tx, owner, child, LOCAL_ALTERNATE_VERSION).await?;
+            append_link(conn, owner, child, LOCAL_ALTERNATE_VERSION).await?;
             Ok(true)
         }
     }
