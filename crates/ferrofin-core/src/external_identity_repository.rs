@@ -8,7 +8,10 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ferrofin_common::cryptography::constant_time_eq;
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
+use ferrofin_db::executor::DbExec;
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
+use ferrofin_db::transfer::Value;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::external_identities::{
     ConditionalLink, ExternalIdentity, ExternalIdentityKey, ExternalIdentityStore, LinkBy,
@@ -83,13 +86,14 @@ fn to_identity(row: Row) -> Option<ExternalIdentity> {
 }
 
 /// Whether a user has the stored id `user`.
-async fn user_exists(tx: &mut SqliteConnection, user: &str) -> Result<bool, ServiceError> {
-    let exists: Option<i64> = sqlx::query_scalar(r#"SELECT 1 FROM "Users" WHERE "Id" = ?1"#)
-        .bind(user)
-        .fetch_optional(tx)
+async fn user_exists(conn: &mut dyn DbExec, user: &str) -> Result<bool, ServiceError> {
+    let mut sql = Sql::new(r#"SELECT 1 AS "One" FROM "Users" WHERE "Id" = ?1"#);
+    sql.bind(Value::Text(user.to_owned()));
+    Ok(!conn
+        .fetch_all(&sql)
         .await
-        .map_err(db_err)?;
-    Ok(exists.is_some())
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .is_empty())
 }
 
 /// Inserts the link of `identity` to `user_id` (stored as `user`).
@@ -130,16 +134,19 @@ async fn insert(
 /// token whose SHA-256 is `session`: a sign-out by any route deletes its
 /// device's row.
 async fn session_live(
-    tx: &mut SqliteConnection,
+    conn: &mut dyn DbExec,
     user: &str,
     session: &[u8; 32],
 ) -> Result<bool, ServiceError> {
-    let tokens: Vec<String> =
-        sqlx::query_scalar(r#"SELECT "AccessToken" FROM "Devices" WHERE "UserId" = ?1"#)
-            .bind(user)
-            .fetch_all(tx)
-            .await
-            .map_err(db_err)?;
+    let mut sql = Sql::new(r#"SELECT "AccessToken" FROM "Devices" WHERE "UserId" = ?1"#);
+    sql.bind(Value::Text(user.to_owned()));
+    let tokens: Vec<String> = conn
+        .fetch_all(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .iter()
+        .filter_map(|row| row.text("AccessToken").map(str::to_owned))
+        .collect();
     Ok(tokens
         .iter()
         .any(|token| constant_time_eq(&Sha256::digest(token.as_bytes()), session)))
