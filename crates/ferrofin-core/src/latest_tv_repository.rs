@@ -31,7 +31,7 @@ use uuid::Uuid;
 use crate::db_error::db_err;
 use crate::item_type_lookup::stored_type_name;
 use crate::translate_query::{
-    append_parental_restrictions_sql, build_latest_tv_episodes_query, build_latest_tv_series_query,
+    append_parental_restrictions, build_latest_tv_episodes_query, build_latest_tv_series_query,
     has_parental_restrictions,
 };
 
@@ -382,7 +382,7 @@ pub(crate) async fn allowed_ids(
             sql.bind(Value::Text(guid_to_db(**id)));
         }
         sql.push(")");
-        append_parental_restrictions_sql(&mut sql, filter, "bi");
+        append_parental_restrictions(&mut sql, filter, "bi");
         for row in connection
             .fetch_all(&sql)
             .await

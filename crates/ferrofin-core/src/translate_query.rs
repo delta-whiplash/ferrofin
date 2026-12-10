@@ -697,152 +697,39 @@ pub(crate) fn build_latest_music_albums_query(filter: &InternalItemsQuery) -> Qu
 }
 
 /// Jellyfin's parental score, unrated-kind and inherited-tag restrictions.
-pub(crate) fn append_parental_restrictions(
-    qb: &mut QueryBuilder<Sqlite>,
+pub(crate) fn append_parental_restrictions<S: QuerySink>(
+    sink: &mut S,
     filter: &InternalItemsQuery,
     alias: &str,
 ) {
-    append_max_parental_rating(qb, filter, alias);
-    append_inherited_tags(qb, filter, alias);
+    append_max_parental_rating(sink, filter, alias);
+    append_inherited_tags(sink, filter, alias);
     if filter.block_unrated_items.is_empty() {
         return;
     }
-    qb.push(format!(r#" AND ({alias}."InheritedParentalRatingValue" IS NOT NULL OR COALESCE({alias}."UnratedType", CASE {alias}."Type""#));
+    sink.push(format!(r#" AND ({alias}."InheritedParentalRatingValue" IS NOT NULL OR COALESCE({alias}."UnratedType", CASE {alias}."Type""#));
     for (kind, unrated) in crate::kinds::UNRATED_KINDS {
         if let Some(name) = stored_type_name(*kind) {
-            qb.push(" WHEN ")
-                .push_bind(name.to_owned())
+            sink.push(" WHEN ")
+                .push_bind_owned(name.to_owned())
                 .push(" THEN ")
-                .push_bind(unrated.json_name().into_owned());
+                .push_bind_owned(unrated.json_name().into_owned());
         }
     }
     // Old Ferrofin rows did not persist UnratedType. Derive their class/source
     // category immediately; a later normal metadata write also stamps the column.
-    qb.push(" ELSE CASE WHEN ").push(format!(r#"({alias}."ChannelId" IS NOT NULL AND {alias}."ChannelId" <> '' AND {alias}."ChannelId" <> '00000000-0000-0000-0000-000000000000') OR {alias}."Type" = "#))
-        .push_bind(stored_type_name(BaseItemKind::Channel).unwrap_or_default())
+    sink.push(" ELSE CASE WHEN ").push(format!(r#"({alias}."ChannelId" IS NOT NULL AND {alias}."ChannelId" <> '' AND {alias}."ChannelId" <> '00000000-0000-0000-0000-000000000000') OR {alias}."Type" = "#))
+        .push_bind_str(stored_type_name(BaseItemKind::Channel).unwrap_or_default())
         .push(" THEN 'ChannelContent' WHEN ").push(format!(r#"{alias}."Type" = "#))
-        .push_bind(stored_type_name(BaseItemKind::Audio).unwrap_or_default())
+        .push_bind_str(stored_type_name(BaseItemKind::Audio).unwrap_or_default())
         .push(" THEN 'Music' ELSE 'Other' END END) NOT IN (");
-    let mut values = qb.separated(", ");
-    for value in &filter.block_unrated_items {
-        values.push_bind(value.json_name().into_owned());
-    }
-    qb.push("))");
-}
-
-/// [`append_parental_restrictions`] over a neutral [`Sql`]: the same
-/// predicates and bind order, for a query executed on either backend.
-pub(crate) fn append_parental_restrictions_sql(
-    sql: &mut Sql,
-    filter: &InternalItemsQuery,
-    alias: &str,
-) {
-    append_max_parental_rating(sql, filter, alias);
-    append_inherited_tags_sql(sql, filter, alias);
-    if filter.block_unrated_items.is_empty() {
-        return;
-    }
-    sql.push(format!(
-        r#" AND ({alias}."InheritedParentalRatingValue" IS NOT NULL OR COALESCE({alias}."UnratedType", CASE {alias}."Type""#
-    ));
-    for (kind, unrated) in crate::kinds::UNRATED_KINDS {
-        if let Some(name) = stored_type_name(*kind) {
-            sql.push(" WHEN ?");
-            sql.bind(Value::Text(name.to_owned()));
-            sql.push(" THEN ?");
-            sql.bind(Value::Text(unrated.json_name().into_owned()));
-        }
-    }
-    sql.push(" ELSE CASE WHEN ");
-    sql.push(format!(
-        r#"({alias}."ChannelId" IS NOT NULL AND {alias}."ChannelId" <> '' AND {alias}."ChannelId" <> '00000000-0000-0000-0000-000000000000') OR {alias}."Type" = ?"#
-    ));
-    sql.bind(Value::Text(
-        stored_type_name(BaseItemKind::Channel)
-            .unwrap_or_default()
-            .to_owned(),
-    ));
-    sql.push(format!(r#" THEN 'ChannelContent' WHEN {alias}."Type" = ?"#));
-    sql.bind(Value::Text(
-        stored_type_name(BaseItemKind::Audio)
-            .unwrap_or_default()
-            .to_owned(),
-    ));
-    sql.push(" THEN 'Music' ELSE 'Other' END END) NOT IN (");
     for (i, value) in filter.block_unrated_items.iter().enumerate() {
         if i > 0 {
-            sql.push(", ");
+            sink.push(", ");
         }
-        sql.push("?");
-        sql.bind(Value::Text(value.json_name().into_owned()));
+        sink.push_bind_owned(value.json_name().into_owned());
     }
-    sql.push("))");
-}
-
-/// [`append_inherited_tags`] over a neutral [`Sql`].
-fn append_inherited_tags_sql(sql: &mut Sql, filter: &InternalItemsQuery, alias: &str) {
-    for (tags, blocked) in [
-        (&filter.exclude_inherited_tags, true),
-        (&filter.include_inherited_tags, false),
-    ] {
-        if tags.is_empty() {
-            continue;
-        }
-        let tags: Vec<_> = tags.iter().map(|tag| get_clean_value(tag)).collect();
-        let join = if blocked { " AND " } else { " OR " };
-        let membership = if blocked { " NOT IN (" } else { " IN (" };
-        sql.push(" AND (");
-        for (index, column) in ["Id", "SeriesId", "TopParentId"].into_iter().enumerate() {
-            if index != 0 {
-                sql.push(join);
-                sql.push(format!("({alias}.\"{column}\" IS "));
-                sql.push(if blocked { "NULL OR " } else { "NOT NULL AND " });
-            }
-            sql.push(format!("{alias}.\"{column}\""));
-            sql.push(membership);
-            append_tagged_item_ids_sql(sql, &tags);
-            sql.push(")");
-            if index != 0 {
-                sql.push(")");
-            }
-        }
-        sql.push(join);
-        sql.push(format!(r#"{alias}."Id""#));
-        sql.push(membership);
-        sql.push(
-            r#"SELECT tag_parent."ItemId" FROM "AncestorIds" tag_parent
-            WHERE tag_parent."ParentItemId" IN ("#,
-        );
-        append_tagged_item_ids_sql(sql, &tags);
-        sql.push("))");
-        if !blocked {
-            sql.push(format!(r#" OR {alias}."Type" = ?"#));
-            sql.bind(Value::Text(
-                stored_type_name(BaseItemKind::Person)
-                    .unwrap_or_default()
-                    .to_owned(),
-            ));
-        }
-        sql.push(")");
-    }
-}
-
-/// [`append_tagged_item_ids`] over a neutral [`Sql`].
-fn append_tagged_item_ids_sql(sql: &mut Sql, tags: &[String]) {
-    sql.push(
-        r#"SELECT tag_map."ItemId" FROM "ItemValues" tag_value
-        JOIN "ItemValuesMap" tag_map ON tag_map."ItemValueId" = tag_value."ItemValueId"
-        WHERE tag_value."Type" = ? AND tag_value."CleanValue" IN ("#,
-    );
-    sql.bind(Value::Integer(i64::from(i32::from(ItemValueType::Tags))));
-    for (i, tag) in tags.iter().enumerate() {
-        if i > 0 {
-            sql.push(", ");
-        }
-        sql.push("?");
-        sql.bind(Value::Text(tag.clone()));
-    }
-    sql.push(")");
+    sink.push("))");
 }
 
 /// Whether an access query has any parental restriction.
@@ -859,7 +746,7 @@ pub(crate) fn has_parental_restrictions(filter: &InternalItemsQuery) -> bool {
 
 // ApplyParentalRestrictions uses four separate indexed membership checks. A
 // correlated EXISTS with a four-way OR defeats the tag-map index seeks.
-fn append_inherited_tags(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery, alias: &str) {
+fn append_inherited_tags<S: QuerySink>(sink: &mut S, filter: &InternalItemsQuery, alias: &str) {
     for (tags, blocked) in [
         (&filter.exclude_inherited_tags, true),
         (&filter.include_inherited_tags, false),
@@ -870,18 +757,18 @@ fn append_inherited_tags(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQu
         let tags: Vec<_> = tags.iter().map(|tag| get_clean_value(tag)).collect();
         let join = if blocked { " AND " } else { " OR " };
         let membership = if blocked { " NOT IN (" } else { " IN (" };
-        qb.push(" AND (");
+        sink.push(" AND (");
         for (index, column) in ["Id", "SeriesId", "TopParentId"].into_iter().enumerate() {
             if index != 0 {
-                qb.push(join)
+                sink.push(join)
                     .push(format!("({alias}.\"{column}\" IS "))
                     .push(if blocked { "NULL OR " } else { "NOT NULL AND " });
             }
-            qb.push(format!("{alias}.\"{column}\"")).push(membership);
-            append_tagged_item_ids(qb, &tags);
-            qb.push(")");
+            sink.push(format!("{alias}.\"{column}\"")).push(membership);
+            append_tagged_item_ids(sink, &tags);
+            sink.push(")");
             if index != 0 {
-                qb.push(")");
+                sink.push(")");
             }
         }
         // `ItemsBelowTaggedAncestor` (v12.2): the items below a tagged
@@ -889,32 +776,41 @@ fn append_inherited_tags(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQu
         // and probed per row. A correlated `EXISTS` seeks `(ItemId,
         // ParentItemId)` for every tagged id on every row. `AncestorIds.ItemId`
         // is `NOT NULL`, so `NOT IN` is exact.
-        qb.push(join)
+        sink.push(join)
             .push(format!(r#"{alias}."Id""#))
             .push(membership)
             .push(
                 r#"SELECT tag_parent."ItemId" FROM "AncestorIds" tag_parent
             WHERE tag_parent."ParentItemId" IN ("#,
             );
-        append_tagged_item_ids(qb, &tags);
-        qb.push("))");
+        append_tagged_item_ids(sink, &tags);
+        sink.push("))");
         if !blocked {
-            qb.push(format!(r#" OR {alias}."Type" = "#))
-                .push_bind(stored_type_name(BaseItemKind::Person).unwrap_or_default());
+            sink.push(format!(r#" OR {alias}."Type" = "#))
+                .push_bind_str(stored_type_name(BaseItemKind::Person).unwrap_or_default());
         }
-        qb.push(")");
+        sink.push(")");
     }
 }
 
-fn append_tagged_item_ids(qb: &mut QueryBuilder<Sqlite>, tags: &[String]) {
-    qb.push(
+fn append_tagged_item_ids<S: QuerySink>(sink: &mut S, tags: &[String]) {
+    // JOIN, not CROSS JOIN ... ON: PostgreSQL rejects ON on a cross join.
+    sink.push(
         r#"SELECT tag_map."ItemId" FROM "ItemValues" tag_value
-        CROSS JOIN "ItemValuesMap" tag_map ON tag_map."ItemValueId" = tag_value."ItemValueId"
+        JOIN "ItemValuesMap" tag_map ON tag_map."ItemValueId" = tag_value."ItemValueId"
         WHERE tag_value."Type" = "#,
     )
-    .push_bind(i64::from(i32::from(ItemValueType::Tags)))
-    .push(" AND ");
-    push_in_list(qb, r#"tag_value."CleanValue""#, tags);
+    .push_bind_i64(i64::from(i32::from(ItemValueType::Tags)))
+    .push(" AND ")
+    .push(r#"tag_value."CleanValue""#)
+    .push(" IN (");
+    for (i, tag) in tags.iter().enumerate() {
+        if i > 0 {
+            sink.push(", ");
+        }
+        sink.push_bind_owned(tag.clone());
+    }
+    sink.push(")");
 }
 
 /// The parental ceiling a query applies, as `(score, sub-score)`: the
@@ -965,6 +861,10 @@ pub(crate) trait QuerySink {
     fn push(&mut self, sql: impl AsRef<str>) -> &mut Self;
     /// Appends a placeholder and binds an integer.
     fn push_bind_i64(&mut self, value: i64) -> &mut Self;
+    /// Appends a placeholder and binds borrowed text.
+    fn push_bind_str(&mut self, value: &str) -> &mut Self;
+    /// Appends a placeholder and binds owned text.
+    fn push_bind_owned(&mut self, value: String) -> &mut Self;
 }
 
 impl QuerySink for QueryBuilder<Sqlite> {
@@ -972,6 +872,12 @@ impl QuerySink for QueryBuilder<Sqlite> {
         QueryBuilder::push(self, sql.as_ref())
     }
     fn push_bind_i64(&mut self, value: i64) -> &mut Self {
+        self.push_bind(value)
+    }
+    fn push_bind_str(&mut self, value: &str) -> &mut Self {
+        self.push_bind(value.to_owned())
+    }
+    fn push_bind_owned(&mut self, value: String) -> &mut Self {
         self.push_bind(value)
     }
 }
@@ -983,6 +889,14 @@ impl QuerySink for Sql {
     fn push_bind_i64(&mut self, value: i64) -> &mut Self {
         self.push("?");
         self.bind(Value::Integer(value))
+    }
+    fn push_bind_str(&mut self, value: &str) -> &mut Self {
+        self.push("?");
+        self.bind(Value::Text(value.to_owned()))
+    }
+    fn push_bind_owned(&mut self, value: String) -> &mut Self {
+        self.push("?");
+        self.bind(Value::Text(value))
     }
 }
 
