@@ -737,7 +737,7 @@ pub(crate) fn append_parental_restrictions_sql(
     filter: &InternalItemsQuery,
     alias: &str,
 ) {
-    append_max_parental_rating_sql(sql, filter, alias);
+    append_max_parental_rating(sql, filter, alias);
     append_inherited_tags_sql(sql, filter, alias);
     if filter.block_unrated_items.is_empty() {
         return;
@@ -776,41 +776,6 @@ pub(crate) fn append_parental_restrictions_sql(
         sql.push("?");
         sql.bind(Value::Text(value.json_name().into_owned()));
     }
-    sql.push("))");
-}
-
-/// [`append_max_parental_rating`] over a neutral [`Sql`].
-fn append_max_parental_rating_sql(sql: &mut Sql, filter: &InternalItemsQuery, alias: &str) {
-    let Some((score, subscore)) = max_parental_limit(filter) else {
-        return;
-    };
-    let manual = i32::from(LinkedChildType::Manual);
-    sql.push(" AND (");
-    push_rating_limit_sql(sql, alias, score, subscore);
-    sql.push(format!(
-        r#" AND (NOT EXISTS (SELECT 1 FROM "LinkedChildren" lc
-            WHERE lc."ParentId" = {alias}."Id" AND lc."ChildType" = {manual})
-        OR EXISTS (SELECT 1 FROM "LinkedChildren" lc JOIN "BaseItems" rated ON rated."Id" = lc."ChildId"
-        WHERE lc."ParentId" = {alias}."Id" AND lc."ChildType" = {manual} AND "#
-    ));
-    push_rating_limit_sql(sql, "rated", score, subscore);
-    sql.push(")))");
-}
-
-/// [`push_rating_limit`] over a neutral [`Sql`].
-fn push_rating_limit_sql(sql: &mut Sql, alias: &str, score: i64, subscore: i64) {
-    sql.push(format!(
-        r#"({alias}."InheritedParentalRatingValue" IS NULL OR {alias}."InheritedParentalRatingValue" < ?"#
-    ));
-    sql.bind(Value::Integer(score));
-    sql.push(format!(
-        r#" OR ({alias}."InheritedParentalRatingValue" = ?"#
-    ));
-    sql.bind(Value::Integer(score));
-    sql.push(format!(
-        r#" AND COALESCE({alias}."InheritedParentalRatingSubValue", 0) <= ?"#
-    ));
-    sql.bind(Value::Integer(subscore));
     sql.push("))");
 }
 
@@ -993,8 +958,36 @@ fn append_min_parental_rating(qb: &mut QueryBuilder<Sqlite>, filter: &InternalIt
     .push("))");
 }
 
-fn append_max_parental_rating(
-    qb: &mut QueryBuilder<Sqlite>,
+/// A query being built, whatever backend it will run on: the shared shape of
+/// sqlx's `QueryBuilder<Sqlite>` and Ferrofin's neutral [`Sql`].
+pub(crate) trait QuerySink {
+    /// Appends SQL text.
+    fn push(&mut self, sql: impl AsRef<str>) -> &mut Self;
+    /// Appends a placeholder and binds an integer.
+    fn push_bind_i64(&mut self, value: i64) -> &mut Self;
+}
+
+impl QuerySink for QueryBuilder<Sqlite> {
+    fn push(&mut self, sql: impl AsRef<str>) -> &mut Self {
+        QueryBuilder::push(self, sql.as_ref())
+    }
+    fn push_bind_i64(&mut self, value: i64) -> &mut Self {
+        self.push_bind(value)
+    }
+}
+
+impl QuerySink for Sql {
+    fn push(&mut self, sql: impl AsRef<str>) -> &mut Self {
+        Sql::push(self, sql)
+    }
+    fn push_bind_i64(&mut self, value: i64) -> &mut Self {
+        self.push("?");
+        self.bind(Value::Integer(value))
+    }
+}
+
+fn append_max_parental_rating<S: QuerySink>(
+    sink: &mut S,
     filter: &InternalItemsQuery,
     alias: &str,
 ) {
@@ -1007,25 +1000,25 @@ fn append_max_parental_rating(
     // member within the limit. Only a Manual link makes an item a container,
     // so alternate-version links never gate a video.
     let manual = i32::from(LinkedChildType::Manual);
-    qb.push(" AND (");
-    push_rating_limit(qb, alias, score, subscore);
-    qb.push(format!(
+    sink.push(" AND (");
+    push_rating_limit(sink, alias, score, subscore);
+    sink.push(format!(
         r#" AND (NOT EXISTS (SELECT 1 FROM "LinkedChildren" lc
             WHERE lc."ParentId" = {alias}."Id" AND lc."ChildType" = {manual})
         OR EXISTS (SELECT 1 FROM "LinkedChildren" lc JOIN "BaseItems" rated ON rated."Id" = lc."ChildId"
         WHERE lc."ParentId" = {alias}."Id" AND lc."ChildType" = {manual} AND "#
     ));
-    push_rating_limit(qb, "rated", score, subscore);
-    qb.push(")))");
+    push_rating_limit(sink, "rated", score, subscore);
+    sink.push(")))");
 }
 
-fn push_rating_limit(qb: &mut QueryBuilder<Sqlite>, alias: &str, score: i64, subscore: i64) {
-    qb.push(format!(r#"({alias}."InheritedParentalRatingValue" IS NULL OR {alias}."InheritedParentalRatingValue" < "#))
-        .push_bind(score)
+fn push_rating_limit<S: QuerySink>(sink: &mut S, alias: &str, score: i64, subscore: i64) {
+    sink.push(format!(r#"({alias}."InheritedParentalRatingValue" IS NULL OR {alias}."InheritedParentalRatingValue" < "#))
+        .push_bind_i64(score)
         .push(format!(r#" OR ({alias}."InheritedParentalRatingValue" = "#))
-        .push_bind(score)
+        .push_bind_i64(score)
         .push(format!(r#" AND COALESCE({alias}."InheritedParentalRatingSubValue", 0) <= "#))
-        .push_bind(subscore).push("))");
+        .push_bind_i64(subscore).push("))");
 }
 
 /// Appends every `AND <predicate>` clause derived from the filter.
