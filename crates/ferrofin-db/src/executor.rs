@@ -56,6 +56,8 @@ impl From<ExecError> for sqlx::Error {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DbRow {
     values: BTreeMap<String, Value>,
+    /// The column names in query order, for positional reads.
+    order: Vec<String>,
 }
 
 impl DbRow {
@@ -86,7 +88,14 @@ impl DbRow {
 
     /// The column names, in order.
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.values.keys().map(String::as_str)
+        self.order.iter().map(String::as_str)
+    }
+
+    /// The value of the column at `index`, in query order: for a tuple
+    /// projection whose column names are not stable across backends.
+    #[must_use]
+    pub fn at(&self, index: usize) -> Option<&Value> {
+        self.order.get(index).and_then(|name| self.values.get(name))
     }
 }
 
@@ -309,8 +318,10 @@ async fn sqlite_fetch_all(conn: &mut SqliteConnection, sql: &Sql) -> Result<Vec<
                 .map(|column| column.name().to_owned())
                 .collect();
             let values = crate::transfer::sqlite_row_values(row, names.len())?;
+            let order = names.clone();
             Ok(DbRow {
                 values: names.into_iter().zip(values).collect(),
+                order,
             })
         })
         .collect()
@@ -373,6 +384,7 @@ fn postgres_arguments(sql: &Sql) -> Result<sqlx::postgres::PgArguments, ExecErro
 /// Maps one PostgreSQL row.
 fn postgres_row(row: &sqlx::postgres::PgRow) -> Result<DbRow, ExecError> {
     let mut values = BTreeMap::new();
+    let mut order = Vec::new();
     for (i, column) in row.columns().iter().enumerate() {
         let raw = row.try_get_raw(i)?;
         let value = if raw.is_null() {
@@ -389,9 +401,10 @@ fn postgres_row(row: &sqlx::postgres::PgRow) -> Result<DbRow, ExecError> {
                 other => return Err(ExecError::UnsupportedType(other.to_owned())),
             }
         };
+        order.push(column.name().to_owned());
         values.insert(column.name().to_owned(), value);
     }
-    Ok(DbRow { values })
+    Ok(DbRow { values, order })
 }
 
 /// Anything a ported function can run SQL on: a backend connection or

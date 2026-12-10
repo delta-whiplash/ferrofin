@@ -145,6 +145,28 @@ fn before_group_by_sql(sql: Sql, push: impl FnOnce(&mut Sql)) -> Result<Sql, Ser
 }
 
 /// [`access_filtered_count_query`] over a neutral [`Sql`].
+/// [`restrict_count_query`] over a neutral [`Sql`].
+fn restrict_count_query_sql(
+    sql: Sql,
+    filter: &InternalItemsQuery,
+    related_id: Option<&str>,
+) -> Result<Sql, ServiceError> {
+    before_group_by_sql(sql, |sink| {
+        if !crate::translate_query::has_parental_restrictions(filter) {
+            return;
+        }
+        if let Some(id) = related_id {
+            sink.push(format!(
+                r#" AND EXISTS (SELECT 1 FROM "BaseItems" bi WHERE bi."Id" = {id}"#
+            ));
+        }
+        crate::translate_query::append_parental_restrictions(sink, filter, "bi");
+        if related_id.is_some() {
+            sink.push(")");
+        }
+    })
+}
+
 fn access_filtered_count_query_sql(
     sql: Sql,
     filter: &InternalItemsQuery,
@@ -1292,20 +1314,29 @@ impl ItemCountService for FerrofinItemCountService {
                 ),
                 (linked_count_sql(n, has_user), &mut linked),
             ] {
-                let mut query = sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(sql));
+                let mut statement = Sql::new(sql);
                 for id in &chunk {
-                    query = query.bind(id.as_str());
+                    statement.bind(DbValue::Text(id.as_str().to_owned()));
                 }
                 // Every statement reads the child as `bi`, so the parental and
                 // tag rules apply to it directly.
-                let mut query = restrict_count_query(query, &access_filter, None)?;
-                into.extend(
-                    query
-                        .build_query_as::<(String, i64)>()
-                        .fetch_all(self.db.pool())
-                        .await
-                        .map_err(db_err)?,
-                );
+                let restricted = restrict_count_query_sql(statement, &access_filter, None)?;
+                let mut connection = self
+                    .db
+                    .acquire()
+                    .await
+                    .map_err(|e| ServiceError::Backend(e.to_string()))?;
+                for row in connection
+                    .fetch_all(&restricted)
+                    .await
+                    .map_err(|e| ServiceError::Backend(e.to_string()))?
+                {
+                    if let (Some(DbValue::Text(id)), Some(DbValue::Integer(count))) =
+                        (row.at(0), row.at(1))
+                    {
+                        into.insert(id.clone(), *count);
+                    }
+                }
             }
         }
 
