@@ -1638,7 +1638,7 @@ fn append_resolution_predicate(qb: &mut QueryBuilder<Sqlite>, filter: &InternalI
 /// type in one library walks a `Type`-led index for the order it gives for
 /// free (`…_PresentationUniqueKey` for the grouping, `…_SortName` for a
 /// `SortName` page) and tests every row against the list.
-fn append_type_filters(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+fn append_type_filters<S: QuerySink>(sink: &mut S, filter: &InternalItemsQuery) {
     let credits_listed =
         non_blank(filter.person.as_ref()).is_some() || !filter.person_ids.is_empty();
     let column = if filter.item_ids.is_empty() && !credits_listed {
@@ -1654,8 +1654,8 @@ fn append_type_filters(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuer
             .map(ToOwned::to_owned)
             .collect();
         if !excludes.is_empty() {
-            qb.push(" AND NOT ");
-            push_in_list(qb, column, &excludes);
+            sink.push(" AND NOT ");
+            push_string_in_list(sink, column, &excludes);
         }
     } else {
         let includes: Vec<String> = filter
@@ -1664,8 +1664,8 @@ fn append_type_filters(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuer
             .filter_map(|k| stored_type_name(*k))
             .map(ToOwned::to_owned)
             .collect();
-        qb.push(" AND ");
-        push_in_list(qb, column, &includes);
+        sink.push(" AND ");
+        push_string_in_list(sink, column, &includes);
     }
 }
 
