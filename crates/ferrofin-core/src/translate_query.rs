@@ -3288,7 +3288,7 @@ fn append_by_name_access<S: QuerySink>(
 /// `AncestorIds` is an `EXISTS` over the `AncestorIds` closure table; top-parent
 /// is a direct `TopParentId` in-list, widened for the by-name types when the
 /// caller asked for them.
-fn append_ancestor_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+fn append_ancestor_predicates<S: QuerySink>(sink: &mut S, filter: &InternalItemsQuery) {
     if !filter.top_parent_ids.is_empty() {
         // C# `BaseItemRepository.TranslateQuery`
         // (v10.11.8 `Jellyfin.Server.Implementations/Item/BaseItemRepository.cs`):
@@ -3310,33 +3310,33 @@ fn append_ancestor_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalIt
             })
             .collect();
         if by_name.is_empty() {
-            qb.push(r#" AND bi."TopParentId" IS NOT NULL AND "#);
-            push_in_list(
-                qb,
+            sink.push(r#" AND bi."TopParentId" IS NOT NULL AND "#);
+            push_string_in_list(
+                sink,
                 r#"bi."TopParentId""#,
                 &to_guid_strings(&filter.top_parent_ids),
             );
         } else {
-            qb.push(" AND (");
-            push_in_list(qb, r#"bi."Type""#, &by_name);
-            qb.push(r#" OR (bi."TopParentId" IS NOT NULL AND "#);
-            push_in_list(
-                qb,
+            sink.push(" AND (");
+            push_string_in_list(sink, r#"bi."Type""#, &by_name);
+            sink.push(r#" OR (bi."TopParentId" IS NOT NULL AND "#);
+            push_string_in_list(
+                sink,
                 r#"bi."TopParentId""#,
                 &to_guid_strings(&filter.top_parent_ids),
             );
-            qb.push("))");
-            append_by_name_access(qb, filter, &by_name);
+            sink.push("))");
+            append_by_name_access(sink, filter, &by_name);
         }
     }
     if !filter.ancestor_ids.is_empty() {
-        qb.push(r#" AND EXISTS (SELECT 1 FROM "AncestorIds" a WHERE a."ItemId" = bi."Id" AND "#);
-        push_in_list(
-            qb,
+        sink.push(r#" AND EXISTS (SELECT 1 FROM "AncestorIds" a WHERE a."ItemId" = bi."Id" AND "#);
+        push_string_in_list(
+            sink,
             r#"a."ParentItemId""#,
             &to_guid_strings(&filter.ancestor_ids),
         );
-        qb.push(")");
+        sink.push(")");
     }
     // Keep folder-like items (box sets, playlists) whose manual linked
     // children descend from any of the requested ancestors — the Collections
@@ -3344,17 +3344,17 @@ fn append_ancestor_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalIt
     // `context.LinkedChildren`; the manual links live in Ferrofin's
     // `LinkedChildren`).
     if !filter.linked_child_ancestor_ids.is_empty() {
-        qb.push(
+        sink.push(
             r#" AND EXISTS (SELECT 1 FROM "LinkedChildren" lc
                 JOIN "AncestorIds" la ON la."ItemId" = lc."ChildId"
                 WHERE lc."ParentId" = bi."Id" AND "#,
         );
-        push_in_list(
-            qb,
+        push_string_in_list(
+            sink,
             r#"la."ParentItemId""#,
             &to_guid_strings(&filter.linked_child_ancestor_ids),
         );
-        qb.push(")");
+        sink.push(")");
     }
 }
 
