@@ -33,10 +33,12 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::display_preferences::{
     DisplayPreferencesEntity, HomeSectionEntity, ItemDisplayPreferencesEntity,
 };
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::transfer::Value;
 use ferrofin_traits::configuration::DisplayPreferencesManager;
 use ferrofin_traits::error::ServiceError;
 use uuid::Uuid;
@@ -196,18 +198,32 @@ impl DisplayPreferencesManager for FerrofinDisplayPreferencesManager {
         item_id: Uuid,
         client: &str,
     ) -> Result<HashMap<String, Option<String>>, ServiceError> {
-        let rows = sqlx::query_as::<_, (String, Option<String>)>(
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(
             r#"SELECT "Key", "Value" FROM "CustomItemDisplayPreferences"
                WHERE "UserId" = ?1 AND "ItemId" = ?2 AND "Client" = ?3"#,
-        )
-        .bind(guid_to_db(user_id))
-        .bind(guid_to_db(item_id))
-        .bind(client)
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
+        );
+        sql.bind(Value::Text(guid_to_db(user_id)));
+        sql.bind(Value::Text(guid_to_db(item_id)));
+        sql.bind(Value::Text(client.to_owned()));
+        let rows = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
 
-        Ok(rows.into_iter().collect())
+        Ok(rows
+            .iter()
+            .map(|row| {
+                (
+                    row.text("Key").unwrap_or_default().to_owned(),
+                    row.text("Value").map(str::to_owned),
+                )
+            })
+            .collect())
     }
 
     async fn set_custom_item_display_preferences(
