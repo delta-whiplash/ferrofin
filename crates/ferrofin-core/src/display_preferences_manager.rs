@@ -235,35 +235,44 @@ impl DisplayPreferencesManager for FerrofinDisplayPreferencesManager {
     ) -> Result<(), ServiceError> {
         // C#: delete-all-then-insert inside one SaveChanges. Reproduced in a
         // transaction so the replacement is atomic.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        sqlx::query(
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut delete = Sql::new(
             r#"DELETE FROM "CustomItemDisplayPreferences"
                WHERE "UserId" = ?1 AND "ItemId" = ?2 AND "Client" = ?3"#,
-        )
-        .bind(guid_to_db(user_id))
-        .bind(guid_to_db(item_id))
-        .bind(client)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        );
+        delete.bind(Value::Text(guid_to_db(user_id)));
+        delete.bind(Value::Text(guid_to_db(item_id)));
+        delete.bind(Value::Text(client.to_owned()));
+        tx.execute(&delete)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
 
         for (key, value) in custom_preferences {
-            sqlx::query(
+            let mut insert = Sql::new(
                 r#"INSERT INTO "CustomItemDisplayPreferences"
                    ("Client", "ItemId", "Key", "UserId", "Value")
                    VALUES (?1, ?2, ?3, ?4, ?5)"#,
-            )
-            .bind(client)
-            .bind(guid_to_db(item_id))
-            .bind(key)
-            .bind(guid_to_db(user_id))
-            .bind(value.as_deref())
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            );
+            insert.bind(Value::Text(client.to_owned()));
+            insert.bind(Value::Text(guid_to_db(item_id)));
+            insert.bind(Value::Text(key.clone()));
+            insert.bind(Value::Text(guid_to_db(user_id)));
+            match value {
+                Some(value) => insert.bind(Value::Text(value.clone())),
+                None => insert.bind_typed(Value::Null, "text"),
+            };
+            tx.execute(&insert)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
         }
-
-        tx.commit().await.map_err(db_err)
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        Ok(())
     }
 
     async fn update_display_preferences(
