@@ -1493,6 +1493,78 @@ async fn exercise_usernames(db: &Database) -> std::collections::HashMap<String, 
         .expect("usernames")
 }
 
+/// Children counted per parent id, on either backend.
+async fn exercise_count_children(db: &Database) -> Vec<(String, i64)> {
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_model::data::BaseItemKind;
+
+    use crate::item_type_lookup::stored_type_name;
+    use crate::latest_tv_repository::count_children;
+
+    let first = uuid::Uuid::from_u128(0xF300);
+    let second = uuid::Uuid::from_u128(0xF301);
+    let episode_type = stored_type_name(BaseItemKind::Episode)
+        .unwrap_or_default()
+        .to_owned();
+    let mut connection = db.acquire_writer().await.expect("writer");
+    for id in [first, second] {
+        let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "SeasonId" = ?"#);
+        clear.bind(Value::Text(guid_to_db(id)));
+        connection.execute(&clear).await.expect("clear");
+    }
+    for (item, season) in [
+        (uuid::Uuid::from_u128(0xF310), first),
+        (uuid::Uuid::from_u128(0xF311), first),
+        (uuid::Uuid::from_u128(0xF312), second),
+    ] {
+        let mut insert = Sql::new(
+            r#"INSERT INTO "BaseItems"
+               ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+                "IsSeries", "IsVirtualItem", "Type", "SeasonId")
+               VALUES (?, 0, 0, 0, 0, 0, 0, 0, ?, ?)"#,
+        );
+        insert
+            .bind(Value::Text(guid_to_db(item)))
+            .bind(Value::Text(episode_type.clone()))
+            .bind(Value::Text(guid_to_db(season)));
+        connection.execute(&insert).await.expect("item");
+    }
+    drop(connection);
+
+    let counts = count_children(
+        db,
+        "SeasonId",
+        BaseItemKind::Episode,
+        &[first, second, uuid::Uuid::from_u128(0xF302)],
+    )
+    .await
+    .expect("counts");
+    let mut rows: Vec<(String, i64)> = counts
+        .into_iter()
+        .map(|(id, count)| (id.to_string(), count))
+        .collect();
+    rows.sort();
+    rows
+}
+
+#[tokio::test]
+async fn count_children_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let expected = exercise_count_children(&sqlite).await;
+    assert_eq!(expected.len(), 2);
+    assert_eq!(expected[0].1, 2);
+    assert_eq!(expected[1].1, 1);
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let actual = exercise_count_children(&test.db).await;
+    test.cleanup().await;
+    assert_eq!(expected, actual);
+}
+
 #[tokio::test]
 async fn device_usernames_run_on_both_backends() {
     let sqlite = Database::connect_in_memory().await.expect("sqlite");

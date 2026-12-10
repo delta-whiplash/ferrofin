@@ -19,8 +19,10 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::transfer::Value;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::InternalItemsQuery;
@@ -299,40 +301,64 @@ pub(crate) async fn latest_tv_show_items(
 /// `SeriesId`), over every such row, as upstream's step-4 counts are. The
 /// `+` keeps the planner on the `column` index rather than a `Type`-leading
 /// one.
-async fn count_children(
+pub(crate) async fn count_children(
     db: &Database,
     column: &str,
     kind: BaseItemKind,
     ids: &[Uuid],
 ) -> Result<HashMap<Uuid, i64>, ServiceError> {
     let mut counts = HashMap::new();
+    let mut connection = db
+        .acquire()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     for chunk in ids.chunks(ferrofin_db::PADDED_LIST_MAX) {
-        let rows: Vec<(String, i64)> = count_children_query(column, kind, chunk)
-            .build_query_as()
-            .fetch_all(db.pool())
+        let sql = count_children_query(column, kind, chunk, connection.dialect());
+        for row in connection
+            .fetch_all(&sql)
             .await
-            .map_err(db_err)?;
-        counts.extend(
-            rows.into_iter()
-                .filter_map(|(id, count)| Some((Uuid::parse_str(&id).ok()?, count))),
-        );
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+        {
+            if let (Some(id), Some(count)) = (row.text(column), row.integer("N"))
+                && let Ok(id) = Uuid::parse_str(id)
+            {
+                counts.insert(id, count);
+            }
+        }
     }
     Ok(counts)
 }
 
 /// The [`count_children`] statement for one chunk of `ids`.
-fn count_children_query(column: &str, kind: BaseItemKind, ids: &[Uuid]) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(format!(
-        r#"SELECT b."{column}", COUNT(*) FROM "BaseItems" AS b WHERE +b."Type" = "#
+fn count_children_query(
+    column: &str,
+    kind: BaseItemKind,
+    ids: &[Uuid],
+    dialect: ferrofin_db::backend::DbDialect,
+) -> Sql {
+    // SQLite's unary `+` keeps the planner off a Type-leading index; PostgreSQL
+    // has no such no-op for text, so it just names the column.
+    let type_filter = match dialect {
+        ferrofin_db::backend::DbDialect::Sqlite => r#"+b."Type" = ?"#,
+        ferrofin_db::backend::DbDialect::Postgres => r#"b."Type" = ?"#,
+    };
+    // The count gets a name: it has none in common across backends.
+    let mut sql = Sql::new(format!(
+        r#"SELECT b."{column}", COUNT(*) AS "N" FROM "BaseItems" AS b WHERE {type_filter}"#
     ));
-    qb.push_bind(stored_type_name(kind).unwrap_or_default());
-    qb.push(format!(r#" AND b."{column}" IN ("#));
-    let mut list = qb.separated(", ");
-    for id in ferrofin_db::padded_in_list(ids) {
-        list.push_bind(guid_to_db(*id));
+    sql.bind(Value::Text(
+        stored_type_name(kind).unwrap_or_default().to_owned(),
+    ));
+    sql.push(format!(r#" AND b."{column}" IN ("#));
+    for (i, id) in ferrofin_db::padded_in_list(ids).into_iter().enumerate() {
+        if i > 0 {
+            sql.push(", ");
+        }
+        sql.push("?");
+        sql.bind(Value::Text(guid_to_db(*id)));
     }
-    qb.push(format!(r#") GROUP BY b."{column}""#));
-    qb
+    sql.push(format!(r#") GROUP BY b."{column}""#));
+    sql
 }
 
 /// Of `ids`, the ones `filter`'s parental restrictions let through

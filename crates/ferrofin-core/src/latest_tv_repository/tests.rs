@@ -140,9 +140,24 @@ async fn child_counts_seek_the_parent_id_index() {
         ("SeasonId", ferrofin_model::data::BaseItemKind::Episode),
         ("SeriesId", ferrofin_model::data::BaseItemKind::Season),
     ] {
-        let plan = super::explain(
+        let statement = super::count_children_query(
+            column,
+            kind,
+            &[id(1), id(2)],
+            ferrofin_db::backend::DbDialect::Sqlite,
+        );
+        let binds: Vec<&str> = statement
+            .binds()
+            .iter()
+            .filter_map(|bind| match &bind.value {
+                ferrofin_db::transfer::Value::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let plan = super::explain_sql(
             &db,
-            super::count_children_query(column, kind, &[id(1), id(2)]),
+            &statement.render(ferrofin_db::backend::DbDialect::Sqlite),
+            &binds,
         )
         .await;
         assert!(plan.contains(&format!("({column}=?)")), "{plan}");
