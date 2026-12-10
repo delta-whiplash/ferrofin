@@ -643,6 +643,110 @@ pub fn aired_episode_order(item: &BaseItemEntity) -> AiredEpisodeOrder {
     }
 }
 
+impl BaseItemEntity {
+    /// Hydrates one row read from either backend (the neutral
+    /// [`DbRow`](crate::executor::DbRow)).
+    ///
+    /// The stored formats are Jellyfin's: dates are text
+    /// ([`crate::store::datetime_from_db`]), a nil `ChannelId`, `SeasonId` or
+    /// `SeriesId` reads as `None`, a non-finite real as `None`, and `''` in the
+    /// joined list columns as `None`.
+    #[must_use]
+    pub fn from_db_row(row: &crate::executor::DbRow) -> Self {
+        use crate::transfer::Value;
+
+        let text = |column: &str| row.text(column).map(str::to_owned);
+        let non_empty = |column: &str| text(column).filter(|value| !value.is_empty());
+        let non_nil = |column: &str| {
+            text(column)
+                .filter(|value| uuid::Uuid::parse_str(value).map_or(true, |id| !id.is_nil()))
+        };
+        let finite = |column: &str| match row.get(column) {
+            Some(Value::Real(value)) if value.is_finite() => Some(*value),
+            _ => None,
+        };
+        let date = |column: &str| crate::store::opt_datetime_from_db(row.text(column));
+        let int = |column: &str| row.integer(column);
+        let int32 = |column: &str| int(column).and_then(|value| i32::try_from(value).ok());
+        let flag = |column: &str| int(column).is_some_and(|value| value != 0);
+
+        Self {
+            id: text("Id").unwrap_or_default(),
+            album: text("Album"),
+            album_artists: text("AlbumArtists"),
+            artists: text("Artists"),
+            audio: int32("Audio"),
+            channel_id: non_nil("ChannelId"),
+            clean_name: text("CleanName"),
+            community_rating: finite("CommunityRating"),
+            critic_rating: finite("CriticRating"),
+            custom_rating: text("CustomRating"),
+            data: text("Data"),
+            date_created: date("DateCreated"),
+            date_last_media_added: date("DateLastMediaAdded"),
+            date_last_refreshed: date("DateLastRefreshed"),
+            date_last_saved: date("DateLastSaved"),
+            date_modified: date("DateModified"),
+            end_date: date("EndDate"),
+            episode_title: text("EpisodeTitle"),
+            external_id: text("ExternalId"),
+            external_series_id: text("ExternalSeriesId"),
+            external_service_id: text("ExternalServiceId"),
+            extra_type: int32("ExtraType"),
+            forced_sort_name: text("ForcedSortName"),
+            genres: non_empty("Genres"),
+            height: int("Height"),
+            index_number: int("IndexNumber"),
+            inherited_parental_rating_sub_value: int("InheritedParentalRatingSubValue"),
+            inherited_parental_rating_value: int("InheritedParentalRatingValue"),
+            is_folder: flag("IsFolder"),
+            is_in_mixed_folder: flag("IsInMixedFolder"),
+            is_locked: flag("IsLocked"),
+            is_movie: flag("IsMovie"),
+            is_repeat: flag("IsRepeat"),
+            is_series: flag("IsSeries"),
+            is_virtual_item: flag("IsVirtualItem"),
+            lufs: finite("LUFS"),
+            media_type: text("MediaType"),
+            name: text("Name"),
+            normalization_gain: finite("NormalizationGain"),
+            official_rating: text("OfficialRating"),
+            original_title: text("OriginalTitle"),
+            original_language: text("OriginalLanguage"),
+            overview: text("Overview"),
+            owner_id: text("OwnerId"),
+            parent_id: text("ParentId"),
+            parent_index_number: int("ParentIndexNumber"),
+            path: text("Path"),
+            preferred_metadata_country_code: text("PreferredMetadataCountryCode"),
+            preferred_metadata_language: text("PreferredMetadataLanguage"),
+            premiere_date: date("PremiereDate"),
+            presentation_unique_key: text("PresentationUniqueKey"),
+            primary_version_id: text("PrimaryVersionId"),
+            production_locations: non_empty("ProductionLocations"),
+            production_year: int("ProductionYear"),
+            run_time_ticks: int("RunTimeTicks"),
+            season_id: non_nil("SeasonId"),
+            season_name: text("SeasonName"),
+            series_id: non_nil("SeriesId"),
+            series_name: text("SeriesName"),
+            series_presentation_unique_key: text("SeriesPresentationUniqueKey"),
+            show_id: text("ShowId"),
+            size: int("Size"),
+            sort_name: text("SortName"),
+            start_date: date("StartDate"),
+            studios: non_empty("Studios"),
+            tagline: text("Tagline"),
+            tags: non_empty("Tags"),
+            top_parent_id: text("TopParentId"),
+            total_bitrate: int("TotalBitrate"),
+            type_: text("Type").unwrap_or_default(),
+            unrated_type: text("UnratedType"),
+            width: int("Width"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

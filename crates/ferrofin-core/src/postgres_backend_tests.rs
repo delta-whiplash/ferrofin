@@ -1773,6 +1773,55 @@ async fn adoption_state_round_trips_on_both_backends() {
 }
 
 #[tokio::test]
+async fn base_item_hydration_runs_on_both_backends() {
+    async fn exercise(db: &Database) -> ferrofin_db::entities::base_items::BaseItemEntity {
+        use ferrofin_db::entities::base_items::BaseItemEntity;
+        use ferrofin_db::store::guid_to_db;
+
+        let id = uuid::Uuid::from_u128(0xC000);
+        let mut connection = db.acquire_writer().await.expect("writer");
+        let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?"#);
+        clear.bind(Value::Text(guid_to_db(id)));
+        connection.execute(&clear).await.expect("clear");
+        let mut insert = Sql::new(
+            r#"INSERT INTO "BaseItems"
+               ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+                "IsSeries", "IsVirtualItem", "Type", "Name", "DateCreated",
+                "CommunityRating", "Genres", "ChannelId")
+               VALUES (?, 1, 0, 0, 0, 0, 0, 0, 'Movie', 'Hydrated',
+                       '2024-01-02 03:04:05.6', 8.5, 'Genre',
+                       '00000000-0000-0000-0000-000000000000')"#,
+        );
+        insert.bind(Value::Text(guid_to_db(id)));
+        connection.execute(&insert).await.expect("item");
+        let mut select = Sql::new(r#"SELECT * FROM "BaseItems" WHERE "Id" = ?"#);
+        select.bind(Value::Text(guid_to_db(id)));
+        let rows = connection.fetch_all(&select).await.expect("read");
+        BaseItemEntity::from_db_row(&rows[0])
+    }
+
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let from_sqlite = exercise(&sqlite).await;
+    assert_eq!(from_sqlite.name.as_deref(), Some("Hydrated"));
+    assert!(from_sqlite.is_folder);
+    assert_eq!(from_sqlite.channel_id, None, "the nil guid reads as None");
+    assert_eq!(from_sqlite.genres.as_deref(), Some("Genre"));
+    assert!(from_sqlite.date_created.is_some());
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let from_postgres = exercise(&test.db).await;
+    test.cleanup().await;
+    assert_eq!(
+        from_sqlite, from_postgres,
+        "the same entity from either backend"
+    );
+}
+
+#[tokio::test]
 async fn meta_round_trips_on_both_backends() {
     async fn exercise(db: &Database) {
         db.meta_set("qa-meta", "1").await.expect("set");
