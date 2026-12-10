@@ -324,10 +324,9 @@ impl ExternalIdentityStore for FerrofinExternalIdentityStore {
         // and one-shot repairs"). Each refusal rolls back, changing nothing.
         let mut tx = self
             .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
+            .begin()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         if !user_exists(&mut tx, &user).await? {
             return Err(ServiceError::not_found(format!("user {user_id}")));
         }
@@ -340,13 +339,17 @@ impl ExternalIdentityStore for FerrofinExternalIdentityStore {
             r#"SELECT {COLUMNS} FROM "FerrofinExternalIdentities"
                WHERE "ProviderId" = ?1 AND "Issuer" = ?2 AND "Subject" = ?3"#
         );
-        let held: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(identity.provider_id)
-            .bind(identity.issuer)
-            .bind(identity.subject)
-            .fetch_optional(&mut *tx)
+        let mut held_sql = Sql::new(sql);
+        held_sql.bind(Value::Text(identity.provider_id.to_owned()));
+        held_sql.bind(Value::Text(identity.issuer.to_owned()));
+        held_sql.bind(Value::Text(identity.subject.to_owned()));
+        let held: Option<Row> = tx
+            .fetch_all(&held_sql)
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .first()
+            .map(Row::from_db_row)
+            .transpose()?;
         if let Some(row) = held {
             // A row whose user id is not a GUID names no account this can
             // read: refused as taken, since nothing here moves an identity.
@@ -359,30 +362,36 @@ impl ExternalIdentityStore for FerrofinExternalIdentityStore {
             r#"SELECT {COLUMNS} FROM "FerrofinExternalIdentities"
                WHERE "UserId" = ?1 AND "ProviderId" = ?2 AND "Issuer" = ?3"#
         );
-        let earlier: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(&user)
-            .bind(identity.provider_id)
-            .bind(identity.issuer)
-            .fetch_optional(&mut *tx)
+        let mut earlier_sql = Sql::new(sql);
+        earlier_sql.bind(Value::Text(user.clone()));
+        earlier_sql.bind(Value::Text(identity.provider_id.to_owned()));
+        earlier_sql.bind(Value::Text(identity.issuer.to_owned()));
+        let earlier: Option<Row> = tx
+            .fetch_all(&earlier_sql)
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .first()
+            .map(Row::from_db_row)
+            .transpose()?;
         if earlier.is_some() {
             if matches!(by, LinkBy::Session(_)) {
                 return Ok(ConditionalLink::AlreadyLinked);
             }
-            sqlx::query(
+            let mut delete = Sql::new(
                 r#"DELETE FROM "FerrofinExternalIdentities"
                    WHERE "UserId" = ?1 AND "ProviderId" = ?2 AND "Issuer" = ?3"#,
-            )
-            .bind(&user)
-            .bind(identity.provider_id)
-            .bind(identity.issuer)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            );
+            delete.bind(Value::Text(user.clone()));
+            delete.bind(Value::Text(identity.provider_id.to_owned()));
+            delete.bind(Value::Text(identity.issuer.to_owned()));
+            tx.execute(&delete)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
         }
         let link = insert(&mut tx, user_id, &user, identity, None).await?;
-        tx.commit().await.map_err(db_err)?;
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(ConditionalLink::Linked {
             link,
             replaced: earlier.and_then(to_identity),
