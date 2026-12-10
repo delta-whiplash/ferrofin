@@ -4770,16 +4770,17 @@ struct Candidate {
     user_data: i64,
 }
 
-async fn count(
-    tx: &mut sqlx::SqliteConnection,
-    sql: &'static str,
-    id: &str,
-) -> Result<i64, ServiceError> {
-    sqlx::query_scalar(sql)
-        .bind(id)
-        .fetch_one(&mut *tx)
+async fn count(conn: &mut dyn DbExec, sql: &'static str, id: &str) -> Result<i64, ServiceError> {
+    // The count column has no stable name across backends, so it gets one.
+    let mut statement = Sql::new(sql.replacen("SELECT COUNT(*)", r#"SELECT COUNT(*) AS "N""#, 1));
+    statement.bind(DbValue::Text(id.to_owned()));
+    Ok(conn
+        .fetch_all(&statement)
         .await
-        .map_err(db_err)
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .first()
+        .and_then(|row| row.integer("N"))
+        .unwrap_or_default())
 }
 
 /// Folds every case-only duplicate group of `type_name` onto its keeper.
@@ -4789,14 +4790,30 @@ async fn merge_case_duplicates(
     type_name: &str,
     rule: KeeperRule,
 ) -> Result<usize, ServiceError> {
-    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
-        r#"SELECT "Id", "Name", "DateCreated" FROM "BaseItems"
-           WHERE "Type" = ?1 AND "Name" IS NOT NULL ORDER BY "Id""#,
-    )
-    .bind(type_name)
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)?;
+    let rows: Vec<(String, String, Option<String>)> = {
+        let mut connection = db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(
+            r#"SELECT "Id", "Name", "DateCreated" FROM "BaseItems"
+               WHERE "Type" = ?1 AND "Name" IS NOT NULL ORDER BY "Id""#,
+        );
+        sql.bind(DbValue::Text(type_name.to_owned()));
+        connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    row.text("Id")?.to_owned(),
+                    row.text("Name")?.to_owned(),
+                    row.text("DateCreated").map(str::to_owned),
+                ))
+            })
+            .collect()
+    };
     let mut groups: std::collections::BTreeMap<String, Vec<(String, Option<String>)>> =
         std::collections::BTreeMap::new();
     for (id, name, created) in rows {
@@ -4805,12 +4822,10 @@ async fn merge_case_duplicates(
             .or_default()
             .push((id, created));
     }
-    // Reads before it writes: lock first (see `Database::writer`).
     let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
+        .begin()
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     let mut deleted = 0usize;
     for members in groups.into_values().filter(|g| g.len() > 1) {
         let mut candidates = Vec::with_capacity(members.len());
@@ -4855,22 +4870,24 @@ async fn merge_case_duplicates(
         let keeper = candidates[0].id.clone();
         for dup in candidates.iter().skip(1) {
             repoint_references(&mut tx, &dup.id, &keeper).await?;
-            sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
-                .bind(&dup.id)
-                .execute(&mut *tx)
+            let mut delete = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#);
+            delete.bind(DbValue::Text(dup.id.clone()));
+            tx.execute(&delete)
                 .await
-                .map_err(db_err)?;
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
             deleted += 1;
         }
     }
-    tx.commit().await.map_err(db_err)?;
+    tx.commit()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(deleted)
 }
 
 /// Re-points every reference from `dup` to `keeper`, the keeper's own rows
 /// winning any collision (the exact rewrite set of both 12.0 routines).
 async fn repoint_references(
-    tx: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     dup: &str,
     keeper: &str,
 ) -> Result<(), ServiceError> {
@@ -4895,13 +4912,13 @@ async fn repoint_references(
                          AND k."CustomDataKey" IS "UserData"."CustomDataKey")"#,
         r#"UPDATE "UserData" SET "ItemId" = ?2 WHERE "ItemId" = ?1"#,
     ];
-    for sql in statements {
-        sqlx::query(sql)
-            .bind(dup)
-            .bind(keeper)
-            .execute(&mut *tx)
+    for text in statements {
+        let mut sql = Sql::new(text);
+        sql.bind(DbValue::Text(dup.to_owned()));
+        sql.bind(DbValue::Text(keeper.to_owned()));
+        conn.execute(&sql)
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
     }
     Ok(())
 }
