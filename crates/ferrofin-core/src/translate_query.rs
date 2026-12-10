@@ -2905,25 +2905,25 @@ fn append_people_predicates<S: QuerySink>(sink: &mut S, filter: &InternalItemsQu
 ///
 /// Each is an `EXISTS`/`NOT EXISTS` over `ItemValuesMap ⨝ ItemValues` filtered by
 /// the value `Type` discriminant (mirrors the C# `e.ItemValues!.Any(…)`).
-fn append_item_value_predicates(
-    qb: &mut QueryBuilder<Sqlite>,
+fn append_item_value_predicates<S: QuerySink>(
+    sink: &mut S,
     filter: &InternalItemsQuery,
     tags: &[String],
     exclude_tags: &[String],
 ) {
     if !filter.genres.is_empty() {
         let cleans: Vec<String> = filter.genres.iter().map(|g| get_clean_value(g)).collect();
-        push_item_value_exists(qb, &[ItemValueType::Genre], &cleans, true);
+        push_item_value_exists(sink, &[ItemValueType::Genre], &cleans, true);
     }
     if !filter.genre_ids.is_empty() {
-        push_referenced_item(qb, &[ItemValueType::Genre], &filter.genre_ids, false);
+        push_referenced_item(sink, &[ItemValueType::Genre], &filter.genre_ids, false);
     }
     if !filter.studio_ids.is_empty() {
-        push_referenced_item(qb, &[ItemValueType::Studios], &filter.studio_ids, false);
+        push_referenced_item(sink, &[ItemValueType::Studios], &filter.studio_ids, false);
     }
     if !filter.artist_ids.is_empty() {
         push_referenced_item(
-            qb,
+            sink,
             &[ItemValueType::Artist, ItemValueType::AlbumArtist],
             &filter.artist_ids,
             false,
@@ -2931,7 +2931,7 @@ fn append_item_value_predicates(
     }
     if !filter.album_artist_ids.is_empty() {
         push_referenced_item(
-            qb,
+            sink,
             &[ItemValueType::AlbumArtist],
             &filter.album_artist_ids,
             false,
@@ -2942,13 +2942,13 @@ fn append_item_value_predicates(
     // "Appears On" section.
     if !filter.contributing_artist_ids.is_empty() {
         push_referenced_item(
-            qb,
+            sink,
             &[ItemValueType::Artist],
             &filter.contributing_artist_ids,
             false,
         );
         push_referenced_item(
-            qb,
+            sink,
             &[ItemValueType::AlbumArtist],
             &filter.contributing_artist_ids,
             true,
@@ -2956,46 +2956,50 @@ fn append_item_value_predicates(
     }
     if !filter.exclude_artist_ids.is_empty() {
         push_referenced_item(
-            qb,
+            sink,
             &[ItemValueType::Artist, ItemValueType::AlbumArtist],
             &filter.exclude_artist_ids,
             true,
         );
     }
     if !filter.album_ids.is_empty() {
-        qb.push(r#" AND bi."ParentId" IS NOT NULL AND "#);
-        push_in_list(qb, r#"bi."ParentId""#, &to_guid_strings(&filter.album_ids));
+        sink.push(r#" AND bi."ParentId" IS NOT NULL AND "#);
+        push_string_in_list(
+            sink,
+            r#"bi."ParentId""#,
+            &to_guid_strings(&filter.album_ids),
+        );
     }
     if !tags.is_empty() {
         let cleans: Vec<String> = tags.iter().map(|t| get_clean_value(t)).collect();
-        push_item_value_exists(qb, &[ItemValueType::Tags], &cleans, true);
+        push_item_value_exists(sink, &[ItemValueType::Tags], &cleans, true);
     }
     if !exclude_tags.is_empty() {
         let cleans: Vec<String> = exclude_tags.iter().map(|t| get_clean_value(t)).collect();
-        push_item_value_exists(qb, &[ItemValueType::Tags], &cleans, false);
+        push_item_value_exists(sink, &[ItemValueType::Tags], &cleans, false);
     }
 }
 
 /// Appends an `EXISTS`/`NOT EXISTS` over the item's `ItemValues` of the given
 /// discriminant types whose `CleanValue` is in `clean_values`.
-fn push_item_value_exists(
-    qb: &mut QueryBuilder<Sqlite>,
+fn push_item_value_exists<S: QuerySink>(
+    sink: &mut S,
     types: &[ItemValueType],
     clean_values: &[String],
     want: bool,
 ) {
-    qb.push(if want {
+    sink.push(if want {
         " AND EXISTS "
     } else {
         " AND NOT EXISTS "
     });
-    qb.push(
+    sink.push(
         r#"(SELECT 1 FROM "ItemValuesMap" ivm JOIN "ItemValues" iv ON iv."ItemValueId" = ivm."ItemValueId" WHERE ivm."ItemId" = bi."Id" AND "#,
     );
-    push_in_list(qb, r#"iv."Type""#, &item_value_type_ints(types));
-    qb.push(" AND ");
-    push_in_list(qb, r#"iv."CleanValue""#, clean_values);
-    qb.push(")");
+    push_i64_in_list(sink, r#"iv."Type""#, &item_value_type_ints(types));
+    sink.push(" AND ");
+    push_string_in_list(sink, r#"iv."CleanValue""#, clean_values);
+    sink.push(")");
 }
 
 /// Appends a "referenced item" predicate: keep items whose `ItemValues` (of the
@@ -3003,24 +3007,24 @@ fn push_item_value_exists(
 ///
 /// Port of C# `WhereReferencedItem` — the by-id form resolves the referenced
 /// items' `CleanName` via a sub-select rather than binding the names directly.
-fn push_referenced_item(
-    qb: &mut QueryBuilder<Sqlite>,
+fn push_referenced_item<S: QuerySink>(
+    sink: &mut S,
     types: &[ItemValueType],
     ids: &[Uuid],
     exclude: bool,
 ) {
-    qb.push(if exclude {
+    sink.push(if exclude {
         " AND NOT EXISTS "
     } else {
         " AND EXISTS "
     });
-    qb.push(
+    sink.push(
         r#"(SELECT 1 FROM "ItemValuesMap" ivm JOIN "ItemValues" iv ON iv."ItemValueId" = ivm."ItemValueId" WHERE ivm."ItemId" = bi."Id" AND "#,
     );
-    push_in_list(qb, r#"iv."Type""#, &item_value_type_ints(types));
-    qb.push(r#" AND iv."CleanValue" IN (SELECT ref."CleanName" FROM "BaseItems" ref WHERE "#);
-    push_in_list(qb, r#"ref."Id""#, &to_guid_strings(ids));
-    qb.push("))");
+    push_i64_in_list(sink, r#"iv."Type""#, &item_value_type_ints(types));
+    sink.push(r#" AND iv."CleanValue" IN (SELECT ref."CleanName" FROM "BaseItems" ref WHERE "#);
+    push_string_in_list(sink, r#"ref."Id""#, &to_guid_strings(ids));
+    sink.push("))");
 }
 
 /// Appends the `IsDead*` by-name predicate: the by-name item's `Name` no longer
