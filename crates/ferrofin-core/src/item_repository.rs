@@ -19,11 +19,14 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::base_items::{BaseItemEntity, BaseItemImageInfoEntity};
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::{ItemValueType, PermissionKind, PreferenceKind};
+use ferrofin_db::executor::DbExec;
 use ferrofin_db::row_cache::LibrarySet;
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
+use ferrofin_db::transfer::Value;
 use ferrofin_model::data::{BaseItemKind, CollectionType};
 use ferrofin_model::dto::ItemCounts;
 use ferrofin_model::entities::ImageType;
@@ -5255,26 +5258,36 @@ pub(crate) async fn select_item_rows(
     column: &str,
     ids: &[Uuid],
 ) -> Result<Vec<BaseItemEntity>, ServiceError> {
-    let mut conn = db.pool().acquire().await.map_err(db_err)?;
+    let mut conn = db
+        .acquire()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     select_item_rows_on(&mut conn, column, ids).await
 }
 
 /// [`select_item_rows`] on a given connection — inside a transaction, the
 /// owned-video copy reads what it is about to write.
 pub(crate) async fn select_item_rows_on(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     column: &str,
     ids: &[Uuid],
 ) -> Result<Vec<BaseItemEntity>, ServiceError> {
     let mut rows = Vec::new();
     for chunk in ferrofin_db::padded_in_chunks(ids) {
         let marks = ferrofin_db::numbered_placeholders(1..=chunk.len());
-        let sql = format!(r#"SELECT * FROM "BaseItems" WHERE {column} IN ({marks})"#);
-        let mut query = sqlx::query_as::<_, BaseItemEntity>(sqlx::AssertSqlSafe(sql));
+        let mut sql = Sql::new(format!(
+            r#"SELECT * FROM "BaseItems" WHERE {column} IN ({marks})"#
+        ));
         for id in chunk {
-            query = query.bind(guid_to_db(*id));
+            sql.bind(Value::Text(guid_to_db(*id)));
         }
-        rows.extend(query.fetch_all(&mut *conn).await.map_err(db_err)?);
+        rows.extend(
+            conn.fetch_all(&sql)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?
+                .iter()
+                .map(BaseItemEntity::from_db_row),
+        );
     }
     Ok(rows)
 }
