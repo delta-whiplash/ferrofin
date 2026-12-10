@@ -1822,17 +1822,17 @@ pub(crate) fn push_search_term(qb: &mut QueryBuilder<Sqlite>, term: &str) {
 /// The three letter-range filters run on the substituted BoxSet row in a
 /// recursive collapsed query (pinned ApplyGroupingFilter/ApplyNameFilters).
 /// A by-name list's outer query runs them too (`GetItemValues`).
-pub(crate) fn append_name_ranges(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+pub(crate) fn append_name_ranges<S: QuerySink>(sink: &mut S, filter: &InternalItemsQuery) {
     if let Some(prefix) = non_blank(filter.name_starts_with.as_ref()) {
-        push_name_starts_with(qb, prefix);
+        push_name_starts_with(sink, prefix);
     }
     if let Some(bound) = non_blank(filter.name_starts_with_or_greater.as_ref()) {
-        qb.push(r#" AND lower(bi."SortName") >= "#)
-            .push_bind(lower_invariant(bound));
+        sink.push(r#" AND lower(bi."SortName") >= "#)
+            .push_bind_owned(lower_invariant(bound));
     }
     if let Some(bound) = non_blank(filter.name_less_than.as_ref()) {
-        qb.push(r#" AND lower(bi."SortName") < "#)
-            .push_bind(lower_invariant(bound));
+        sink.push(r#" AND lower(bi."SortName") < "#)
+            .push_bind_owned(lower_invariant(bound));
     }
 }
 
@@ -1842,12 +1842,12 @@ pub(crate) fn append_name_ranges(qb: &mut QueryBuilder<Sqlite>, filter: &Interna
 /// model's `ToLowerInvariant`. `StartsWith` is literal, so `%` and `_` match
 /// only themselves. A browse and a by-name list (`GetItemValues`' outer
 /// query) both run it.
-pub(crate) fn push_name_starts_with(qb: &mut QueryBuilder<Sqlite>, prefix: &str) {
+pub(crate) fn push_name_starts_with<S: QuerySink>(sink: &mut S, prefix: &str) {
     let prefix = lower_invariant(prefix);
-    qb.push(r#" AND substr(lower(bi."SortName"), 1, length("#)
-        .push_bind(prefix.clone())
+    sink.push(r#" AND substr(lower(bi."SortName"), 1, length("#)
+        .push_bind_owned(prefix.clone())
         .push(")) = ")
-        .push_bind(prefix);
+        .push_bind_owned(prefix);
 }
 
 /// Keep substitution inside SQL: collapsing precedes sorting, counting and
