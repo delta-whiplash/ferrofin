@@ -858,7 +858,7 @@ fn append_min_parental_rating<S: QuerySink>(sink: &mut S, filter: &InternalItems
 /// sqlx's `QueryBuilder<Sqlite>` and Ferrofin's neutral [`Sql`].
 pub(crate) trait QuerySink {
     /// Appends SQL text.
-    fn push(&mut self, sql: impl AsRef<str>) -> &mut Self;
+    fn push(&mut self, sql: impl std::fmt::Display) -> &mut Self;
     /// Appends a placeholder and binds an integer.
     fn push_bind_i64(&mut self, value: i64) -> &mut Self;
     /// Appends a placeholder and binds borrowed text.
@@ -868,8 +868,8 @@ pub(crate) trait QuerySink {
 }
 
 impl QuerySink for QueryBuilder<Sqlite> {
-    fn push(&mut self, sql: impl AsRef<str>) -> &mut Self {
-        QueryBuilder::push(self, sql.as_ref())
+    fn push(&mut self, sql: impl std::fmt::Display) -> &mut Self {
+        QueryBuilder::push(self, sql)
     }
     fn push_bind_i64(&mut self, value: i64) -> &mut Self {
         self.push_bind(value)
@@ -883,8 +883,8 @@ impl QuerySink for QueryBuilder<Sqlite> {
 }
 
 impl QuerySink for Sql {
-    fn push(&mut self, sql: impl AsRef<str>) -> &mut Self {
-        Sql::push(self, sql)
+    fn push(&mut self, sql: impl std::fmt::Display) -> &mut Self {
+        Sql::push(self, sql.to_string())
     }
     fn push_bind_i64(&mut self, value: i64) -> &mut Self {
         self.push("?");
@@ -1674,29 +1674,24 @@ fn append_type_filters<S: QuerySink>(sink: &mut S, filter: &InternalItemsQuery) 
 /// (`StartDate <= now && EndDate >= now`), `false` what is not
 /// (`StartDate > now || EndDate < now`, the negation jellyfin/jellyfin#17588
 /// fixed in v12.0-rc5). `now` is already in the stored date format.
-pub(crate) fn push_is_airing(
-    qb: &mut QueryBuilder<Sqlite>,
-    alias: &str,
-    is_airing: bool,
-    now: &str,
-) {
+pub(crate) fn push_is_airing<S: QuerySink>(sink: &mut S, alias: &str, is_airing: bool, now: &str) {
     if is_airing {
-        qb.push(format_args!(r#" AND {alias}."StartDate" <= "#))
-            .push_bind(now.to_owned())
+        sink.push(format_args!(r#" AND {alias}."StartDate" <= "#))
+            .push_bind_owned(now.to_owned())
             .push(format_args!(r#" AND {alias}."EndDate" >= "#))
-            .push_bind(now.to_owned());
+            .push_bind_owned(now.to_owned());
     } else {
-        qb.push(format_args!(r#" AND ({alias}."StartDate" > "#))
-            .push_bind(now.to_owned())
+        sink.push(format_args!(r#" AND ({alias}."StartDate" > "#))
+            .push_bind_owned(now.to_owned())
             .push(format_args!(r#" OR {alias}."EndDate" < "#))
-            .push_bind(now.to_owned())
+            .push_bind_owned(now.to_owned())
             .push(")");
     }
 }
 
 /// Appends the date-range predicates, including the `HasAired` sugar that maps to
 /// an end-date bound relative to now.
-fn append_date_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+fn append_date_predicates<S: QuerySink>(sink: &mut S, filter: &InternalItemsQuery) {
     let now = chrono::Utc::now();
     let mut min_end = filter.min_end_date;
     let mut max_end = filter.max_end_date;
@@ -1706,32 +1701,32 @@ fn append_date_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQ
         None => {}
     }
     if let Some(d) = min_end {
-        qb.push(r#" AND bi."EndDate" >= "#)
-            .push_bind(datetime_to_db(d));
+        sink.push(r#" AND bi."EndDate" >= "#)
+            .push_bind_owned(datetime_to_db(d));
     }
     if let Some(d) = max_end {
-        qb.push(r#" AND bi."EndDate" <= "#)
-            .push_bind(datetime_to_db(d));
+        sink.push(r#" AND bi."EndDate" <= "#)
+            .push_bind_owned(datetime_to_db(d));
     }
     if let Some(d) = filter.min_start_date {
-        qb.push(r#" AND bi."StartDate" >= "#)
-            .push_bind(datetime_to_db(d));
+        sink.push(r#" AND bi."StartDate" >= "#)
+            .push_bind_owned(datetime_to_db(d));
     }
     if let Some(d) = filter.max_start_date {
-        qb.push(r#" AND bi."StartDate" <= "#)
-            .push_bind(datetime_to_db(d));
+        sink.push(r#" AND bi."StartDate" <= "#)
+            .push_bind_owned(datetime_to_db(d));
     }
     if let Some(d) = filter.min_premiere_date {
-        qb.push(r#" AND bi."PremiereDate" >= "#)
-            .push_bind(datetime_to_db(d));
+        sink.push(r#" AND bi."PremiereDate" >= "#)
+            .push_bind_owned(datetime_to_db(d));
     }
     if let Some(d) = filter.max_premiere_date {
-        qb.push(r#" AND bi."PremiereDate" <= "#)
-            .push_bind(datetime_to_db(d));
+        sink.push(r#" AND bi."PremiereDate" <= "#)
+            .push_bind_owned(datetime_to_db(d));
     }
     if let Some(d) = filter.min_date_created {
-        qb.push(r#" AND bi."DateCreated" >= "#)
-            .push_bind(datetime_to_db(d));
+        sink.push(r#" AND bi."DateCreated" >= "#)
+            .push_bind_owned(datetime_to_db(d));
     }
     // Two independent bounds, as upstream's two `Where` clauses: a request
     // carrying both is held to each.
@@ -1742,19 +1737,19 @@ fn append_date_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQ
     .into_iter()
     .flatten()
     {
-        qb.push(r#" AND (bi."DateLastSaved" IS NOT NULL AND bi."DateLastSaved" >= "#)
-            .push_bind(datetime_to_db(d))
+        sink.push(r#" AND (bi."DateLastSaved" IS NOT NULL AND bi."DateLastSaved" >= "#)
+            .push_bind_owned(datetime_to_db(d))
             .push(")");
     }
     if let Some(is_airing) = filter.is_airing {
-        push_is_airing(qb, "bi", is_airing, &datetime_to_db(now));
+        push_is_airing(sink, "bi", is_airing, &datetime_to_db(now));
     }
     if filter.is_unaired == Some(true) {
-        qb.push(r#" AND bi."PremiereDate" >= "#)
-            .push_bind(datetime_to_db(now));
+        sink.push(r#" AND bi."PremiereDate" >= "#)
+            .push_bind_owned(datetime_to_db(now));
     } else if filter.is_unaired == Some(false) {
-        qb.push(r#" AND bi."PremiereDate" < "#)
-            .push_bind(datetime_to_db(now));
+        sink.push(r#" AND bi."PremiereDate" < "#)
+            .push_bind_owned(datetime_to_db(now));
     }
 }
 
