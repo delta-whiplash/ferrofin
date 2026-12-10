@@ -514,17 +514,28 @@ fn push_group_tail(qb: &mut QueryBuilder<Sqlite>) {
 /// caller's `order_by` and `start_index` play no part, as upstream.
 #[must_use]
 pub(crate) fn build_latest_tv_series_query(filter: &InternalItemsQuery) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("");
+    build_latest_tv_series_query_into(&mut qb, filter);
+    qb
+}
+
+/// [`build_latest_tv_series_query`] into any [`QuerySink`].
+pub(crate) fn build_latest_tv_series_query_into<S: QuerySink>(
+    sink: &mut S,
+    filter: &InternalItemsQuery,
+) {
+    sink.push(
         r#"SELECT bi."SeriesName" AS "SeriesName", MAX(bi."DateCreated") AS "MaxDate"
            FROM "BaseItems" AS bi WHERE bi."Id" <> "#,
     );
-    qb.push_bind(PLACEHOLDER_ID);
-    append_predicates(&mut qb, filter);
-    qb.push(r#" AND bi."SeriesName" IS NOT NULL GROUP BY bi."SeriesName" ORDER BY "MaxDate" DESC"#);
+    sink.push_bind_str(PLACEHOLDER_ID);
+    append_predicates(sink, filter);
+    sink.push(
+        r#" AND bi."SeriesName" IS NOT NULL GROUP BY bi."SeriesName" ORDER BY "MaxDate" DESC"#,
+    );
     if let Some(limit) = filter.limit {
-        qb.push(" LIMIT ").push_bind(i64::from(limit).max(0));
+        sink.push(" LIMIT ").push_bind_i64(i64::from(limit).max(0));
     }
-    qb
 }
 
 /// v12's movies "latest" (`GetLatestMovieItems`,
