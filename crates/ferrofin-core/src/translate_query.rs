@@ -2465,9 +2465,9 @@ fn push_played_groups(qb: &mut QueryBuilder<Sqlite>, user_id: &str) {
 /// The test `playedGroupIds` puts on each version `v` of v12
 /// `BuildLeafIsPlayedFilter`: the user has a played row on the version or on
 /// its primary.
-fn push_version_group_played(qb: &mut QueryBuilder<Sqlite>, user_id: &str) {
-    qb.push(r#"EXISTS (SELECT 1 FROM "UserData" ud WHERE ud."UserId" = "#)
-        .push_bind(user_id.to_owned())
+fn push_version_group_played<S: QuerySink>(sink: &mut S, user_id: &str) {
+    sink.push(r#"EXISTS (SELECT 1 FROM "UserData" ud WHERE ud."UserId" = "#)
+        .push_bind_owned(user_id.to_owned())
         .push(r#" AND ud."Played" = 1 AND (ud."ItemId" = v."Id" OR ud."ItemId" = v."PrimaryVersionId"))"#);
 }
 
