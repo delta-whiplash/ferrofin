@@ -1054,24 +1054,47 @@ pub(crate) async fn playlist_ownership(
     playlist: Uuid,
 ) -> Result<Option<ferrofin_traits::persistence::PlaylistOwnership>, ServiceError> {
     let playlist_db = guid_to_db(playlist);
-    let owner: Option<Option<String>> = sqlx::query_scalar(
-        r#"SELECT "OwnerUserId" FROM "FerrofinPlaylists" WHERE "PlaylistId" = ?1"#,
-    )
-    .bind(&playlist_db)
-    .fetch_optional(db.pool())
-    .await
-    .map_err(db_err)?;
+    let mut connection = db
+        .acquire()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut owner_sql =
+        Sql::new(r#"SELECT "OwnerUserId" FROM "FerrofinPlaylists" WHERE "PlaylistId" = ?1"#);
+    owner_sql.bind(DbValue::Text(playlist_db.clone()));
+    let owner: Option<Option<String>> = connection
+        .fetch_all(&owner_sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .first()
+        .map(|row| row.text("OwnerUserId").map(str::to_owned));
     let Some(owner) = owner else {
         return Ok(None);
     };
-    let shares: Vec<(String, bool)> = sqlx::query_as(
+    // PostgreSQL has no rowid: the user id is the stable order (the share's
+    // own key part).
+    let order = match connection.dialect() {
+        ferrofin_db::backend::DbDialect::Sqlite => "rowid",
+        ferrofin_db::backend::DbDialect::Postgres => r#""UserId""#,
+    };
+    let mut shares_sql = Sql::new(format!(
         r#"SELECT "UserId", "CanEdit" FROM "FerrofinPlaylistShares"
-           WHERE "PlaylistId" = ?1 ORDER BY rowid"#,
-    )
-    .bind(&playlist_db)
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)?;
+           WHERE "PlaylistId" = ?1 ORDER BY {order}"#
+    ));
+    shares_sql.bind(DbValue::Text(playlist_db.clone()));
+    #[allow(clippy::needless_collect)] // the connection is released before the mapping
+    let shares: Vec<(String, bool)> = connection
+        .fetch_all(&shares_sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .iter()
+        .map(|row| {
+            (
+                row.text("UserId").unwrap_or_default().to_owned(),
+                row.integer("CanEdit").is_some_and(|value| value != 0),
+            )
+        })
+        .collect();
+    drop(connection);
     Ok(Some(ferrofin_traits::persistence::PlaylistOwnership {
         owner: owner
             .as_deref()
