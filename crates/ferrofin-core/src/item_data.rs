@@ -808,18 +808,41 @@ pub(crate) async fn playlists_owned_by(
     user: Uuid,
 ) -> Result<Vec<Uuid>, ServiceError> {
     let [playlist_type, _] = container_type_names();
-    let rows: Vec<(String, bool, Option<String>)> = sqlx::query_as(
+    let mut connection = db
+        .acquire()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut sql = Sql::new(
         r#"SELECT bi."Id", p."PlaylistId" IS NOT NULL,
                   CASE WHEN p."PlaylistId" IS NULL THEN bi."Data" END
            FROM "BaseItems" bi
            LEFT JOIN "FerrofinPlaylists" p ON p."PlaylistId" = bi."Id"
            WHERE bi."Type" = ?1 AND (p."OwnerUserId" = ?2 OR p."PlaylistId" IS NULL)"#,
-    )
-    .bind(playlist_type)
-    .bind(guid_to_db(user))
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)?;
+    );
+    sql.bind(DbValue::Text(playlist_type.to_owned()));
+    sql.bind(DbValue::Text(guid_to_db(user)));
+    // Two columns have no alias, so read by position.
+    #[allow(clippy::needless_collect)] // the connection is released before the filter
+    let rows: Vec<(String, bool, Option<String>)> = connection
+        .fetch_all(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .iter()
+        .map(|row| {
+            (
+                match row.at(0) {
+                    Some(DbValue::Text(v)) => v.clone(),
+                    _ => String::new(),
+                },
+                matches!(row.at(1), Some(DbValue::Integer(v)) if *v != 0),
+                match row.at(2) {
+                    Some(DbValue::Text(v)) => Some(v.clone()),
+                    _ => None,
+                },
+            )
+        })
+        .collect();
+    drop(connection);
     Ok(rows
         .into_iter()
         .filter(|(_, imported, data)| {
