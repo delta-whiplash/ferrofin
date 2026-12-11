@@ -19,11 +19,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ferrofin_db::Database;
-use ferrofin_db::dialect::Sql;
+use ferrofin_db::backend::DbDialect;
+use ferrofin_db::dialect::{Sql, json_array_each, nocase};
 use ferrofin_db::entities::base_items::{BaseItemEntity, BaseItemImageInfoEntity};
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::{ItemValueType, PermissionKind, PreferenceKind};
-use ferrofin_db::executor::DbExec;
+use ferrofin_db::executor::{DbExec, DbRow};
 use ferrofin_db::row_cache::LibrarySet;
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
 use ferrofin_db::transfer::Value;
@@ -49,13 +50,71 @@ use crate::item_type_lookup::stored_type_name;
 use crate::item_visibility::ItemVisibility;
 use crate::kinds::is_video;
 use crate::translate_query::{
-    PLACEHOLDER_ID, QueryShape, append_name_ranges, append_predicates,
+    PLACEHOLDER_ID, QueryShape, QuerySink, append_name_ranges, append_predicates,
     build_latest_music_albums_query, build_query, media_type_name, non_blank, push_in_list,
     to_guid_strings,
 };
 use crate::user_entity_ext::{cached_guid_preference, cached_permission, live_tv_enabled_for};
 use crate::virtual_paths::VirtualPathExpander;
-use sqlx::{FromRow, QueryBuilder, Row, Sqlite};
+#[cfg(test)]
+use sqlx::Row;
+use sqlx::{QueryBuilder, Sqlite};
+
+/// The neutral executor's error as the trait-level service error.
+///
+/// `ferrofin_db::DbError` carries a `sqlx::Error`, and [`ServiceError`]
+/// converts from it, so a database failure keeps its source chain; the
+/// executor's own variants (an untyped NULL bind, an unmapped PostgreSQL
+/// type) arrive as their message.
+fn exec_err(error: ferrofin_db::executor::ExecError) -> ServiceError {
+    ServiceError::Db(error.into())
+}
+
+/// A stored boolean column used as a SQL condition: SQLite takes the stored
+/// integer's truthiness, PostgreSQL's columns are `bigint` and need the
+/// comparison spelled out.
+fn bool_condition(column: &str, dialect: DbDialect) -> String {
+    match dialect {
+        DbDialect::Sqlite => column.to_owned(),
+        DbDialect::Postgres => format!("{column} <> 0"),
+    }
+}
+
+/// The stored `BaseItems` datetime columns, as [`BaseItemEntity`] names them.
+const BASE_ITEM_DATE_COLUMNS: &[&str] = &[
+    "DateCreated",
+    "DateLastMediaAdded",
+    "DateLastRefreshed",
+    "DateLastSaved",
+    "DateModified",
+    "EndDate",
+    "PremiereDate",
+    "StartDate",
+];
+
+/// One `BaseItems` row from the neutral row model, refusing one whose stored
+/// datetime text does not parse.
+///
+/// [`BaseItemEntity::from_db_row`] reads an unparsable date as absent, which is
+/// right for a row that never had one but hides a corrupt row: callers of the
+/// reads that return items treat an error as "this row cannot be read" and
+/// isolate it (the library scan does), which sqlx's strict `FromRow` decode
+/// produced before the neutral executor. This keeps that contract until the
+/// entity has a fallible hydration of its own.
+fn base_item_row(row: &DbRow) -> Result<BaseItemEntity, ServiceError> {
+    for column in BASE_ITEM_DATE_COLUMNS {
+        if let Some(text) = row.text(column)
+            && ferrofin_db::store::datetime_from_db(text).is_none()
+        {
+            return Err(ServiceError::Db(ferrofin_db::DbError::from(
+                sqlx::Error::Decode(
+                    format!("column `{column}` is not a stored datetime: {text:?}").into(),
+                ),
+            )));
+        }
+    }
+    Ok(BaseItemEntity::from_db_row(row))
+}
 
 #[derive(sqlx::FromRow)]
 struct FolderChildRow {
@@ -374,11 +433,19 @@ pub(crate) async fn resolve_descendant_query(
 /// the test `SetTopParentIdsOrAncestors` makes before it scopes a box set or
 /// playlist by its descendant set.
 pub(crate) async fn has_linked_children(db: &Database, parent: Uuid) -> Result<bool, ServiceError> {
-    sqlx::query_scalar(r#"SELECT EXISTS (SELECT 1 FROM "LinkedChildren" WHERE "ParentId" = ?1)"#)
-        .bind(guid_to_db(parent))
-        .fetch_one(db.pool())
+    let mut conn = db.acquire().await.map_err(exec_err)?;
+    let mut sql = Sql::new(
+        r#"SELECT EXISTS (SELECT 1 FROM "LinkedChildren" WHERE "ParentId" = ?1) AS "Exists""#,
+    );
+    sql.bind(Value::Text(guid_to_db(parent)));
+    let exists = conn
+        .fetch_all(&sql)
         .await
-        .map_err(db_err)
+        .map_err(exec_err)?
+        .first()
+        .and_then(|row| row.integer("Exists"))
+        .is_some_and(|exists| exists != 0);
+    Ok(exists)
 }
 
 /// One batched frontier query; all link kinds qualify, and only actual folders
@@ -387,8 +454,12 @@ async fn discover_linked_roots(
     db: &Database,
     frontier: &[Uuid],
 ) -> Result<Vec<(String, bool)>, ServiceError> {
-    sqlx::query_as(
-        r#"WITH frontier("Id") AS (SELECT value FROM json_each(?1)),
+    let mut conn = db.acquire().await.map_err(exec_err)?;
+    let dialect = conn.dialect();
+    let mut sql = Sql::new(r#"WITH frontier("Id") AS (SELECT value FROM "#);
+    sql.push(json_array_each("?1", dialect));
+    sql.push(format!(
+        r#"),
         closure_direct("Id") AS (
             SELECT a."ItemId" FROM "AncestorIds" a
             JOIN frontier f ON f."Id" = a."ParentItemId"
@@ -401,47 +472,57 @@ async fn discover_linked_roots(
             SELECT child."Id", 1 FROM "LinkedChildren" link
             JOIN frontier f ON f."Id" = link."ParentId"
             JOIN "BaseItems" child ON child."Id" = link."ChildId"
-            WHERE child."IsFolder"
+            WHERE {}
             UNION ALL
             SELECT owner."Id", 0 FROM "LinkedChildren" link
             JOIN closure_descendants d ON d."Id" = link."ParentId"
             JOIN "BaseItems" owner ON owner."Id" = link."ParentId"
-            WHERE owner."IsFolder"
+            WHERE {}
         ) SELECT "Id", MAX("LinkedFolder") FROM candidates GROUP BY "Id""#,
-    )
-    .bind(serde_json::json!(to_guid_strings(frontier)).to_string())
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)
+        bool_condition(r#"child."IsFolder""#, dialect),
+        bool_condition(r#"owner."IsFolder""#, dialect),
+    ));
+    sql.bind(Value::Text(
+        serde_json::json!(to_guid_strings(frontier)).to_string(),
+    ));
+    let rows = conn.fetch_all(&sql).await.map_err(exec_err)?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| {
+            let id = match row.at(0)? {
+                Value::Text(id) => id.clone(),
+                _ => return None,
+            };
+            let linked = match row.at(1)? {
+                Value::Integer(linked) => *linked != 0,
+                _ => return None,
+            };
+            Some((id, linked))
+        })
+        .collect())
 }
 
 /// The columns [`FerrofinItemRepository::top_parent_ids_for_query`] reads to
 /// resolve one view.
-#[derive(Clone, sqlx::FromRow)]
+#[derive(Clone)]
 struct ViewRow {
     /// The stored CLR type name.
-    #[sqlx(rename = "Type")]
     type_name: String,
     /// The relational parent, the third arm's pointer.
-    #[sqlx(rename = "ParentId")]
     parent_id: Option<String>,
     /// The view's path, which identifies a Live TV view written without a
     /// `Data` blob: as stored, or expanded in a row built from one the caller
     /// read ([`FerrofinItemRepository::view_row_of`]).
-    #[sqlx(rename = "Path")]
     path: Option<String>,
     /// The serialized blob carrying `ViewType` and `DisplayParentId`.
-    #[sqlx(rename = "Data")]
     data: Option<String>,
     /// Where `GetTopParent` lands for a followed pointer.
-    #[sqlx(rename = "TopParentId")]
     top_parent_id: Option<String>,
     /// Persisted link presence, independent of a stale serialized Data array.
     /// A row built from one the caller read ([`FerrofinItemRepository::view_row_of`])
     /// looks it up only for a recursive browse of a box set or a playlist, the
     /// one browse that reads it ([`FerrofinItemRepository::linked_container_scope`]),
     /// and says `false` otherwise, as a library-set row does ([`view_row`]).
-    #[sqlx(rename = "_HasLinkedChildren")]
     has_linked_children: bool,
 }
 
@@ -953,14 +1034,27 @@ impl FerrofinItemRepository {
             || filter.has_tvdb_id.is_some()
         {
             let ids = folder_row_ids_json(&rows)?;
-            let providers: Vec<(String, String, String)> = sqlx::query_as(
+            let mut conn = self.db.acquire().await.map_err(exec_err)?;
+            let mut sql = Sql::new(
                 r#"SELECT "ItemId", "ProviderId", "ProviderValue" FROM "BaseItemProviders"
-                   WHERE "ItemId" IN (SELECT value FROM json_each(?1))"#,
-            )
-            .bind(ids)
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)?;
+                   WHERE "ItemId" IN (SELECT value FROM "#,
+            );
+            sql.push(json_array_each("?1", conn.dialect()));
+            sql.push(")");
+            sql.bind(Value::Text(ids));
+            let providers: Vec<(String, String, String)> = conn
+                .fetch_all(&sql)
+                .await
+                .map_err(exec_err)?
+                .iter()
+                .filter_map(|row| {
+                    Some((
+                        row.text("ItemId")?.to_owned(),
+                        row.text("ProviderId")?.to_owned(),
+                        row.text("ProviderValue")?.to_owned(),
+                    ))
+                })
+                .collect();
             let mut present: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
             for (id, provider, value) in providers {
                 if !value.is_empty() {
@@ -989,17 +1083,33 @@ impl FerrofinItemRepository {
         }
         if !filter.image_types.is_empty() {
             let ids = folder_row_ids_json(&rows)?;
-            let image_types: Vec<(String, i32)> = sqlx::query_as(
+            let mut conn = self.db.acquire().await.map_err(exec_err)?;
+            let mut sql = Sql::new(
                 r#"SELECT "ItemId", "ImageType" FROM "BaseItemImageInfos"
-                   WHERE "ImageType" <> 10 AND "ItemId" IN (SELECT value FROM json_each(?1))
+                   WHERE "ImageType" <> 10 AND "ItemId" IN (SELECT value FROM "#,
+            );
+            sql.push(json_array_each("?1", conn.dialect()));
+            sql.push(
+                r#")
                    UNION ALL SELECT "ItemId", 10 FROM "Chapters"
                    WHERE "ChapterIndex" = 0 AND "ImagePath" IS NOT NULL AND "ImagePath" <> ''
-                     AND "ItemId" IN (SELECT value FROM json_each(?1))"#,
-            )
-            .bind(ids)
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)?;
+                     AND "ItemId" IN (SELECT value FROM "#,
+            );
+            sql.push(json_array_each("?1", conn.dialect()));
+            sql.push(")");
+            sql.bind(Value::Text(ids));
+            let image_types: Vec<(String, i32)> = conn
+                .fetch_all(&sql)
+                .await
+                .map_err(exec_err)?
+                .iter()
+                .filter_map(|row| {
+                    Some((
+                        row.text("ItemId")?.to_owned(),
+                        i32::try_from(row.integer("ImageType")?).ok()?,
+                    ))
+                })
+                .collect();
             let mut present: HashMap<String, std::collections::HashSet<i32>> = HashMap::new();
             for (id, kind) in image_types {
                 present.entry(id).or_default().insert(kind);
@@ -1182,15 +1292,28 @@ impl FerrofinItemRepository {
     }
 
     async fn query_view_row(db: &Database, id: Uuid) -> Result<Option<ViewRow>, ServiceError> {
-        sqlx::query_as(
+        let mut conn = db.acquire().await.map_err(exec_err)?;
+        let mut sql = Sql::new(
             r#"SELECT "Type", "ParentId", "Path", "Data", "TopParentId",
             EXISTS (SELECT 1 FROM "LinkedChildren" WHERE "ParentId" = ?1) AS "_HasLinkedChildren"
             FROM "BaseItems" WHERE "Id" = ?1"#,
-        )
-        .bind(guid_to_db(id))
-        .fetch_optional(db.pool())
-        .await
-        .map_err(db_err)
+        );
+        sql.bind(Value::Text(guid_to_db(id)));
+        Ok(conn
+            .fetch_all(&sql)
+            .await
+            .map_err(exec_err)?
+            .first()
+            .map(|row| ViewRow {
+                type_name: row.text("Type").unwrap_or_default().to_owned(),
+                parent_id: row.text("ParentId").map(str::to_owned),
+                path: row.text("Path").map(str::to_owned),
+                data: row.text("Data").map(str::to_owned),
+                top_parent_id: row.text("TopParentId").map(str::to_owned),
+                has_linked_children: row
+                    .integer("_HasLinkedChildren")
+                    .is_some_and(|linked| linked != 0),
+            }))
     }
 
     async fn query_parent_row(
@@ -1784,13 +1907,17 @@ impl FerrofinItemRepository {
     /// library, which upstream treats as matching any view. A mixed library
     /// (`mixed.collection`) is untyped, as upstream parses it.
     async fn collection_type_of(db: &Database, id: Uuid) -> Result<Option<String>, ServiceError> {
-        let data: Option<Option<String>> = match cached_view_row(db, id) {
-            Some(row) => Some(row.data),
-            None => sqlx::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
-                .bind(guid_to_db(id))
-                .fetch_optional(db.pool())
+        let data: Option<Option<String>> = if let Some(row) = cached_view_row(db, id) {
+            Some(row.data)
+        } else {
+            let mut conn = db.acquire().await.map_err(exec_err)?;
+            let mut sql = Sql::new(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#);
+            sql.bind(Value::Text(guid_to_db(id)));
+            conn.fetch_all(&sql)
                 .await
-                .map_err(db_err)?,
+                .map_err(exec_err)?
+                .first()
+                .map(|row| row.text("Data").map(str::to_owned))
         };
         Ok(crate::item_data::stored_collection_type(
             data.flatten().as_deref(),
@@ -1887,17 +2014,19 @@ impl FerrofinItemRepository {
     /// ([`Self::mapped`]): [`ItemRepository::retrieve_items`] and the
     /// adjacency window ([`Self::rows_in_order`]) read them.
     async fn stored_rows(&self, ids: &[Uuid]) -> Result<Vec<BaseItemEntity>, ServiceError> {
+        let mut conn = self.db.acquire().await.map_err(exec_err)?;
         let mut rows = Vec::new();
         for chunk in ferrofin_db::padded_in_chunks(ids) {
-            let sql = format!(
+            let mut sql = Sql::new(format!(
                 r#"SELECT * FROM "BaseItems" WHERE "Id" IN ({})"#,
                 placeholders(chunk.len())
-            );
-            let mut query = sqlx::query_as::<_, BaseItemEntity>(sqlx::AssertSqlSafe(sql.as_str()));
+            ));
             for id in chunk {
-                query = query.bind(guid_to_db(*id));
+                sql.bind(Value::Text(guid_to_db(*id)));
             }
-            rows.extend(query.fetch_all(self.db.pool()).await.map_err(db_err)?);
+            for row in conn.fetch_all(&sql).await.map_err(exec_err)? {
+                rows.push(base_item_row(&row)?);
+            }
         }
         Ok(rows)
     }
@@ -2013,11 +2142,19 @@ impl FerrofinItemRepository {
         with_item_types: &[&str],
         exclude_item_types: &[&str],
     ) -> Result<Vec<String>, ServiceError> {
-        item_value_names_statement(types, with_item_types, exclude_item_types)
-            .build_query_scalar::<String>()
-            .fetch_all(self.db.pool())
+        let mut conn = self.db.acquire().await.map_err(exec_err)?;
+        let mut sql = Sql::new("");
+        push_item_value_names_statement(&mut sql, types, with_item_types, exclude_item_types);
+        Ok(conn
+            .fetch_all(&sql)
             .await
-            .map_err(db_err)
+            .map_err(exec_err)?
+            .iter()
+            .filter_map(|row| match row.at(0) {
+                Some(Value::Text(name)) => Some(name.clone()),
+                _ => None,
+            })
+            .collect())
     }
 
     /// Total for a by-name page that came back empty — `limit=0`, or an offset
@@ -2932,11 +3069,16 @@ pub(crate) async fn library_ids(db: &Database) -> Result<Vec<String>, ServiceErr
     let Some(collection_folder) = stored_type_name(BaseItemKind::CollectionFolder) else {
         return Ok(Vec::new());
     };
-    sqlx::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Type" = ?1"#)
-        .bind(collection_folder)
-        .fetch_all(db.pool())
+    let mut conn = db.acquire().await.map_err(exec_err)?;
+    let mut sql = Sql::new(r#"SELECT "Id" FROM "BaseItems" WHERE "Type" = ?1"#);
+    sql.bind(Value::Text(collection_folder.to_owned()));
+    Ok(conn
+        .fetch_all(&sql)
         .await
-        .map_err(db_err)
+        .map_err(exec_err)?
+        .iter()
+        .filter_map(|row| row.text("Id").map(str::to_owned))
+        .collect())
 }
 
 /// `row`'s [`ViewRow`], its linked children not looked up. A library-set row
@@ -3288,11 +3430,15 @@ pub(crate) async fn query_user(
     db: &Database,
     id: Uuid,
 ) -> Result<Option<UserEntity>, ServiceError> {
-    sqlx::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
-        .bind(guid_to_db(id))
-        .fetch_optional(db.pool())
+    let mut conn = db.acquire().await.map_err(exec_err)?;
+    let mut sql = Sql::new(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#);
+    sql.bind(Value::Text(guid_to_db(id)));
+    Ok(conn
+        .fetch_all(&sql)
         .await
-        .map_err(db_err)
+        .map_err(exec_err)?
+        .first()
+        .map(UserEntity::from_db_row))
 }
 
 /// Scopes a query that carries **no scope at all** to the libraries its
@@ -4071,14 +4217,17 @@ impl ItemRepository for FerrofinItemRepository {
         if id.is_nil() {
             return Err(ServiceError::invalid_input("item id can't be empty"));
         }
-        let row = sqlx::query_as::<_, BaseItemEntity>(
-            r#"SELECT * FROM "BaseItems" WHERE "Id" = ?1 AND "Id" <> ?2"#,
-        )
-        .bind(guid_to_db(id))
-        .bind(PLACEHOLDER_ID)
-        .fetch_optional(self.db.pool())
-        .await
-        .map_err(db_err)?;
+        let mut conn = self.db.acquire().await.map_err(exec_err)?;
+        let mut sql = Sql::new(r#"SELECT * FROM "BaseItems" WHERE "Id" = ?1 AND "Id" <> ?2"#);
+        sql.bind(Value::Text(guid_to_db(id)));
+        sql.bind(Value::Text(PLACEHOLDER_ID.to_owned()));
+        let row = conn
+            .fetch_all(&sql)
+            .await
+            .map_err(exec_err)?
+            .first()
+            .map(base_item_row)
+            .transpose()?;
         Ok(row.and_then(|row| self.mapped(row)))
     }
 
@@ -4087,13 +4236,16 @@ impl ItemRepository for FerrofinItemRepository {
     }
 
     async fn locked_item_ids(&self) -> Result<Vec<Uuid>, ServiceError> {
-        let rows: Vec<String> =
-            sqlx::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "IsLocked" = 1"#)
-                .fetch_all(self.db.pool())
-                .await
-                .map_err(db_err)?;
+        let mut conn = self.db.acquire().await.map_err(exec_err)?;
+        let rows = conn
+            .fetch_all(&Sql::new(
+                r#"SELECT "Id" FROM "BaseItems" WHERE "IsLocked" = 1"#,
+            ))
+            .await
+            .map_err(exec_err)?;
         Ok(rows
             .iter()
+            .filter_map(|row| row.text("Id"))
             .filter_map(|id| Uuid::parse_str(id).ok())
             .collect())
     }
@@ -4103,7 +4255,7 @@ impl ItemRepository for FerrofinItemRepository {
         item_id: Uuid,
     ) -> Result<Option<Vec<BaseItemEntity>>, ServiceError> {
         let db_id = guid_to_db(item_id);
-        let rows: Vec<BaseItemEntity> = sqlx::query_as(
+        let mut sql = Sql::new(
             r#"WITH RECURSIVE chain(id, depth) AS (
                  SELECT ?1, 0
                  UNION ALL
@@ -4118,13 +4270,21 @@ impl ItemRepository for FerrofinItemRepository {
                JOIN "BaseItems" bi ON bi."Id" = c.id
                WHERE c.depth > 0
                ORDER BY c.depth ASC"#,
-        )
-        .bind(&db_id)
-        .bind(PLACEHOLDER_ID)
-        .bind(MAX_ANCESTOR_DEPTH)
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
+        );
+        sql.bind(Value::Text(db_id));
+        sql.bind(Value::Text(PLACEHOLDER_ID.to_owned()));
+        sql.bind(Value::Integer(i64::from(MAX_ANCESTOR_DEPTH)));
+        // Scoped: the in-memory SQLite pool has one connection, and the
+        // missing-item probe below takes it again.
+        let rows: Vec<BaseItemEntity> = {
+            let mut conn = self.db.acquire().await.map_err(exec_err)?;
+            conn.fetch_all(&sql)
+                .await
+                .map_err(exec_err)?
+                .iter()
+                .map(base_item_row)
+                .collect::<Result<_, _>>()?
+        };
         if rows.is_empty() {
             let exists = self.retrieve_item(item_id).await?.is_some();
             return if exists {
@@ -4380,13 +4540,10 @@ impl ItemRepository for FerrofinItemRepository {
     }
 
     async fn item_exists(&self, id: Uuid) -> Result<bool, ServiceError> {
-        let exists: Option<i64> =
-            sqlx::query_scalar(r#"SELECT 1 FROM "BaseItems" WHERE "Id" = ?1"#)
-                .bind(guid_to_db(id))
-                .fetch_optional(self.db.pool())
-                .await
-                .map_err(db_err)?;
-        Ok(exists.is_some())
+        let mut conn = self.db.acquire().await.map_err(exec_err)?;
+        let mut sql = Sql::new(r#"SELECT 1 FROM "BaseItems" WHERE "Id" = ?1"#);
+        sql.bind(Value::Text(guid_to_db(id)));
+        Ok(!conn.fetch_all(&sql).await.map_err(exec_err)?.is_empty())
     }
 
     async fn get_extra_owner_ids_batch(
@@ -4405,14 +4562,18 @@ impl ItemRepository for FerrofinItemRepository {
         if primary_id.is_nil() {
             return Ok(Vec::new());
         }
-        let rows = sqlx::query_as::<_, BaseItemEntity>(
-            r#"SELECT * FROM "BaseItems" WHERE "PrimaryVersionId" = ?1 AND "Id" <> ?2"#,
-        )
-        .bind(guid_to_db(primary_id))
-        .bind(PLACEHOLDER_ID)
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
+        let mut conn = self.db.acquire().await.map_err(exec_err)?;
+        let mut sql =
+            Sql::new(r#"SELECT * FROM "BaseItems" WHERE "PrimaryVersionId" = ?1 AND "Id" <> ?2"#);
+        sql.bind(Value::Text(guid_to_db(primary_id)));
+        sql.bind(Value::Text(PLACEHOLDER_ID.to_owned()));
+        let rows: Vec<BaseItemEntity> = conn
+            .fetch_all(&sql)
+            .await
+            .map_err(exec_err)?
+            .iter()
+            .map(base_item_row)
+            .collect::<Result<_, _>>()?;
         Ok(self.mapped_rows(rows))
     }
 
@@ -4420,7 +4581,8 @@ impl ItemRepository for FerrofinItemRepository {
         // `IX_LinkedChildren_ParentId_ChildType` for the rows, a
         // `PrimaryVersionId` scan for the pointers (as
         // `get_items_by_primary_version`).
-        let ids: Vec<String> = sqlx::query_scalar(
+        let mut conn = self.db.acquire().await.map_err(exec_err)?;
+        let mut sql = Sql::new(
             r#"SELECT "ChildId" FROM "LinkedChildren" WHERE "ParentId" = ?1 AND "ChildType" = 3
                UNION
                SELECT b."Id" FROM "BaseItems" b
@@ -4429,14 +4591,15 @@ impl ItemRepository for FerrofinItemRepository {
                  AND NOT EXISTS (SELECT 1 FROM "LinkedChildren" l
                                  WHERE l."ParentId" = ?1 AND l."ChildId" = b."Id"
                                    AND l."ChildType" = 2)"#,
-        )
-        .bind(guid_to_db(primary_id))
-        .bind(PLACEHOLDER_ID)
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
-        Ok(ids
+        );
+        sql.bind(Value::Text(guid_to_db(primary_id)));
+        sql.bind(Value::Text(PLACEHOLDER_ID.to_owned()));
+        Ok(conn
+            .fetch_all(&sql)
+            .await
+            .map_err(exec_err)?
             .iter()
+            .filter_map(|row| row.text("ChildId"))
             .filter_map(|id| Uuid::parse_str(id).ok())
             .collect())
     }
@@ -4446,19 +4609,20 @@ impl ItemRepository for FerrofinItemRepository {
         primary_ids: &[Uuid],
     ) -> Result<HashMap<Uuid, Vec<BaseItemEntity>>, ServiceError> {
         let mut map: HashMap<Uuid, Vec<BaseItemEntity>> = HashMap::new();
+        let mut conn = self.db.acquire().await.map_err(exec_err)?;
         for chunk in ferrofin_db::padded_in_chunks(primary_ids) {
-            let sql = format!(
+            let mut sql = Sql::new(format!(
                 r#"SELECT * FROM "BaseItems"
                    WHERE "PrimaryVersionId" IN ({}) AND "Id" <> ?{}"#,
                 placeholders(chunk.len()),
                 chunk.len() + 1
-            );
-            let mut query = sqlx::query_as::<_, BaseItemEntity>(sqlx::AssertSqlSafe(sql));
+            ));
             for id in chunk {
-                query = query.bind(guid_to_db(*id));
+                sql.bind(Value::Text(guid_to_db(*id)));
             }
-            query = query.bind(PLACEHOLDER_ID);
-            for row in query.fetch_all(self.db.pool()).await.map_err(db_err)? {
+            sql.bind(Value::Text(PLACEHOLDER_ID.to_owned()));
+            for row in conn.fetch_all(&sql).await.map_err(exec_err)? {
+                let row = base_item_row(&row)?;
                 if let Some(primary) = row
                     .primary_version_id
                     .as_deref()
@@ -4490,17 +4654,32 @@ impl ItemRepository for FerrofinItemRepository {
         &self,
         provider_key: &str,
     ) -> Result<Vec<(Uuid, String)>, ServiceError> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
+        let mut conn = self.db.acquire().await.map_err(exec_err)?;
+        let dialect = conn.dialect();
+        let mut sql = Sql::new(
             r#"SELECT "ItemId", "ProviderValue" FROM "BaseItemProviders"
-               WHERE "ProviderId" = ?1 COLLATE NOCASE"#,
-        )
-        .bind(provider_key)
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
+               WHERE "#,
+        );
+        match dialect {
+            // The stored text as SQLite's NOCASE compares it: ASCII case
+            // ignored on both sides.
+            DbDialect::Sqlite => {
+                sql.push(r#""ProviderId" = ?1 COLLATE NOCASE"#);
+            }
+            DbDialect::Postgres => {
+                sql.push(nocase(r#""ProviderId""#, dialect));
+                sql.push(" = ");
+                sql.push(nocase("?1", dialect));
+            }
+        }
+        sql.bind(Value::Text(provider_key.to_owned()));
+        let rows = conn.fetch_all(&sql).await.map_err(exec_err)?;
         Ok(rows
-            .into_iter()
-            .filter_map(|(id, value)| Uuid::parse_str(&id).ok().map(|id| (id, value)))
+            .iter()
+            .filter_map(|row| {
+                let id = Uuid::parse_str(row.text("ItemId")?).ok()?;
+                Some((id, row.text("ProviderValue")?.to_owned()))
+            })
             .collect())
     }
 
@@ -4827,15 +5006,18 @@ impl ItemRepository for FerrofinItemRepository {
             .iter()
             .map(|&t| (i64::from(media_stream_type_disc(t)), t))
             .collect();
-        let mut qb = stream_languages_statement(filter, by_disc.keys().copied());
-        let rows: Vec<(i64, String)> = qb
-            .build_query_as()
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)?;
-        for (disc, lang) in rows {
+        let mut conn = self.db.acquire().await.map_err(exec_err)?;
+        let mut sql = Sql::new("");
+        push_stream_languages_statement(&mut sql, filter, by_disc.keys().copied());
+        for row in conn.fetch_all(&sql).await.map_err(exec_err)? {
+            let Some(disc) = row.integer("StreamType") else {
+                continue;
+            };
+            let Some(Value::Text(lang)) = row.at(1) else {
+                continue;
+            };
             if let Some(t) = by_disc.get(&disc) {
-                out.entry(*t).or_default().push(lang);
+                out.entry(*t).or_default().push(lang.clone());
             }
         }
         Ok(out)
@@ -4943,35 +5125,36 @@ impl ItemRepository for FerrofinItemRepository {
         user_id: Uuid,
         child_type: i32,
     ) -> Result<PlaylistItemsWithAccess, ServiceError> {
-        use futures_util::TryStreamExt;
-        let mut rows = sqlx::query(PLAYLIST_ITEMS_SQL)
-            .bind(guid_to_db(playlist_id))
-            .bind(guid_to_db(user_id))
-            .bind(i64::from(child_type))
-            .fetch(self.db.pool());
+        let mut conn = self.db.acquire().await.map_err(exec_err)?;
+        let mut sql = Sql::new(PLAYLIST_ITEMS_SQL);
+        sql.bind(Value::Text(guid_to_db(playlist_id)));
+        sql.bind(Value::Text(guid_to_db(user_id)));
+        sql.bind(Value::Integer(i64::from(child_type)));
+        let rows = conn.fetch_all(&sql).await.map_err(exec_err)?;
         let mut members = PlaylistMembers::default();
         let mut index_of: HashMap<String, usize> = HashMap::new();
         // No rows at all means the join matched nothing — the caller decides
         // whether that is an empty playlist or a missing/invisible one.
         let mut access = None;
-        while let Some(row) = rows.try_next().await.map_err(db_err)? {
+        for row in rows {
             // Every row repeats the same access columns; the first carries them.
             if access.is_none() {
                 access = Some(PlaylistAccessColumns {
-                    owner_user_id: row.try_get("PlaylistOwnerUserId").map_err(db_err)?,
-                    open_access: row.try_get("PlaylistOpenAccess").map_err(db_err)?,
-                    share_can_edit: row.try_get("PlaylistShareCanEdit").map_err(db_err)?,
+                    owner_user_id: row.text("PlaylistOwnerUserId").map(str::to_owned),
+                    open_access: row.integer("PlaylistOpenAccess"),
+                    share_can_edit: row.integer("PlaylistShareCanEdit"),
                 });
             }
             // A repeated member (gl-1523) costs a lookup, not another full row.
-            let id: &str = row.try_get("Id").map_err(db_err)?;
+            let Some(id) = row.text("Id") else {
+                continue;
+            };
             let index = if let Some(&seen) = index_of.get(id) {
                 seen
             } else {
                 // An unknown member has no entry, as `ResolveLinkedChildren`
                 // drops an item `GetItemById` cannot read.
-                let Some(item) = self.mapped(BaseItemEntity::from_row(&row).map_err(db_err)?)
-                else {
+                let Some(item) = self.mapped(base_item_row(&row)?) else {
                     continue;
                 };
                 index_of.insert(id.to_owned(), members.items.len());
@@ -5010,8 +5193,11 @@ impl ParentalRestrictions for FerrofinItemRepository {
     }
 }
 
-/// The distinct `(StreamType, Language)` pairs of the streams of `discs` on the
-/// items `filter` matches (v12.2 `BaseItemRepository.ByName.cs:110-115`).
+/// Appends the statement
+/// [`FerrofinItemRepository::get_media_stream_languages_by_type`] runs to
+/// `sink`: the distinct `(StreamType, Language)` pairs of the streams of
+/// `discs` on the items `filter` matches (v12.2
+/// `BaseItemRepository.ByName.cs:110-115`).
 ///
 /// Upstream runs only `TranslateQuery` — no PresentationUniqueKey grouping,
 /// ordering or paging — so the filter is this statement's own sub-select rather
@@ -5020,26 +5206,38 @@ impl ParentalRestrictions for FerrofinItemRepository {
 /// `IncludeOwnedItems` asks for. A null or empty language is `und` (C#
 /// `string.IsNullOrEmpty`, so whitespace is kept as is); the DISTINCT is SQLite's
 /// BINARY comparison, as EF's `Distinct()` is.
-fn stream_languages_statement(
+fn push_stream_languages_statement(
+    sink: &mut impl QuerySink,
     filter: &InternalItemsQuery,
     discs: impl IntoIterator<Item = i64>,
-) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+) {
+    sink.push(
         r#"SELECT DISTINCT ms."StreamType",
              CASE WHEN ms."Language" IS NULL OR ms."Language" = '' THEN 'und'
                   ELSE ms."Language" END
            FROM "MediaStreamInfos" AS ms WHERE ms."StreamType" IN ("#,
     );
-    {
-        let mut separated = qb.separated(", ");
-        for disc in discs {
-            separated.push_bind(disc);
+    for (i, disc) in discs.into_iter().enumerate() {
+        if i > 0 {
+            sink.push(", ");
         }
+        sink.push_bind_i64(disc);
     }
-    qb.push(r#") AND ms."ItemId" IN (SELECT bi."Id" FROM "BaseItems" AS bi WHERE bi."Id" <> "#);
-    qb.push_bind(PLACEHOLDER_ID);
-    append_predicates(&mut qb, filter);
-    qb.push(")");
+    sink.push(r#") AND ms."ItemId" IN (SELECT bi."Id" FROM "BaseItems" AS bi WHERE bi."Id" <> "#);
+    sink.push_bind_str(PLACEHOLDER_ID);
+    append_predicates(sink, filter);
+    sink.push(")");
+}
+
+/// [`push_stream_languages_statement`] on a SQLite builder, the plan test's
+/// form.
+#[cfg(test)]
+fn stream_languages_statement(
+    filter: &InternalItemsQuery,
+    discs: impl IntoIterator<Item = i64>,
+) -> QueryBuilder<Sqlite> {
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("");
+    push_stream_languages_statement(&mut qb, filter, discs);
     qb
 }
 
@@ -5080,13 +5278,13 @@ impl FerrofinItemRepository {
     /// Distinct positive production years of the filter's matching items, ascending —
     /// the filter runs as this query's own WHERE, no app-side id materialization.
     async fn distinct_years(&self, filter: &InternalItemsQuery) -> Result<Vec<i32>, ServiceError> {
-        let rows: Vec<i64> = years_statement(filter)
-            .build_query_scalar()
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)?;
+        let mut conn = self.db.acquire().await.map_err(exec_err)?;
+        let mut sql = Sql::new("");
+        push_years_statement(&mut sql, filter);
+        let rows = conn.fetch_all(&sql).await.map_err(exec_err)?;
         Ok(rows
-            .into_iter()
+            .iter()
+            .filter_map(|row| row.integer("ProductionYear"))
             .map(|y| i32::try_from(y).unwrap_or(i32::MAX))
             .collect())
     }
@@ -5098,16 +5296,19 @@ impl FerrofinItemRepository {
         &self,
         filter: &InternalItemsQuery,
     ) -> Result<(Vec<i32>, Vec<String>), ServiceError> {
-        let rows: Vec<(Option<i64>, Option<String>)> = years_and_ratings_statement(filter)
-            .build_query_as()
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)?;
+        let mut conn = self.db.acquire().await.map_err(exec_err)?;
+        let mut sql = Sql::new("");
+        push_years_and_ratings_statement(&mut sql, filter);
+        let rows = conn.fetch_all(&sql).await.map_err(exec_err)?;
         let mut years = std::collections::BTreeSet::new();
         let mut ratings = std::collections::BTreeSet::new();
-        for (year, rating) in rows {
-            years.extend(year.filter(|y| *y > 0));
-            ratings.extend(rating.filter(|r| !r.is_empty()));
+        for row in &rows {
+            years.extend(row.integer("ProductionYear").filter(|y| *y > 0));
+            ratings.extend(
+                row.text("OfficialRating")
+                    .filter(|r| !r.is_empty())
+                    .map(str::to_owned),
+            );
         }
         // A `String`'s byte order is BINARY's `memcmp` order.
         Ok((
@@ -5128,46 +5329,69 @@ impl FerrofinItemRepository {
         // One entry per CLEANED value (upstream GetQueryFiltersLegacy groups by
         // CleanValue and keeps MIN(Value)), so "Sci-Fi"/"Sci-fi" case variants
         // collapse instead of doubling the filter dialog's list.
-        item_values_statement(filter, value_type)
-            .build_query_scalar()
-            .fetch_all(self.db.pool())
+        let mut conn = self.db.acquire().await.map_err(exec_err)?;
+        let dialect = conn.dialect();
+        let mut sql = Sql::new("");
+        push_item_values_statement(&mut sql, filter, value_type, dialect);
+        Ok(conn
+            .fetch_all(&sql)
             .await
-            .map_err(db_err)
+            .map_err(exec_err)?
+            .iter()
+            .filter_map(|row| match row.at(0) {
+                Some(Value::Text(value)) => Some(value.clone()),
+                _ => None,
+            })
+            .collect())
     }
 }
 
-/// The statement [`FerrofinItemRepository::distinct_years`] runs.
-fn years_statement(filter: &InternalItemsQuery) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
-        r#"SELECT DISTINCT bi."ProductionYear" FROM "BaseItems" AS bi WHERE bi."Id" <> "#,
-    );
-    qb.push_bind(PLACEHOLDER_ID);
-    append_predicates(&mut qb, filter);
-    qb.push(
+/// Appends the statement [`FerrofinItemRepository::distinct_years`] runs to
+/// `sink`: the distinct positive production years of the filter's matching
+/// items, ascending.
+fn push_years_statement(sink: &mut impl QuerySink, filter: &InternalItemsQuery) {
+    sink.push(r#"SELECT DISTINCT bi."ProductionYear" FROM "BaseItems" AS bi WHERE bi."Id" <> "#);
+    sink.push_bind_str(PLACEHOLDER_ID);
+    append_predicates(sink, filter);
+    sink.push(
         r#" AND bi."ProductionYear" IS NOT NULL AND bi."ProductionYear" > 0
             ORDER BY bi."ProductionYear""#,
     );
+}
+
+/// [`push_years_statement`] on a SQLite builder, the plan test's form.
+#[cfg(test)]
+fn years_statement(filter: &InternalItemsQuery) -> QueryBuilder<Sqlite> {
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("");
+    push_years_statement(&mut qb, filter);
     qb
 }
 
-/// The statement [`FerrofinItemRepository::distinct_years_and_ratings`] runs:
-/// the distinct `(ProductionYear, OfficialRating)` pairs of the items `filter`
-/// matches, one walk of them where a year and a rating statement walked them
-/// twice. `years_and_ratings_statement_reads_items_once_like_the_year_statement`
-/// pins it.
-fn years_and_ratings_statement(filter: &InternalItemsQuery) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+/// Appends the statement [`FerrofinItemRepository::distinct_years_and_ratings`]
+/// runs to `sink`: the distinct `(ProductionYear, OfficialRating)` pairs of the
+/// items `filter` matches, one walk of them where a year and a rating statement
+/// walked them twice.
+fn push_years_and_ratings_statement(sink: &mut impl QuerySink, filter: &InternalItemsQuery) {
+    sink.push(
         r#"SELECT DISTINCT bi."ProductionYear", bi."OfficialRating"
            FROM "BaseItems" AS bi WHERE bi."Id" <> "#,
     );
-    qb.push_bind(PLACEHOLDER_ID);
-    append_predicates(&mut qb, filter);
+    sink.push_bind_str(PLACEHOLDER_ID);
+    append_predicates(sink, filter);
+}
+
+/// [`push_years_and_ratings_statement`] on a SQLite builder, the plan test's
+/// form.
+#[cfg(test)]
+fn years_and_ratings_statement(filter: &InternalItemsQuery) -> QueryBuilder<Sqlite> {
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("");
+    push_years_and_ratings_statement(&mut qb, filter);
     qb
 }
 
-/// The statement [`FerrofinItemRepository::distinct_item_values`] runs: one
-/// `MIN("Value")` per `CleanValue` of `value_type`, over the items `filter`
-/// matches, ordered by that value.
+/// Appends the statement [`FerrofinItemRepository::distinct_item_values`] runs
+/// to `sink`: one `MIN("Value")` per `CleanValue` of `value_type`, over the
+/// items `filter` matches, ordered by that value.
 ///
 /// `CROSS JOIN` pins the join order to iv → ivm → bi: the values of the type,
 /// their map rows by the map's primary key, the item by its own. Left to
@@ -5177,61 +5401,109 @@ fn years_and_ratings_statement(filter: &InternalItemsQuery) -> QueryBuilder<Sqli
 /// 38 genres × 21k items ≈ 800k probes, 820 ms for the genre facet of
 /// `/Items/Filters` on the bench library; pinned, it is one probe per map row
 /// of the type. `item_values_statement_walks_values_then_map_then_items` pins it.
+///
+/// PostgreSQL has no `CROSS JOIN … ON`: its join conditions go in the `WHERE`,
+/// which keeps the same join order.
+fn push_item_values_statement(
+    sink: &mut impl QuerySink,
+    filter: &InternalItemsQuery,
+    value_type: ItemValueType,
+    dialect: DbDialect,
+) {
+    sink.push(
+        r#"SELECT MIN(iv."Value") FROM "ItemValues" AS iv
+           CROSS JOIN "ItemValuesMap" ivm"#,
+    );
+    match dialect {
+        DbDialect::Sqlite => {
+            sink.push(
+                r#" ON ivm."ItemValueId" = iv."ItemValueId"
+           CROSS JOIN "BaseItems" AS bi ON bi."Id" = ivm."ItemId"
+           WHERE iv."Type" = "#,
+            );
+        }
+        DbDialect::Postgres => {
+            sink.push(
+                r#"
+           CROSS JOIN "BaseItems" AS bi
+           WHERE ivm."ItemValueId" = iv."ItemValueId"
+             AND bi."Id" = ivm."ItemId"
+             AND iv."Type" = "#,
+            );
+        }
+    }
+    sink.push_bind_i64(i64::from(i32::from(value_type)));
+    sink.push(r#" AND bi."Id" <> "#);
+    sink.push_bind_str(PLACEHOLDER_ID);
+    append_predicates(sink, filter);
+    sink.push(r#" GROUP BY iv."CleanValue" ORDER BY MIN(iv."Value")"#);
+}
+
+/// [`push_item_values_statement`] on a SQLite builder, the plan test's form.
+#[cfg(test)]
 fn item_values_statement(
     filter: &InternalItemsQuery,
     value_type: ItemValueType,
 ) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
-        r#"SELECT MIN(iv."Value") FROM "ItemValues" AS iv
-           CROSS JOIN "ItemValuesMap" ivm ON ivm."ItemValueId" = iv."ItemValueId"
-           CROSS JOIN "BaseItems" AS bi ON bi."Id" = ivm."ItemId"
-           WHERE iv."Type" = "#,
-    );
-    qb.push_bind(i64::from(i32::from(value_type)));
-    qb.push(r#" AND bi."Id" <> "#);
-    qb.push_bind(PLACEHOLDER_ID);
-    append_predicates(&mut qb, filter);
-    qb.push(r#" GROUP BY iv."CleanValue" ORDER BY MIN(iv."Value")"#);
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("");
+    push_item_values_statement(&mut qb, filter, value_type, DbDialect::Sqlite);
     qb
 }
 
-/// The statement [`FerrofinItemRepository::item_value_names`] runs, v12.4
-/// `GetItemValueNames` (`BaseItemRepository.ByName.cs:149-172`): the values of
-/// `types` some item maps (an item of a stored `Type` in `with`, and in none of
-/// `exclude`, when given), one `MIN("Value")` per `CleanValue`. SQLite's `MIN`
-/// on TEXT is the binary order, .NET's ordinal `Min`. Upstream has no
-/// `ORDER BY`, so its order is whatever its grouping yields; the `ORDER BY`
-/// here matches the `GROUP BY`, so SQLite adds no second sort.
+/// Appends the statement [`FerrofinItemRepository::item_value_names`] runs to
+/// `sink`, v12.4 `GetItemValueNames` (`BaseItemRepository.ByName.cs:149-172`):
+/// the values of `types` some item maps (an item of a stored `Type` in `with`,
+/// and in none of `exclude`, when given), one `MIN("Value")` per `CleanValue`.
+/// SQLite's `MIN` on TEXT is the binary order, .NET's ordinal `Min`. Upstream
+/// has no `ORDER BY`, so its order is whatever its grouping yields; the
+/// `ORDER BY` here matches the `GROUP BY`, so SQLite adds no second sort.
 /// `item_value_names_statement_reads_values_by_type_and_probes_the_map` pins
 /// the plan.
+fn push_item_value_names_statement(
+    sink: &mut impl QuerySink,
+    types: &[ItemValueType],
+    with: &[&str],
+    exclude: &[&str],
+) {
+    sink.push(r#"SELECT MIN(iv."Value") FROM "ItemValues" AS iv WHERE iv."Type" IN ("#);
+    for (i, value_type) in types.iter().enumerate() {
+        if i > 0 {
+            sink.push(", ");
+        }
+        sink.push_bind_i64(i64::from(i32::from(*value_type)));
+    }
+    sink.push(r#") AND EXISTS (SELECT 1 FROM "ItemValuesMap" AS ivm"#);
+    if !with.is_empty() || !exclude.is_empty() {
+        sink.push(r#" JOIN "BaseItems" AS bi ON bi."Id" = ivm."ItemId""#);
+    }
+    sink.push(r#" WHERE ivm."ItemValueId" = iv."ItemValueId""#);
+    for (names, op) in [(with, " IN ("), (exclude, " NOT IN (")] {
+        if names.is_empty() {
+            continue;
+        }
+        sink.push(r#" AND bi."Type""#);
+        sink.push(op);
+        for (i, name) in names.iter().enumerate() {
+            if i > 0 {
+                sink.push(", ");
+            }
+            sink.push_bind_str(name);
+        }
+        sink.push(")");
+    }
+    sink.push(r#") GROUP BY iv."CleanValue" ORDER BY iv."CleanValue""#);
+}
+
+/// [`push_item_value_names_statement`] on a SQLite builder, the plan test's
+/// form.
+#[cfg(test)]
 fn item_value_names_statement(
     types: &[ItemValueType],
     with: &[&str],
     exclude: &[&str],
 ) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> =
-        QueryBuilder::new(r#"SELECT MIN(iv."Value") FROM "ItemValues" AS iv WHERE iv."Type" IN ("#);
-    let mut sep = qb.separated(", ");
-    for t in types {
-        sep.push_bind(i64::from(i32::from(*t)));
-    }
-    qb.push(r#") AND EXISTS (SELECT 1 FROM "ItemValuesMap" AS ivm"#);
-    if !with.is_empty() || !exclude.is_empty() {
-        qb.push(r#" JOIN "BaseItems" AS bi ON bi."Id" = ivm."ItemId""#);
-    }
-    qb.push(r#" WHERE ivm."ItemValueId" = iv."ItemValueId""#);
-    for (names, op) in [(with, " IN ("), (exclude, " NOT IN (")] {
-        if names.is_empty() {
-            continue;
-        }
-        qb.push(r#" AND bi."Type""#).push(op);
-        let mut sep = qb.separated(", ");
-        for name in names {
-            sep.push_bind((*name).to_owned());
-        }
-        qb.push(")");
-    }
-    qb.push(r#") GROUP BY iv."CleanValue" ORDER BY iv."CleanValue""#);
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("");
+    push_item_value_names_statement(&mut qb, types, with, exclude);
     qb
 }
 
@@ -5292,15 +5564,6 @@ pub(crate) async fn select_item_rows_on(
     Ok(rows)
 }
 
-/// A row and whether some other row names it as its `PrimaryVersionId`.
-#[derive(sqlx::FromRow)]
-struct FlaggedRow {
-    #[sqlx(flatten)]
-    row: BaseItemEntity,
-    #[sqlx(rename = "HasVersions")]
-    has_versions: bool,
-}
-
 /// The statement [`rows_by_primary_flagged`] runs over `n` primary ids: the
 /// rows pointing at them (never the placeholder row, never one pointing at
 /// itself), each with whether a row points at IT — an `EXISTS` the partial
@@ -5325,23 +5588,24 @@ pub(crate) async fn rows_by_primary_flagged(
     primary_ids: &[Uuid],
 ) -> Result<HashMap<Uuid, Vec<(BaseItemEntity, bool)>>, ServiceError> {
     let mut map: HashMap<Uuid, Vec<(BaseItemEntity, bool)>> = HashMap::new();
+    let mut conn = db.acquire().await.map_err(exec_err)?;
     for chunk in ferrofin_db::padded_in_chunks(primary_ids) {
-        let sql = rows_by_primary_flagged_sql(chunk.len());
-        let mut query = sqlx::query_as::<_, FlaggedRow>(sqlx::AssertSqlSafe(sql));
+        let mut sql = Sql::new(rows_by_primary_flagged_sql(chunk.len()));
         for id in chunk {
-            query = query.bind(guid_to_db(*id));
+            sql.bind(Value::Text(guid_to_db(*id)));
         }
-        query = query.bind(PLACEHOLDER_ID);
-        for flagged in query.fetch_all(db.pool()).await.map_err(db_err)? {
-            if let Some(primary) = flagged
-                .row
+        sql.bind(Value::Text(PLACEHOLDER_ID.to_owned()));
+        for row in conn.fetch_all(&sql).await.map_err(exec_err)? {
+            let has_versions = row
+                .integer("HasVersions")
+                .is_some_and(|has_versions| has_versions != 0);
+            let row = base_item_row(&row)?;
+            if let Some(primary) = row
                 .primary_version_id
                 .as_deref()
                 .and_then(|s| Uuid::parse_str(s).ok())
             {
-                map.entry(primary)
-                    .or_default()
-                    .push((flagged.row, flagged.has_versions));
+                map.entry(primary).or_default().push((row, has_versions));
             }
         }
     }
