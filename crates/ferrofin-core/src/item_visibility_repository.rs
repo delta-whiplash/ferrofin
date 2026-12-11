@@ -1,5 +1,7 @@
 //! Batched storage reads for request-local item visibility evaluation.
 
+use ferrofin_db::dialect::Sql;
+use ferrofin_db::transfer::Value;
 use ferrofin_db::{Database, entities::base_items::BaseItemEntity, store::guid_to_db};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::error::ServiceError;
@@ -40,12 +42,48 @@ pub(crate) async fn reachable(
     db: &Database,
     ids: &[Uuid],
 ) -> Result<Vec<BaseItemEntity>, ServiceError> {
+    // Boxed: the neutral read holds a connection, a statement and the rows,
+    // and the callers (item_repository) are size-sensitive futures.
+    Box::pin(read_reachable(db, ids)).await
+}
+
+/// [`reachable`]'s body, boxed by the caller to keep the future small.
+async fn read_reachable(db: &Database, ids: &[Uuid]) -> Result<Vec<BaseItemEntity>, ServiceError> {
     let ids: Vec<String> = ids.iter().map(|id| guid_to_db(*id)).collect();
-    sqlx::query_as(REACHABLE_SQL)
-        .bind(serde_json::to_string(&ids).map_err(ServiceError::backend_source)?)
-        .fetch_all(db.pool())
+    let ids = serde_json::to_string(&ids).map_err(ServiceError::backend_source)?;
+    let mut connection = db
+        .acquire()
         .await
-        .map_err(db_err)
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut sql = Sql::new(reachable_sql(connection.dialect()));
+    sql.bind(Value::Text(ids));
+    let rows = connection
+        .fetch_all(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    drop(connection);
+    Ok(rows.iter().map(BaseItemEntity::from_db_row).collect())
+}
+
+/// [`REACHABLE_SQL`] in `dialect`'s spelling.
+fn reachable_sql(dialect: ferrofin_db::backend::DbDialect) -> &'static str {
+    match dialect {
+        ferrofin_db::backend::DbDialect::Sqlite => REACHABLE_SQL,
+        // PostgreSQL: jsonb functions, the array built as jsonb, the id read as
+        // text (json_each keeps JSON's own types).
+        ferrofin_db::backend::DbDialect::Postgres => {
+            r#"
+    WITH RECURSIVE reach("Id") AS (
+        SELECT value::text FROM jsonb_array_elements_text(?1::jsonb)
+        UNION
+        SELECT ref.value FROM reach
+        JOIN "BaseItems" b ON b."Id" = reach."Id"
+        CROSS JOIN jsonb_array_elements_text(jsonb_build_array(b."ParentId", b."OwnerId", b."ChannelId", b."SeasonId", b."SeriesId")) AS ref(value)
+        WHERE ref.value IS NOT NULL
+    )
+    SELECT * FROM "BaseItems" WHERE "Id" IN (SELECT "Id" FROM reach)"#
+        }
+    }
 }
 
 /// [`reachable`]'s statement: the walk is one recursive CTE over the primary key.
@@ -66,16 +104,37 @@ pub(crate) const REACHABLE_SQL: &str = r#"
 pub(crate) async fn libraries(
     db: &Database,
 ) -> Result<(Vec<BaseItemEntity>, Vec<BaseItemEntity>), ServiceError> {
+    // Boxed for the same reason as `reachable`: its callers are size-sensitive.
+    Box::pin(read_libraries(db)).await
+}
+
+/// [`libraries`]' body, boxed by the caller to keep the future small.
+async fn read_libraries(
+    db: &Database,
+) -> Result<(Vec<BaseItemEntity>, Vec<BaseItemEntity>), ServiceError> {
     let library = stored_type_name(BaseItemKind::CollectionFolder).unwrap_or_default();
-    let rows: Vec<BaseItemEntity> = sqlx::query_as(LIBRARIES_SQL)
-        .bind(library)
-        .bind(stored_type_name(BaseItemKind::UserView).unwrap_or_default())
-        .bind(stored_type_name(BaseItemKind::PlaylistsFolder).unwrap_or_default())
-        .bind(stored_type_name(BaseItemKind::ManualPlaylistsFolder).unwrap_or_default())
-        .fetch_all(db.pool())
+    let mut connection = db
+        .acquire()
         .await
-        .map_err(db_err)?;
-    Ok(rows.into_iter().partition(|row| row.type_ == library))
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut sql = Sql::new(LIBRARIES_SQL);
+    for kind in [
+        BaseItemKind::CollectionFolder,
+        BaseItemKind::UserView,
+        BaseItemKind::PlaylistsFolder,
+        BaseItemKind::ManualPlaylistsFolder,
+    ] {
+        sql.bind(Value::Text(
+            stored_type_name(kind).unwrap_or_default().to_owned(),
+        ));
+    }
+    Ok(connection
+        .fetch_all(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .iter()
+        .map(BaseItemEntity::from_db_row)
+        .partition(|row| row.type_ == library))
 }
 
 /// [`libraries`]' statement.
