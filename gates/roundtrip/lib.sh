@@ -86,16 +86,17 @@ rt_http_port() {
 
 # rt_run_once <seconds> <name> <cidfile> <image> <docker run arguments…> -- <command arguments…>: run a
 # one-shot container of <image> to its end, in the foreground, as the calling user, its id in <cidfile> (which
-# must not exist) for the run's cleanup should the run stop meanwhile. With no network: what it runs is offline
-# by design (the export's check for a running server then finds none, as for a stopped one). Prints its output;
-# its status is the container's, or 124 when it ran past <seconds>, 137 when the docker client then had to be
+# must not exist) for the run's cleanup should the run stop meanwhile. The caller names its network among the
+# arguments: the export runs with none, offline by design (its check for a running server then finds none, as
+# for a stopped one), and the PostgreSQL stage on the host's, where its database is. Prints its output; its
+# status is the container's, or 124 when it ran past <seconds>, 137 when the docker client then had to be
 # killed (a container that ignores TERM); the cleanup then removes it.
 rt_run_once() {
   local seconds=$1 name=$2 cidfile=$3 image=$4 options=(); shift 4
   while [ $# -gt 0 ] && [ "$1" != -- ]; do options+=("$1"); shift; done
   [ $# -eq 0 ] || shift
   ROUNDTRIP_DOCKER_TIMEOUT=$seconds rt_docker run --pull never --cidfile "$cidfile" --name "$name" \
-    --user "$(id -u):$(id -g)" --network none "${options[@]}" "$image" "$@"
+    --user "$(id -u):$(id -g)" "${options[@]}" "$image" "$@"
 }
 
 # rt_wait_up <name> <port> <seconds> [give-up ERE]: the server answers, or status 1 as soon as its
