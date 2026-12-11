@@ -2776,3 +2776,287 @@ async fn playlist_shares_run_on_both_backends() {
     test.cleanup().await;
     assert_eq!(expected, actual);
 }
+
+// ── the HA coordination tables (ferrofin-db::cluster) ──────────────────────
+
+/// A sink that records what a committed write invalidated, in order.
+#[derive(Debug, Default)]
+struct RecordedInvalidations {
+    events: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl RecordedInvalidations {
+    fn take(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.events.lock().expect("events"))
+    }
+}
+
+impl ferrofin_db::invalidation::InvalidationSink for RecordedInvalidations {
+    fn invalidated(&self, invalidation: ferrofin_db::invalidation::Invalidation<'_>) {
+        self.events
+            .lock()
+            .expect("events")
+            .push((invalidation.cache.to_owned(), invalidation.key.to_owned()));
+    }
+}
+
+/// The database clock is the backend's, in epoch milliseconds.
+async fn exercise_database_clock(db: &Database) {
+    let mut connection = db.acquire().await.expect("acquire");
+    let clock = format!(
+        "SELECT {} AS \"Now\"",
+        ferrofin_db::dialect::now_ms(connection.dialect())
+    );
+    let rows = connection.fetch_all(&Sql::new(clock)).await.expect("clock");
+    let database_now = rows[0].integer("Now").expect("an integer clock");
+    drop(connection);
+    let process_now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after the epoch")
+            .as_millis(),
+    )
+    .unwrap_or(i64::MAX);
+    assert!(
+        (database_now - process_now).abs() < 60_000,
+        "database clock {database_now} vs process {process_now}"
+    );
+}
+
+/// The bus is durable, monotonic, filtered, resumable and pruned.
+async fn exercise_bus(db: &Database) {
+    use ferrofin_db::cluster;
+
+    let mut transaction = db.begin().await.expect("begin");
+    let first = cluster::publish(
+        &mut transaction,
+        "cache",
+        Some("user:a"),
+        r#"{"v":1,"kind":"invalidate"}"#,
+        60_000,
+    )
+    .await
+    .expect("publish");
+    let second = cluster::publish(
+        &mut transaction,
+        "session",
+        None,
+        r#"{"v":1,"kind":"session"}"#,
+        60_000,
+    )
+    .await
+    .expect("publish");
+    let expired = cluster::publish(&mut transaction, "cache", Some("user:b"), "{}", 0)
+        .await
+        .expect("publish");
+    transaction.commit().await.expect("commit");
+    assert!(first < second && second < expired, "ids are monotonic");
+
+    let mut connection = db.acquire().await.expect("acquire");
+    let all = cluster::read_since(&mut connection, 0, &[], 100)
+        .await
+        .expect("read");
+    assert_eq!(
+        all.iter().map(|message| message.id).collect::<Vec<_>>(),
+        vec![first, second],
+        "the expired row is not delivered"
+    );
+    assert_eq!(all[0].topic, "cache");
+    assert_eq!(all[0].key.as_deref(), Some("user:a"));
+    assert_eq!(all[0].payload, r#"{"v":1,"kind":"invalidate"}"#);
+    assert_eq!(all[1].key, None);
+
+    let sessions = cluster::read_since(&mut connection, 0, &["session"], 100)
+        .await
+        .expect("read topic");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].id, second);
+    let after_first = cluster::read_since(&mut connection, first, &[], 100)
+        .await
+        .expect("read after");
+    assert_eq!(after_first.len(), 1, "the cursor skips what it saw");
+    let limited = cluster::read_since(&mut connection, 0, &[], 1)
+        .await
+        .expect("read limit");
+    assert_eq!(limited.len(), 1);
+    assert_eq!(
+        cluster::max_id(&mut connection).await.expect("max"),
+        expired
+    );
+    assert_eq!(
+        cluster::min_id(&mut connection).await.expect("min"),
+        Some(first)
+    );
+
+    cluster::save_cursor(&mut connection, "pod-a", "cache", first)
+        .await
+        .expect("save cursor");
+    assert_eq!(
+        cluster::cursor(&mut connection, "pod-a", "cache")
+            .await
+            .expect("cursor"),
+        Some(first)
+    );
+    cluster::save_cursor(&mut connection, "pod-a", "cache", second)
+        .await
+        .expect("save cursor");
+    assert_eq!(
+        cluster::cursor(&mut connection, "pod-a", "cache")
+            .await
+            .expect("cursor"),
+        Some(second)
+    );
+    assert_eq!(
+        cluster::cursor(&mut connection, "pod-b", "cache")
+            .await
+            .expect("cursor"),
+        None
+    );
+
+    assert_eq!(cluster::prune(&mut connection).await.expect("prune"), 1);
+    assert_eq!(cluster::max_id(&mut connection).await.expect("max"), second);
+}
+
+/// Presence registers, heartbeats, expires by injection and sweeps.
+async fn exercise_presence(db: &Database) {
+    use ferrofin_db::cluster;
+
+    let mut connection = db.acquire().await.expect("acquire");
+    cluster::register_instance(
+        &mut connection,
+        "pod-a",
+        Some("alpha"),
+        "0.4.1",
+        "starting",
+        30_000,
+    )
+    .await
+    .expect("register");
+    cluster::register_instance(&mut connection, "pod-b", None, "0.4.1", "serving", 30_000)
+        .await
+        .expect("register");
+    let live = cluster::live_instances(&mut connection)
+        .await
+        .expect("live");
+    assert_eq!(live.len(), 2);
+    let started = live[0].started_at_ms;
+    cluster::heartbeat_instance(&mut connection, "pod-a", "serving", 30_000)
+        .await
+        .expect("heartbeat");
+    let live = cluster::live_instances(&mut connection)
+        .await
+        .expect("live");
+    assert_eq!(live[0].role, "serving");
+    assert_eq!(
+        live[0].started_at_ms, started,
+        "a heartbeat keeps the start"
+    );
+
+    let now = ferrofin_db::dialect::now_ms(connection.dialect());
+    connection
+        .execute(&Sql::new(format!(
+            r#"UPDATE "FerrofinInstances" SET "ExpiresAtMs" = {now} - 1 WHERE "Id" = 'pod-b'"#
+        )))
+        .await
+        .expect("expire pod-b");
+    let live = cluster::live_instances(&mut connection)
+        .await
+        .expect("live");
+    assert_eq!(live.len(), 1, "the expired pod is invisible");
+    assert_eq!(
+        cluster::prune_instances(&mut connection)
+            .await
+            .expect("sweep"),
+        1
+    );
+    assert_eq!(
+        cluster::remove_instance(&mut connection, "pod-a")
+            .await
+            .expect("remove"),
+        1
+    );
+    assert_eq!(
+        cluster::live_instances(&mut connection)
+            .await
+            .expect("live")
+            .len(),
+        0
+    );
+}
+
+/// Config versions: ensure, lock in a transaction, bump under it.
+async fn exercise_config_versions(db: &Database) {
+    use ferrofin_db::cluster;
+
+    let mut transaction = db.begin().await.expect("begin");
+    cluster::ensure_config_version(&mut transaction, "system.xml")
+        .await
+        .expect("ensure");
+    assert_eq!(
+        cluster::lock_config_version(&mut transaction, "system.xml")
+            .await
+            .expect("lock"),
+        0
+    );
+    assert_eq!(
+        cluster::bump_config_version(&mut transaction, "system.xml", Some("pod-a"))
+            .await
+            .expect("bump"),
+        1
+    );
+    transaction.commit().await.expect("commit");
+    let mut connection = db.acquire().await.expect("acquire");
+    assert_eq!(
+        cluster::bump_config_version(&mut connection, "system.xml", None)
+            .await
+            .expect("bump"),
+        2
+    );
+}
+
+/// A committed invalidation reaches the sink; none does after it is cleared.
+fn exercise_invalidation_sink(db: &Database) {
+    let sink = std::sync::Arc::new(RecordedInvalidations::default());
+    db.set_invalidation_sink(sink.clone());
+    db.invalidate_user_policy("u1");
+    db.invalidate_all_user_policies();
+    db.invalidate_libraries();
+    db.invalidate_live_tv_tuner_hosts();
+    assert_eq!(
+        sink.take(),
+        vec![
+            ("rows".to_owned(), "user:u1".to_owned()),
+            ("rows".to_owned(), "all".to_owned()),
+            ("rows".to_owned(), "libraries".to_owned()),
+            ("rows".to_owned(), "tuners".to_owned()),
+        ]
+    );
+    db.clear_invalidation_sink();
+    db.invalidate_libraries();
+    assert!(
+        sink.take().is_empty(),
+        "no invalidation after the sink was cleared"
+    );
+}
+
+#[tokio::test]
+async fn cluster_tables_run_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_database_clock(&sqlite).await;
+    exercise_bus(&sqlite).await;
+    exercise_presence(&sqlite).await;
+    exercise_config_versions(&sqlite).await;
+    exercise_invalidation_sink(&sqlite);
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_database_clock(&test.db).await;
+    exercise_bus(&test.db).await;
+    exercise_presence(&test.db).await;
+    exercise_config_versions(&test.db).await;
+    exercise_invalidation_sink(&test.db);
+    test.cleanup().await;
+}

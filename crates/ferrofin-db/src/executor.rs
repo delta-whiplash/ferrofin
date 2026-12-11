@@ -32,6 +32,9 @@ pub enum ExecError {
     /// PostgreSQL returned a column type this row model does not map yet.
     #[error("PostgreSQL column type `{0}` is not mapped yet")]
     UnsupportedType(String),
+    /// A query's result did not carry a column it needs.
+    #[error("the result is missing column `{0}`")]
+    MissingColumn(String),
 }
 
 impl From<ExecError> for crate::DbError {

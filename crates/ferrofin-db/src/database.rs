@@ -129,6 +129,10 @@ pub struct Database {
     /// The cross-request caches of policy and library rows and of whether a tuner host exists
     /// ([`crate::row_cache`]), shared by every clone.
     rows: Arc<crate::row_cache::RowCache>,
+    /// Where committed invalidations are announced beyond this process
+    /// ([`crate::invalidation`]); `None` in a single process, so the local
+    /// clears stay the whole behaviour.
+    invalidation: Arc<std::sync::RwLock<Option<Arc<dyn crate::invalidation::InvalidationSink>>>>,
     /// The on-disk database file, when file-backed (`None` for in-memory).
     /// Lets [`Database::run_migrations`] snapshot the file before a
     /// table-rebuild migration.
@@ -327,6 +331,7 @@ impl Database {
             checkpoints: Arc::default(),
             maintenance: Arc::default(),
             rows: Arc::new(crate::row_cache::RowCache::new()),
+            invalidation: Arc::default(),
             postgres: None,
             postgres_url: None,
             file_path: None,
@@ -445,6 +450,7 @@ impl Database {
             checkpoints,
             maintenance: Arc::default(),
             rows: Arc::new(crate::row_cache::RowCache::new()),
+            invalidation: Arc::default(),
             postgres: None,
             postgres_url: None,
             file_path,
@@ -549,6 +555,37 @@ impl Database {
         self.rows.enabled()
     }
 
+    /// Announces this handle's committed invalidations to `sink`, for every clone: the
+    /// composition root installs one that publishes them on the cross-pod bus
+    /// ([`crate::invalidation`]). Without one, an invalidation clears only this process.
+    pub fn set_invalidation_sink(&self, sink: Arc<dyn crate::invalidation::InvalidationSink>) {
+        *self
+            .invalidation
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
+    }
+
+    /// Stops announcing invalidations (shutdown, or a single-process test).
+    pub fn clear_invalidation_sink(&self) {
+        *self
+            .invalidation
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Hands one invalidation to the sink, if one is installed. Called after the local
+    /// cache was already cleared, never instead of it.
+    fn announce_invalidation(&self, cache: &str, key: &str) {
+        let sink = self
+            .invalidation
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(sink) = sink {
+            sink.invalidated(crate::invalidation::Invalidation { cache, key });
+        }
+    }
+
     /// A user's `Permissions` and `Preferences` rows, from the cross-request cache or, on a miss,
     /// the database ([`crate::row_cache`]).
     ///
@@ -583,11 +620,13 @@ impl Database {
     /// `Permissions`, `Preferences` or `Users` row.
     pub fn invalidate_user_policy(&self, user_id: &str) {
         self.rows.invalidate_policy(Some(user_id));
+        self.announce_invalidation("rows", &format!("user:{user_id}"));
     }
 
     /// Drops every user's cached policy rows, after a write that touched several users.
     pub fn invalidate_all_user_policies(&self) {
         self.rows.invalidate_policy(None);
+        self.announce_invalidation("rows", "all");
     }
 
     /// The cached library set, when one is live ([`crate::row_cache`]).
@@ -607,6 +646,7 @@ impl Database {
     /// or edits a library, its row or its options, or a view's or the playlists folder's row.
     pub fn invalidate_libraries(&self) {
         self.rows.invalidate_libraries();
+        self.announce_invalidation("rows", "libraries");
     }
 
     /// Called after a committed write to the `BaseItems` rows `ids` (stored GUID form): drops the
@@ -668,6 +708,7 @@ impl Database {
     /// committed write to `FerrofinLiveTvTunerHosts`.
     pub fn invalidate_live_tv_tuner_hosts(&self) {
         self.rows.invalidate_tuner_hosts();
+        self.announce_invalidation("rows", "tuners");
     }
 
     /// Writes a `FerrofinMeta` value, replacing any existing one.

@@ -11,6 +11,7 @@
 
 pub mod art;
 pub mod backend;
+pub mod cluster;
 pub mod database;
 pub mod dialect;
 pub mod entities;
@@ -18,6 +19,7 @@ pub mod enums;
 pub mod error;
 pub mod executor;
 pub mod export;
+pub mod invalidation;
 pub mod item_data;
 pub mod normalized_usernames;
 pub mod pg_schema;
