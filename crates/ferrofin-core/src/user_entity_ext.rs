@@ -256,6 +256,31 @@ where
     })
 }
 
+/// [`get_preference`] on a neutral connection.
+///
+/// # Errors
+/// Returns [`ServiceError::Db`] if the query fails.
+pub async fn get_preference_in(
+    conn: &mut dyn DbExec,
+    user_id: &str,
+    kind: PreferenceKind,
+) -> Result<Vec<String>, ServiceError> {
+    let mut sql =
+        Sql::new(r#"SELECT "Value" FROM "Preferences" WHERE "UserId" = ?1 AND "Kind" = ?2"#);
+    sql.bind(Value::Text(user_id.to_owned()));
+    sql.bind(Value::Integer(i64::from(i32::from(kind))));
+    let value: Option<String> = conn
+        .fetch_all(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .first()
+        .and_then(|row| row.text("Value").map(str::to_owned));
+    Ok(match value {
+        Some(v) if !v.is_empty() => v.split(PREFERENCE_DELIMITER).map(str::to_owned).collect(),
+        _ => Vec::new(),
+    })
+}
+
 /// Writes a list-valued preference, joining `values` with the delimiter (C#
 /// `SetPreference`). Inserts the row when absent, updates it otherwise, then
 /// drops the user's cached policy rows ([`Database::invalidate_user_policy`]).

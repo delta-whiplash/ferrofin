@@ -9,9 +9,8 @@ use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::error::ServiceError;
 use uuid::Uuid;
 
-use crate::db_error::db_err;
 use crate::item_type_lookup::stored_type_name;
-use crate::user_entity_ext::{get_preference, set_preference_tx};
+use crate::user_entity_ext::set_preference_tx;
 
 /// The stored `CollectionFolder` row whose path is `path`, compared ignoring
 /// case as C# `FindLibrary` does (`OrdinalIgnoreCase`), as `(id, name)`. An
@@ -82,14 +81,17 @@ pub(crate) async fn rewrite_preferences(
     // It reads before it writes, and a boot repair calls it while the previous
     // version may be writing: take the lock first (CONTRIBUTING.md).
     let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
+        .begin()
         .await
-        .map_err(db_err)?;
-    let users: Vec<String> = sqlx::query_scalar(r#"SELECT "Id" FROM "Users""#)
-        .fetch_all(&mut *tx)
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let users_sql = Sql::new(r#"SELECT "Id" FROM "Users""#);
+    let users: Vec<String> = tx
+        .fetch_all(&users_sql)
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .iter()
+        .filter_map(|row| row.text("Id").map(str::to_owned))
+        .collect();
     let mut rewritten = 0;
     for user in &users {
         let Ok(user_id) = Uuid::parse_str(user) else {
@@ -97,7 +99,7 @@ pub(crate) async fn rewrite_preferences(
         };
         let mut changed = false;
         for &kind in kinds {
-            let values = get_preference(&mut *tx, user, kind).await?;
+            let values = crate::user_entity_ext::get_preference_in(&mut tx, user, kind).await?;
             if let Some(replacement) = rewrite(user_id, kind, &values) {
                 set_preference_tx(&mut tx, user, kind, &replacement).await?;
                 changed = true;
@@ -105,7 +107,9 @@ pub(crate) async fn rewrite_preferences(
         }
         rewritten += usize::from(changed);
     }
-    tx.commit().await.map_err(db_err)?;
+    tx.commit()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(rewritten)
 }
 
