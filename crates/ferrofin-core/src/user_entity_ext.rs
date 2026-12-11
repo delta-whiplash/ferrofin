@@ -15,7 +15,11 @@
 //! string, matching the stored `UserId` foreign keys.
 
 use ferrofin_db::Database;
+use ferrofin_db::backend::DbDialect;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::enums::{PermissionKind, PreferenceKind};
+use ferrofin_db::executor::DbExec;
+use ferrofin_db::transfer::Value;
 use sqlx::{Sqlite, SqliteExecutor};
 
 use crate::db_error::db_err;
@@ -399,35 +403,43 @@ pub async fn seed_defaults(
 ///
 /// Returns a backend error when either statement fails.
 pub async fn set_preference_tx(
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    conn: &mut dyn DbExec,
     user_id: &str,
     kind: PreferenceKind,
     values: &[String],
 ) -> Result<(), ServiceError> {
     let joined = values.join(&PREFERENCE_DELIMITER.to_string());
-    sqlx::query(
-        r#"UPDATE "Preferences" SET "Value" = ?3, "RowVersion" = "RowVersion" + 1
-           WHERE "UserId" = ?1 AND "Kind" = ?2 AND "Value" IS NOT ?3"#,
-    )
-    .bind(user_id)
-    .bind(i32::from(kind))
-    .bind(&joined)
-    .execute(&mut **tx)
-    .await
-    .map_err(db_err)?;
-    sqlx::query(
+    // SQLite'"'"'s null-safe `IS NOT` between values is PostgreSQL'"'"'s IS DISTINCT FROM.
+    let update_sql = match conn.dialect() {
+        DbDialect::Sqlite => {
+            r#"UPDATE "Preferences" SET "Value" = ?3, "RowVersion" = "RowVersion" + 1
+               WHERE "UserId" = ?1 AND "Kind" = ?2 AND "Value" IS NOT ?3"#
+        }
+        DbDialect::Postgres => {
+            r#"UPDATE "Preferences" SET "Value" = ?3, "RowVersion" = "RowVersion" + 1
+               WHERE "UserId" = ?1 AND "Kind" = ?2 AND "Value" IS DISTINCT FROM ?3"#
+        }
+    };
+    let mut update = Sql::new(update_sql);
+    update.bind(Value::Text(user_id.to_owned()));
+    update.bind(Value::Integer(i64::from(i32::from(kind))));
+    update.bind(Value::Text(joined.clone()));
+    conn.execute(&update)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut insert = Sql::new(
         r#"INSERT INTO "Preferences" ("Kind", "RowVersion", "UserId", "Value")
            SELECT ?2, 0, ?1, ?3
            WHERE NOT EXISTS (
                SELECT 1 FROM "Preferences" WHERE "UserId" = ?1 AND "Kind" = ?2
            )"#,
-    )
-    .bind(user_id)
-    .bind(i32::from(kind))
-    .bind(&joined)
-    .execute(&mut **tx)
-    .await
-    .map_err(db_err)?;
+    );
+    insert.bind(Value::Text(user_id.to_owned()));
+    insert.bind(Value::Integer(i64::from(i32::from(kind))));
+    insert.bind(Value::Text(joined));
+    conn.execute(&insert)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 
