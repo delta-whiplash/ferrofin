@@ -293,6 +293,13 @@ CREATE TABLE "FerrofinIntroSkipperSegments" (
     PRIMARY KEY ("Id")
 );
 
+CREATE TABLE "FerrofinLiveStreamSessions" (
+    "LiveStreamId" text NOT NULL,
+    "PlaySessionId" text NOT NULL,
+    "SessionId" text NOT NULL,
+    PRIMARY KEY ("LiveStreamId", "SessionId")
+);
+
 CREATE TABLE "FerrofinLiveTvChannels" (
     "AudioCodec" text,
     "ChannelType" text NOT NULL DEFAULT 'Tv',
@@ -476,6 +483,41 @@ CREATE TABLE "FerrofinPluginOfferedItems" (
     "OfferedAt" text NOT NULL,
     "PluginId" text NOT NULL,
     PRIMARY KEY ("ItemId", "PluginId")
+);
+
+CREATE TABLE "FerrofinSessions" (
+    "AdditionalUsers" text NOT NULL DEFAULT '[]',
+    "ApplicationVersion" text,
+    "Capabilities" text NOT NULL DEFAULT '{}',
+    "Client" text,
+    "DeviceId" text NOT NULL,
+    "DeviceName" text,
+    "ExpiresAtMs" bigint NOT NULL,
+    "HasCustomDeviceName" bigint NOT NULL DEFAULT 0,
+    "HeartbeatAtMs" bigint NOT NULL,
+    "Id" text NOT NULL,
+    "IsPlaying" bigint NOT NULL DEFAULT 0,
+    "LastActivityAtMs" bigint NOT NULL,
+    "LastPausedAtMs" bigint,
+    "LastPlaybackCheckInAtMs" bigint NOT NULL,
+    "NowPlayingItem" text,
+    "NowPlayingItemId" text,
+    "NowPlayingQueue" text NOT NULL DEFAULT '[]',
+    "NowViewingItem" text,
+    "OwnerExpiresAtMs" bigint NOT NULL DEFAULT 0,
+    "OwnerInstanceId" text,
+    "PlayState" text NOT NULL DEFAULT '{}',
+    "PlaylistItemId" text,
+    "RemoteEndPoint" text,
+    "RowVersion" bigint NOT NULL DEFAULT 0,
+    "ServerId" text,
+    "SessionKey" text NOT NULL,
+    "SocketCount" bigint NOT NULL DEFAULT 0,
+    "TranscodingInfo" text,
+    "UserId" text,
+    "UserName" text,
+    "UserPrimaryImageTag" text,
+    PRIMARY KEY ("Id")
 );
 
 CREATE TABLE "FerrofinUserDataRetentionKeys" (
@@ -821,6 +863,8 @@ CREATE INDEX "FerrofinIX_IntroSkipperDisabledEpisodes_EpisodeId" ON "FerrofinInt
 
 CREATE INDEX "FerrofinIX_IntroSkipperSegments_ItemId_Type" ON "FerrofinIntroSkipperSegments" ("ItemId", "Type");
 
+CREATE INDEX "FerrofinIX_LiveStreamSessions_SessionId" ON "FerrofinLiveStreamSessions" ("SessionId");
+
 CREATE INDEX "FerrofinIX_LiveTvChannels_TunerHostId" ON "FerrofinLiveTvChannels" ("TunerHostId");
 
 CREATE INDEX "FerrofinIX_LiveTvChannels_TvgId" ON "FerrofinLiveTvChannels" ("TvgId");
@@ -852,6 +896,16 @@ CREATE INDEX "FerrofinIX_RetentionKeys_Kind_Key" ON "FerrofinUserDataRetentionKe
 CREATE INDEX "FerrofinIX_RetentionSnapshots_RetentionDate" ON "FerrofinUserDataRetentionSnapshots" ("RetentionDate");
 
 CREATE INDEX "FerrofinIX_RetentionSnapshots_UserId" ON "FerrofinUserDataRetentionSnapshots" ("UserId");
+
+CREATE INDEX "FerrofinIX_Sessions_DeviceId" ON "FerrofinSessions" ("DeviceId");
+
+CREATE INDEX "FerrofinIX_Sessions_ExpiresAt" ON "FerrofinSessions" ("ExpiresAtMs");
+
+CREATE INDEX "FerrofinIX_Sessions_OwnerExpiresAt" ON "FerrofinSessions" ("OwnerExpiresAtMs");
+
+CREATE UNIQUE INDEX "FerrofinIX_Sessions_SessionKey" ON "FerrofinSessions" ("SessionKey");
+
+CREATE INDEX "FerrofinIX_Sessions_UserId" ON "FerrofinSessions" ("UserId");
 
 CREATE INDEX "FerrofinIX_UserData_UserId" ON "UserData" ("UserId");
 

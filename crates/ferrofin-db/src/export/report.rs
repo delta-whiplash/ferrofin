@@ -7,7 +7,7 @@
 
 /// What each Ferrofin table holds and where Jellyfin keeps the same, if
 /// anywhere, by name.
-const TABLE_NOTES: [(&str, &str); 25] = [
+const TABLE_NOTES: [(&str, &str); 27] = [
     (
         "FerrofinAdoption",
         "which Jellyfin release Ferrofin adopted the database from; nothing Jellyfin needs",
@@ -43,6 +43,10 @@ const TABLE_NOTES: [(&str, &str); 25] = [
     (
         "FerrofinIntroSkipperSegments",
         "Intro Skipper's segments as detected and edited; those it published stay in Jellyfin's MediaSegments",
+    ),
+    (
+        "FerrofinLiveStreamSessions",
+        "which Ferrofin sessions consume each open live stream; Jellyfin keeps this in memory and runs a single server",
     ),
     (
         "FerrofinLiveTvChannels",
@@ -95,6 +99,10 @@ const TABLE_NOTES: [(&str, &str); 25] = [
     (
         "FerrofinPluginOfferedItems",
         "the items each WASM plugin's media analysis was offered; WASM plugins do not run on Jellyfin",
+    ),
+    (
+        "FerrofinSessions",
+        "the live client sessions Ferrofin pods share (who is connected, what they play); Jellyfin keeps them in memory and runs a single server",
     ),
     (
         "FerrofinUserDataRetentionKeys",
