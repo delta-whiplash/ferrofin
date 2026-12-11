@@ -3576,3 +3576,49 @@ async fn add_parent_chain_runs_on_both_backends() {
     exercise_add_parent_chain(&test.db).await;
     test.cleanup().await;
 }
+
+/// `new_box_set_folder_and_id` passes over a folder whose id a row already
+/// owns, on either backend.
+async fn exercise_new_box_set_folder(db: &Database) -> (String, String) {
+    use crate::collection_manager::new_box_set_folder_and_id;
+    use crate::item_type_lookup::IdDerivation;
+
+    let temporary = tempfile::tempdir().expect("tempdir");
+    let collections = temporary.path().join("collections");
+    let collections = collections.to_string_lossy().into_owned();
+    let mode = IdDerivation::LegacyLowercase;
+    let (path, id) = new_box_set_folder_and_id(db, &mode, &collections, "Heat")
+        .await
+        .expect("folder");
+    let mut connection = db.acquire_writer().await.expect("writer");
+    insert_stub_item(&mut connection, id, "BoxSet").await;
+    drop(connection);
+    let (second_path, second_id) = new_box_set_folder_and_id(db, &mode, &collections, "Heat")
+        .await
+        .expect("second folder");
+    assert_ne!(path, second_path, "the taken folder is passed over");
+    assert_ne!(id, second_id);
+    let name = |path: &str| {
+        std::path::Path::new(path)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    };
+    (name(&path), name(&second_path))
+}
+
+#[tokio::test]
+async fn new_box_set_folder_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let expected = exercise_new_box_set_folder(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let actual = exercise_new_box_set_folder(&test.db).await;
+    test.cleanup().await;
+    assert_eq!(expected, actual);
+}
