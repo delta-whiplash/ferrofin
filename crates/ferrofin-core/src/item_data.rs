@@ -1123,20 +1123,33 @@ pub(crate) async fn playlist_ownership(
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub(crate) async fn merge_playlist_shares_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     playlist: Uuid,
     file: &[ferrofin_model::entities_media::PlaylistUserPermissions],
     replace: bool,
 ) -> Result<(), ServiceError> {
     let playlist_db = guid_to_db(playlist);
-    let stored: Vec<(String, bool)> = sqlx::query_as(
+    let order = match conn.dialect() {
+        ferrofin_db::backend::DbDialect::Sqlite => "rowid",
+        ferrofin_db::backend::DbDialect::Postgres => r#""UserId""#,
+    };
+    let mut read = Sql::new(format!(
         r#"SELECT "UserId", "CanEdit" FROM "FerrofinPlaylistShares"
-           WHERE "PlaylistId" = ?1 ORDER BY rowid"#,
-    )
-    .bind(&playlist_db)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(db_err)?;
+           WHERE "PlaylistId" = ?1 ORDER BY {order}"#
+    ));
+    read.bind(DbValue::Text(playlist_db.clone()));
+    let stored: Vec<(String, bool)> = conn
+        .fetch_all(&read)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .iter()
+        .map(|row| {
+            (
+                row.text("UserId").unwrap_or_default().to_owned(),
+                row.integer("CanEdit").is_some_and(|value| value != 0),
+            )
+        })
+        .collect();
     let mut merged: Vec<(Uuid, bool)> = file.iter().map(|s| (s.user_id, s.can_edit)).collect();
     if !replace && !stored.is_empty() {
         merged.extend(
@@ -1147,11 +1160,11 @@ pub(crate) async fn merge_playlist_shares_in(
         let mut seen = std::collections::HashSet::new();
         merged.retain(|(user, _)| seen.insert(*user));
     }
-    sqlx::query(r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1"#)
-        .bind(&playlist_db)
-        .execute(&mut *conn)
+    let mut delete = Sql::new(r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1"#);
+    delete.bind(DbValue::Text(playlist_db.clone()));
+    conn.execute(&delete)
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     add_listed_shares_in(conn, &playlist_db, &merged).await?;
     sync_container_data_in(conn, playlist).await
 }
