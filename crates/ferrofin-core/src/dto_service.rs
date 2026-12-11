@@ -57,7 +57,10 @@ use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::base_items::{BaseItemEntity, BaseItemImageInfoEntity};
+use ferrofin_db::executor::DbRow;
+use ferrofin_db::transfer::Value;
 
 use crate::virtual_paths::VirtualPathExpander;
 use ferrofin_db::entities::users::UserEntity;
@@ -84,7 +87,6 @@ use ferrofin_traits::persistence::{ExtraCounts, ItemCountService, NameItemRow};
 use ferrofin_traits::trickplay::TrickplayManager;
 use ferrofin_util::directory_path::DirectoryPath;
 
-use crate::db_error::db_err;
 use crate::item_type_lookup::kind_from_type_name;
 
 /// How the projected rows were read, which decides what upstream had loaded
@@ -1462,19 +1464,54 @@ impl FerrofinDtoService {
         item_ids: &[Uuid],
     ) -> Result<HashMap<Uuid, Vec<ItemImageInfo>>, ServiceError> {
         let mut map: HashMap<Uuid, Vec<ItemImageInfo>> = HashMap::with_capacity(item_ids.len());
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|error| ServiceError::Backend(error.to_string()))?;
         for chunk in ferrofin_db::padded_in_chunks(item_ids) {
             let placeholders = ferrofin_db::numbered_placeholders(1..=chunk.len());
-            let mut query = sqlx::query_as::<_, BaseItemImageInfoEntity>(sqlx::AssertSqlSafe(
-                crate::item_repository::images_of_items_sql(&placeholders),
-            ));
+            let text = match connection.dialect() {
+                ferrofin_db::backend::DbDialect::Sqlite => {
+                    crate::item_repository::images_of_items_sql(&placeholders)
+                }
+                // PostgreSQL has no rowid: order by the row's own key, a stable
+                // order, where SQLite keeps insertion order.
+                ferrofin_db::backend::DbDialect::Postgres => format!(
+                    r#"SELECT * FROM "BaseItemImageInfos"
+                       WHERE "ItemId" IN ({placeholders})
+                       ORDER BY "ItemId", "ImageType", "Id""#
+                ),
+            };
+            let mut query = Sql::new(text);
             for id in chunk {
-                query = query.bind(guid_to_db(*id));
+                query.bind(Value::Text(guid_to_db(*id)));
             }
-            let rows = query.fetch_all(self.db.pool()).await.map_err(db_err)?;
-            for row in rows {
-                if let Ok(item_id) = Uuid::parse_str(&row.item_id) {
+            let hydrate = |row: &DbRow| BaseItemImageInfoEntity {
+                id: row.text("Id").unwrap_or_default().to_owned(),
+                blurhash: match row.get("Blurhash") {
+                    Some(Value::Blob(blob)) => Some(blob.clone()),
+                    _ => None,
+                },
+                date_modified: ferrofin_db::store::opt_datetime_from_db(row.text("DateModified")),
+                height: row.integer("Height").unwrap_or_default(),
+                image_type: row
+                    .integer("ImageType")
+                    .and_then(|disc| i32::try_from(disc).ok())
+                    .unwrap_or_default(),
+                item_id: row.text("ItemId").unwrap_or_default().to_owned(),
+                path: row.text("Path").unwrap_or_default().to_owned(),
+                width: row.integer("Width").unwrap_or_default(),
+            };
+            for row in connection
+                .fetch_all(&query)
+                .await
+                .map_err(|error| ServiceError::Backend(error.to_string()))?
+            {
+                let entity = hydrate(&row);
+                if let Ok(item_id) = Uuid::parse_str(&entity.item_id) {
                     map.entry(item_id).or_default().push(
-                        crate::item_repository::image_info_from_row(row, &self.virtual_paths),
+                        crate::item_repository::image_info_from_row(entity, &self.virtual_paths),
                     );
                 }
             }
@@ -3459,19 +3496,36 @@ impl FerrofinDtoService {
         if item_ids.is_empty() {
             return Ok(map);
         }
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|error| ServiceError::Backend(error.to_string()))?;
         for chunk in ferrofin_db::padded_in_chunks(item_ids) {
             let ph = ferrofin_db::numbered_placeholders(1..=chunk.len());
-            let sql = format!(
+            let mut query = Sql::new(format!(
                 r#"SELECT "ItemId", "ProviderId", "ProviderValue" FROM "BaseItemProviders"
                    WHERE "ItemId" IN ({ph})"#,
-            );
-            let mut query = sqlx::query_as::<_, (String, String, String)>(sqlx::AssertSqlSafe(sql));
+            ));
             for id in chunk {
-                query = query.bind(guid_to_db(*id));
+                query.bind(Value::Text(guid_to_db(*id)));
             }
-            for (item_id, key, value) in query.fetch_all(self.db.pool()).await.map_err(db_err)? {
-                if let Ok(id) = Uuid::parse_str(&item_id) {
-                    map.entry(id).or_default().push((key, value));
+            for row in connection
+                .fetch_all(&query)
+                .await
+                .map_err(|error| ServiceError::Backend(error.to_string()))?
+            {
+                let (Some(item_id), Some(key), Some(value)) = (
+                    row.text("ItemId"),
+                    row.text("ProviderId"),
+                    row.text("ProviderValue"),
+                ) else {
+                    continue;
+                };
+                if let Ok(id) = Uuid::parse_str(item_id) {
+                    map.entry(id)
+                        .or_default()
+                        .push((key.to_owned(), value.to_owned()));
                 }
             }
         }
@@ -14081,5 +14135,164 @@ mod tests {
             playlists_view_display_parent(&item),
             found.then_some(Uuid::from_u128(0xabc))
         );
+    }
+
+    /// Seeds one item with two images and two provider ids through portable
+    /// `Sql`, then reads both back through the service's batch paths: the
+    /// image rows in `(ImageType, rowid)` order, the provider pairs.
+    async fn exercise_batch_reads(
+        db: &Database,
+    ) -> (
+        Vec<(ImageType, String, Option<String>, i32, i32)>,
+        Vec<(String, String)>,
+    ) {
+        let item = Uuid::from_u128(0x0D70);
+        let mut connection = db.acquire_writer().await.expect("writer");
+        let mut insert_item = Sql::new(
+            r#"INSERT INTO "BaseItems"
+               ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+                "IsSeries", "IsVirtualItem", "Type")
+               VALUES (?, 0, 0, 0, 0, 0, 0, 0, 'Movie')"#,
+        );
+        insert_item.bind(Value::Text(guid_to_db(item)));
+        connection.execute(&insert_item).await.expect("item");
+        for (id, image_type, path, blurhash) in [
+            ("image-a", ImageType::Primary, "/primary.jpg", "LKO2"),
+            ("image-b", ImageType::Backdrop, "/backdrop.jpg", ""),
+        ] {
+            let mut image = Sql::new(
+                r#"INSERT INTO "BaseItemImageInfos"
+                   ("Id", "ItemId", "ImageType", "Path", "Width", "Height", "Blurhash")
+                   VALUES (?, ?, ?, ?, 400, 200, ?)"#,
+            );
+            image
+                .bind(Value::Text(id.to_owned()))
+                .bind(Value::Text(guid_to_db(item)))
+                .bind(Value::Integer(i64::from(image_type.json_value())))
+                .bind(Value::Text(path.to_owned()))
+                .bind_typed(
+                    if blurhash.is_empty() {
+                        Value::Null
+                    } else {
+                        Value::Blob(blurhash.as_bytes().to_vec())
+                    },
+                    "bytea",
+                );
+            connection.execute(&image).await.expect("image");
+        }
+        for (provider, value) in [("Tmdb", "42"), ("Imdb", "tt1")] {
+            let mut row = Sql::new(
+                r#"INSERT INTO "BaseItemProviders" ("ItemId", "ProviderId", "ProviderValue")
+                   VALUES (?, ?, ?)"#,
+            );
+            row.bind(Value::Text(guid_to_db(item)))
+                .bind(Value::Text(provider.to_owned()))
+                .bind(Value::Text(value.to_owned()));
+            connection.execute(&row).await.expect("provider");
+        }
+        drop(connection);
+
+        let svc = service(db.clone());
+        let mut images = svc.load_images_batch(&[item]).await.expect("images");
+        let mut providers = svc
+            .load_provider_ids_batch(&[item])
+            .await
+            .expect("provider ids");
+        providers.get_mut(&item).expect("provider rows").sort();
+        (
+            images
+                .remove(&item)
+                .expect("image rows")
+                .into_iter()
+                .map(|image| {
+                    (
+                        image.image_type,
+                        image.path,
+                        image.blur_hash,
+                        image.width,
+                        image.height,
+                    )
+                })
+                .collect(),
+            providers.remove(&item).expect("provider rows"),
+        )
+    }
+
+    /// The two SQL reads the DTO service runs itself return the same rows on
+    /// either backend.
+    #[tokio::test]
+    async fn image_and_provider_batches_read_on_both_backends() {
+        use ferrofin_db::backend::DbDialect;
+        use sqlx::{AssertSqlSafe, Connection as _};
+
+        let sqlite = test_db().await;
+        let expected = exercise_batch_reads(&sqlite).await;
+        assert_eq!(
+            expected,
+            (
+                vec![
+                    (
+                        ImageType::Primary,
+                        "/primary.jpg".to_owned(),
+                        Some("LKO2".to_owned()),
+                        400,
+                        200
+                    ),
+                    (
+                        ImageType::Backdrop,
+                        "/backdrop.jpg".to_owned(),
+                        None,
+                        400,
+                        200
+                    ),
+                ],
+                vec![
+                    ("Imdb".to_owned(), "tt1".to_owned()),
+                    ("Tmdb".to_owned(), "42".to_owned())
+                ],
+            )
+        );
+
+        let Some(url) = std::env::var("FERROFIN_TEST_DATABASE_URL").ok() else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        let schema = format!("dto_{}", std::process::id());
+        let mut admin = sqlx::PgConnection::connect(&url)
+            .await
+            .expect("admin connection");
+        for statement in [
+            format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"),
+            format!("CREATE SCHEMA \"{schema}\""),
+        ] {
+            sqlx::query(AssertSqlSafe(statement))
+                .execute(&mut admin)
+                .await
+                .expect("admin statement");
+        }
+        let postgres = Database::connect_postgres_in_schema(&url, &schema)
+            .await
+            .expect("postgres database");
+        let in_memory = Database::connect_in_memory().await.expect("sqlite");
+        in_memory.run_migrations().await.expect("migrate");
+        let model = ferrofin_db::pg_schema::read_sqlite(in_memory.pool())
+            .await
+            .expect("read schema");
+        let mut connection = postgres.acquire().await.expect("acquire");
+        assert_eq!(connection.dialect(), DbDialect::Postgres);
+        for statement in ferrofin_db::pg_schema::translate(&model) {
+            connection
+                .execute(&Sql::new(statement))
+                .await
+                .expect("apply schema");
+        }
+        drop(connection);
+        let actual = exercise_batch_reads(&postgres).await;
+        drop(postgres);
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+            .execute(&mut admin)
+            .await
+            .ok();
+        assert_eq!(expected, actual);
     }
 }
