@@ -460,6 +460,7 @@ CREATE TABLE "FerrofinPlaybackSessions" (
 CREATE TABLE "FerrofinPlaylistShares" (
     "CanEdit" bigint NOT NULL DEFAULT 0,
     "PlaylistId" text NOT NULL,
+    "SortOrder" bigint NOT NULL DEFAULT 0,
     "UserId" text NOT NULL,
     PRIMARY KEY ("PlaylistId", "UserId")
 );

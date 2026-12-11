@@ -1004,12 +1004,12 @@ async fn playlist_permissions_import_on_both_backends() {
 }
 
 /// The playlist's `Data` is re-derived from the permission tables, with the
-/// shares in a stable order on both backends.
+/// shares in their given order on both backends.
 async fn exercise_sync_playlist(db: &Database) -> serde_json::Value {
     use ferrofin_db::store::guid_to_db;
     use ferrofin_model::data::BaseItemKind;
 
-    use crate::item_data::sync_container_data_in;
+    use crate::item_data::{add_listed_shares_in, json_guid, sync_container_data_in};
     use crate::item_type_lookup::stored_type_name;
 
     let playlist = uuid::Uuid::from_u128(0x9000);
@@ -1037,18 +1037,15 @@ async fn exercise_sync_playlist(db: &Database) -> serde_json::Value {
             r#"{"Shares":[{"UserId":"stale","CanEdit":false}]}"#.to_owned(),
         ));
     connection.execute(&insert).await.expect("playlist");
-    // Two shares, inserted in reverse order of their ids.
-    for (user, can_edit) in [(last, 1_i64), (first, 0_i64)] {
-        let mut insert = Sql::new(
-            r#"INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit")
-               VALUES (?, ?, ?)"#,
-        );
-        insert
-            .bind(Value::Text(guid_to_db(playlist)))
-            .bind(Value::Text(guid_to_db(user)))
-            .bind(Value::Integer(can_edit));
-        connection.execute(&insert).await.expect("share");
-    }
+    // Two shares, stored in the given order: `last` first, though its id sorts
+    // after `first`'s.
+    add_listed_shares_in(
+        &mut connection,
+        &guid_to_db(playlist),
+        &[(last, true), (first, false)],
+    )
+    .await
+    .expect("shares");
     drop(connection);
 
     let mut connection = db.acquire_writer().await.expect("writer");
@@ -1058,7 +1055,20 @@ async fn exercise_sync_playlist(db: &Database) -> serde_json::Value {
     let mut select = Sql::new(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?"#);
     select.bind(Value::Text(guid_to_db(playlist)));
     let rows = connection.fetch_all(&select).await.expect("read");
-    serde_json::from_str(rows[0].text("Data").unwrap_or_default()).expect("json")
+    let data: serde_json::Value =
+        serde_json::from_str(rows[0].text("Data").unwrap_or_default()).expect("json");
+    let ids: Vec<&str> = data["Shares"]
+        .as_array()
+        .expect("shares")
+        .iter()
+        .map(|share| share["UserId"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        ids,
+        [json_guid(last), json_guid(first)],
+        "the given order, not user-id order: {ids:?}"
+    );
+    data
 }
 
 #[tokio::test]
@@ -1067,12 +1077,7 @@ async fn playlist_data_syncs_on_both_backends() {
     sqlite.run_migrations().await.expect("migrate");
     let expected = exercise_sync_playlist(&sqlite).await;
     let shares = expected["Shares"].as_array().expect("shares");
-    assert_eq!(shares.len(), 2);
-    let ids: Vec<&str> = shares
-        .iter()
-        .map(|share| share["UserId"].as_str().unwrap_or_default())
-        .collect();
-    assert!(ids[0] < ids[1], "stable order by UserId: {ids:?}");
+    assert_eq!(shares.len(), 2, "both shares were synced");
 
     let Some(test) = PostgresTest::new().await else {
         eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
@@ -2695,16 +2700,17 @@ async fn exercise_playlist_shares(db: &Database) -> (Vec<(String, bool)>, Vec<St
         .bind(Value::Text(guid_to_db(playlist)))
         .bind(Value::Text(guid_to_db(owner)));
     connection.execute(&insert).await.expect("permissions");
-    // Ascending user id, so the rowid order and the user-id order agree.
-    for (user, can_edit) in [(first, 1_i64), (second, 0_i64)] {
+    // Stored in the given order: first, then second.
+    for (position, (user, can_edit)) in [(first, 1_i64), (second, 0_i64)].into_iter().enumerate() {
         let mut insert = Sql::new(
-            r#"INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit")
-               VALUES (?, ?, ?)"#,
+            r#"INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit", "SortOrder")
+               VALUES (?, ?, ?, ?)"#,
         );
         insert
             .bind(Value::Text(guid_to_db(playlist)))
             .bind(Value::Text(guid_to_db(user)))
-            .bind(Value::Integer(can_edit));
+            .bind(Value::Integer(can_edit))
+            .bind(Value::Integer(i64::try_from(position).unwrap_or(i64::MAX)));
         connection.execute(&insert).await.expect("share");
     }
     drop(connection);
@@ -3347,8 +3353,8 @@ async fn exercise_item_repository(db: &Database) {
     meta.bind(Value::Text(guid_to_db(user)));
     connection.execute(&meta).await.expect("playlist meta");
     let mut share = Sql::new(
-        r#"INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit")
-           VALUES (?, ?, 1)"#,
+        r#"INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit", "SortOrder")
+           VALUES (?, ?, 1, 0)"#,
     );
     share.bind(Value::Text(guid_to_db(playlist)));
     share.bind(Value::Text(guid_to_db(user)));
@@ -4051,9 +4057,10 @@ async fn exercise_playlist_permissions(db: &Database) -> (bool, usize, Vec<Strin
     use crate::item_data::{playlist_permissions_in, share_playlist_in};
 
     let playlist = uuid::Uuid::from_u128(0xB301);
-    // Ascending ids, so SQLite's rowid order and PostgreSQL's user-id order agree.
-    let first = uuid::Uuid::from_u128(0xB310);
-    let second = uuid::Uuid::from_u128(0xB311);
+    // `second` sorts before `first` by id, so only the stored share order can
+    // put `first` first.
+    let first = uuid::Uuid::from_u128(0xB311);
+    let second = uuid::Uuid::from_u128(0xB310);
     let deleted = uuid::Uuid::from_u128(0xB312);
     let mut connection = db.acquire_writer().await.expect("writer");
     for table in ["FerrofinPlaylistShares", "FerrofinPlaylists"] {
@@ -4177,14 +4184,22 @@ async fn exercise_hand_playlist_to(db: &Database) -> Vec<String> {
 
     let mut read = Sql::new(
         r#"SELECT "UserId" FROM "FerrofinPlaylistShares"
-           WHERE "PlaylistId" = ? ORDER BY "UserId""#,
+           WHERE "PlaylistId" = ? ORDER BY "SortOrder""#,
     );
     read.bind(Value::Text(guid_to_db(playlist)));
     let rows = connection.fetch_all(&read).await.expect("shares");
-    let shares: Vec<String> = rows
+    let shares: Vec<uuid::Uuid> = rows
         .iter()
-        .filter_map(|row| row.text("UserId").map(str::to_owned))
+        .filter_map(|row| {
+            row.text("UserId")
+                .and_then(|user| uuid::Uuid::parse_str(user).ok())
+        })
         .collect();
+    assert_eq!(
+        shares,
+        [first, third],
+        "the remaining shares in share order"
+    );
 
     let mut read = Sql::new(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?"#);
     read.bind(Value::Text(guid_to_db(playlist)));
@@ -4198,7 +4213,7 @@ async fn exercise_hand_playlist_to(db: &Database) -> Vec<String> {
             .and_then(|owner| uuid::Uuid::parse_str(owner).ok()),
         Some(heir)
     );
-    shares
+    shares.into_iter().map(|share| share.to_string()).collect()
 }
 
 #[tokio::test]

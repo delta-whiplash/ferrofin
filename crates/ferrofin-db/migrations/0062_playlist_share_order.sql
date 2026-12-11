@@ -1,0 +1,23 @@
+-- 0062: give a playlist's shares an explicit order, "SortOrder".
+--
+-- C# `Playlist.Shares` is an ordered list: a create or an update stores the
+-- request's order, `AddUserToShares` moves a re-shared user to the end, and an
+-- owner hand-over rewrites the rest editors first (a stable
+-- `OrderByDescending(x => x.CanEdit)`). Ferrofin kept that order in the share
+-- row's rowid, and every reader and the `Data` sync read it back in rowid
+-- order. PostgreSQL has no rowid, so a port that ordered by user id instead
+-- changed the order upstream keeps, and `Data` no longer agreed with the rows
+-- (docs/investigations/postgres-ha-distributed.md, "Risks and open
+-- questions"). The order becomes a column both backends read and write;
+-- `FerrofinPlaylistShares` is Ferrofin-own, so a migration may change it.
+--
+-- The backfill is SQLite's rowid, the order every existing share was written
+-- in. PostgreSQL builds its schema from the chain's final shape (it runs no
+-- migration), so the backfill only ever runs on SQLite.
+--
+-- Expand: the column is additive with a default, and the previous version
+-- neither reads nor writes it. A share the previous version writes while both
+-- run gets 0 and sorts first until the playlist's shares next change, which
+-- rewrites their whole order; no row or permission is lost.
+ALTER TABLE "FerrofinPlaylistShares" ADD COLUMN "SortOrder" INTEGER NOT NULL DEFAULT 0;
+UPDATE "FerrofinPlaylistShares" SET "SortOrder" = rowid;
