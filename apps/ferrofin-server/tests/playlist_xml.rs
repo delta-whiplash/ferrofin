@@ -144,7 +144,7 @@ async fn credit_rows(db: &Database, item: Uuid) -> i64 {
 async fn shares(db: &Database, playlist: Uuid) -> Vec<(Uuid, bool)> {
     let rows: Vec<(String, bool)> = sqlx::query_as(
         r#"SELECT "UserId", "CanEdit" FROM "FerrofinPlaylistShares"
-           WHERE "PlaylistId" = ?1 ORDER BY rowid"#,
+           WHERE "PlaylistId" = ?1 ORDER BY "SortOrder""#,
     )
     .bind(guid_to_db(playlist))
     .fetch_all(db.pool())

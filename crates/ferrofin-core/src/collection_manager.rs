@@ -2182,16 +2182,11 @@ impl PlaylistManager for FerrofinPlaylistManager {
             .acquire()
             .await
             .map_err(|e| ServiceError::Backend(e.to_string()))?;
-        // PostgreSQL has no rowid: the user id is the stable order (the
-        // share's own key part), as the `Data` sync reads it.
-        let order = match connection.dialect() {
-            ferrofin_db::backend::DbDialect::Sqlite => "rowid",
-            ferrofin_db::backend::DbDialect::Postgres => r#""UserId""#,
-        };
-        let mut sql = Sql::new(format!(
+        // The playlist's `Shares` order, stored on each share row.
+        let mut sql = Sql::new(
             r#"SELECT "UserId", "CanEdit" FROM "FerrofinPlaylistShares"
-               WHERE "PlaylistId" = ?1 ORDER BY {order}"#
-        ));
+               WHERE "PlaylistId" = ?1 ORDER BY "SortOrder""#,
+        );
         sql.bind(Value::Text(guid_to_db(playlist_id)));
         let rows = connection
             .fetch_all(&sql)
