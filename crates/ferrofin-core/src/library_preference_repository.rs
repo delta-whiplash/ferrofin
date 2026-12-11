@@ -2,7 +2,9 @@
 //! renamed (C# `LibraryStructureController.ReplaceLibraryIdInUserPreferencesAsync`).
 
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::enums::PreferenceKind;
+use ferrofin_db::transfer::Value;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::error::ServiceError;
 use uuid::Uuid;
@@ -24,12 +26,30 @@ pub(crate) async fn library_at(
     db: &Database,
     path: &str,
 ) -> Result<Option<(Uuid, Option<String>)>, ServiceError> {
-    let rows: Vec<(String, Option<String>, Option<String>)> =
-        sqlx::query_as(r#"SELECT "Id", "Name", "Path" FROM "BaseItems" WHERE "Type" = ?1"#)
-            .bind(stored_type_name(BaseItemKind::CollectionFolder).unwrap_or_default())
-            .fetch_all(db.pool())
-            .await
-            .map_err(db_err)?;
+    let mut connection = db
+        .acquire()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut sql = Sql::new(r#"SELECT "Id", "Name", "Path" FROM "BaseItems" WHERE "Type" = ?1"#);
+    sql.bind(Value::Text(
+        stored_type_name(BaseItemKind::CollectionFolder)
+            .unwrap_or_default()
+            .to_owned(),
+    ));
+    let rows: Vec<(String, Option<String>, Option<String>)> = connection
+        .fetch_all(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .iter()
+        .map(|row| {
+            (
+                row.text("Id").unwrap_or_default().to_owned(),
+                row.text("Name").map(str::to_owned),
+                row.text("Path").map(str::to_owned),
+            )
+        })
+        .collect();
+    drop(connection);
     let at = |exact: bool| {
         rows.iter().find(|(_, _, stored)| {
             stored.as_deref().is_some_and(|stored| {
