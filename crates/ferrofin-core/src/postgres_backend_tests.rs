@@ -3341,3 +3341,100 @@ async fn playlist_permissions_runs_on_both_backends() {
     test.cleanup().await;
     assert_eq!(expected, actual);
 }
+
+/// `hand_playlist_to_in` makes the heir the owner, drops its share, keeps the
+/// rest editors first and re-syncs `Data`, on either backend.
+async fn exercise_hand_playlist_to(db: &Database) -> Vec<String> {
+    use ferrofin_db::store::guid_to_db;
+
+    use crate::item_data::{hand_playlist_to_in, share_playlist_in};
+
+    let playlist = uuid::Uuid::from_u128(0xB401);
+    let first = uuid::Uuid::from_u128(0xB410);
+    let heir = uuid::Uuid::from_u128(0xB411);
+    let third = uuid::Uuid::from_u128(0xB412);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    for table in ["FerrofinPlaylistShares", "FerrofinPlaylists"] {
+        connection
+            .execute(&Sql::new(format!("DELETE FROM \"{table}\"")))
+            .await
+            .expect("clear");
+    }
+    let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?"#);
+    clear.bind(Value::Text(guid_to_db(playlist)));
+    connection.execute(&clear).await.expect("clear playlist");
+    insert_stub_item(&mut connection, playlist, "Playlist").await;
+    for user in [first, heir, third] {
+        seed_user(&mut connection, user).await;
+    }
+    let playlist_type =
+        crate::item_type_lookup::stored_type_name(ferrofin_model::data::BaseItemKind::Playlist)
+            .unwrap_or_default();
+    let mut retype = Sql::new(r#"UPDATE "BaseItems" SET "Type" = ? WHERE "Id" = ?"#);
+    retype.bind(Value::Text(playlist_type.to_owned()));
+    retype.bind(Value::Text(guid_to_db(playlist)));
+    connection.execute(&retype).await.expect("playlist type");
+    let mut owner = Sql::new(
+        r#"INSERT INTO "FerrofinPlaylists" ("PlaylistId", "OwnerUserId", "OpenAccess")
+           VALUES (?, ?, 0)"#,
+    );
+    owner.bind(Value::Text(guid_to_db(playlist)));
+    owner.bind(Value::Text(guid_to_db(first)));
+    connection.execute(&owner).await.expect("permissions");
+    for (user, can_edit) in [(first, true), (heir, false), (third, true)] {
+        share_playlist_in(&mut connection, playlist, user, can_edit)
+            .await
+            .expect("share");
+    }
+
+    hand_playlist_to_in(&mut connection, playlist, heir)
+        .await
+        .expect("hand over");
+
+    let mut read =
+        Sql::new(r#"SELECT "OwnerUserId" FROM "FerrofinPlaylists" WHERE "PlaylistId" = ?"#);
+    read.bind(Value::Text(guid_to_db(playlist)));
+    let rows = connection.fetch_all(&read).await.expect("owner");
+    assert_eq!(rows[0].text("OwnerUserId"), Some(guid_to_db(heir).as_str()));
+
+    let mut read = Sql::new(
+        r#"SELECT "UserId" FROM "FerrofinPlaylistShares"
+           WHERE "PlaylistId" = ? ORDER BY "UserId""#,
+    );
+    read.bind(Value::Text(guid_to_db(playlist)));
+    let rows = connection.fetch_all(&read).await.expect("shares");
+    let shares: Vec<String> = rows
+        .iter()
+        .filter_map(|row| row.text("UserId").map(str::to_owned))
+        .collect();
+
+    let mut read = Sql::new(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?"#);
+    read.bind(Value::Text(guid_to_db(playlist)));
+    let rows = connection.fetch_all(&read).await.expect("data");
+    let data: serde_json::Value =
+        serde_json::from_str(rows[0].text("Data").unwrap_or_default()).expect("json");
+    assert_eq!(data["Shares"].as_array().map_or(0, Vec::len), 2);
+    assert_eq!(
+        data["OwnerUserId"]
+            .as_str()
+            .and_then(|owner| uuid::Uuid::parse_str(owner).ok()),
+        Some(heir)
+    );
+    shares
+}
+
+#[tokio::test]
+async fn hand_playlist_to_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let expected = exercise_hand_playlist_to(&sqlite).await;
+    assert_eq!(expected.len(), 2);
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let actual = exercise_hand_playlist_to(&test.db).await;
+    test.cleanup().await;
+    assert_eq!(expected, actual);
+}
