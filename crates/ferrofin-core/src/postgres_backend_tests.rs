@@ -8,7 +8,7 @@
 use ferrofin_db::Database;
 use ferrofin_db::backend::DbDialect;
 use ferrofin_db::dialect::Sql;
-use ferrofin_db::executor::DbConnection;
+use ferrofin_db::executor::{DbConnection, DbExec};
 use ferrofin_db::transfer::Value;
 
 /// A PostgreSQL database for one test, with its schema name to clean up.
@@ -2817,5 +2817,80 @@ async fn row_exists_reads_either_backend() {
         return;
     };
     exercise_row_exists(&test.db).await;
+    test.cleanup().await;
+}
+
+/// Inserts a minimal `BaseItems` row (the NOT NULL columns and `Type`) through
+/// the neutral connection.
+async fn insert_stub_item(connection: &mut dyn DbExec, id: uuid::Uuid, kind: &str) {
+    use ferrofin_db::store::guid_to_db;
+
+    let mut insert = Sql::new(
+        r#"INSERT INTO "BaseItems"
+           ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+            "IsSeries", "IsVirtualItem", "Type")
+           VALUES (?, 0, 0, 0, 0, 0, 0, 0, ?)"#,
+    );
+    insert
+        .bind(Value::Text(guid_to_db(id)))
+        .bind(Value::Text(kind.to_owned()));
+    connection.execute(&insert).await.expect("stub item");
+}
+
+/// `add_ancestors_in` records every ancestor that has a row and skips one that
+/// has none.
+async fn exercise_add_ancestors(db: &Database) {
+    use ferrofin_db::store::guid_to_db;
+
+    use crate::library_structure_repository::add_ancestors_in;
+
+    let item = uuid::Uuid::from_u128(0xAC01);
+    let first = uuid::Uuid::from_u128(0xAC02);
+    let second = uuid::Uuid::from_u128(0xAC03);
+    let missing = uuid::Uuid::from_u128(0xAC04);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "AncestorIds""#))
+        .await
+        .expect("clear ancestors");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "BaseItems""#))
+        .await
+        .expect("clear items");
+    for (id, kind) in [
+        (item, "Playlist"),
+        (first, "Folder"),
+        (second, "CollectionFolder"),
+    ] {
+        insert_stub_item(&mut connection, id, kind).await;
+    }
+
+    add_ancestors_in(&mut connection, item, &[first, second, missing])
+        .await
+        .expect("ancestors");
+
+    let mut read = Sql::new(
+        r#"SELECT "ParentItemId" FROM "AncestorIds" WHERE "ItemId" = ? ORDER BY "ParentItemId""#,
+    );
+    read.bind(Value::Text(guid_to_db(item)));
+    let rows = connection.fetch_all(&read).await.expect("read");
+    let ids: Vec<String> = rows
+        .iter()
+        .filter_map(|row| row.text("ParentItemId").map(str::to_owned))
+        .collect();
+    assert_eq!(ids, vec![guid_to_db(first), guid_to_db(second)]);
+}
+
+#[tokio::test]
+async fn add_ancestors_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_add_ancestors(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_add_ancestors(&test.db).await;
     test.cleanup().await;
 }

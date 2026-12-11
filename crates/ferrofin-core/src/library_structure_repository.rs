@@ -10,7 +10,10 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use ferrofin_db::{
     Database,
+    dialect::{Sql, insert_or_ignore},
+    executor::DbExec,
     store::{datetime_to_db, guid_to_db},
+    transfer::Value,
 };
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::error::ServiceError;
@@ -318,20 +321,23 @@ pub(crate) async fn add_parent_chain_in(
 /// and the libraries it belongs to. An ancestor with no row yet is skipped, as
 /// a key to it could not be stored.
 pub(crate) async fn add_ancestors_in(
-    connection: &mut sqlx::SqliteConnection,
+    connection: &mut dyn DbExec,
     item: Uuid,
     ancestors: &[Uuid],
 ) -> Result<(), ServiceError> {
+    let dialect = connection.dialect();
     for ancestor in ancestors {
-        sqlx::query(
-            r#"INSERT OR IGNORE INTO "AncestorIds" ("ItemId", "ParentItemId")
+        let mut sql = Sql::new(insert_or_ignore(
+            r#"INTO "AncestorIds" ("ItemId", "ParentItemId")
                SELECT ?1, "Id" FROM "BaseItems" WHERE "Id" = ?2"#,
-        )
-        .bind(guid_to_db(item))
-        .bind(guid_to_db(*ancestor))
-        .execute(&mut *connection)
-        .await
-        .map_err(db_err)?;
+            dialect,
+        ));
+        sql.bind(Value::Text(guid_to_db(item)));
+        sql.bind(Value::Text(guid_to_db(*ancestor)));
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
     }
     Ok(())
 }
