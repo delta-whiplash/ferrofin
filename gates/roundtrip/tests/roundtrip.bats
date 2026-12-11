@@ -13,6 +13,12 @@ setup() {
   cd "$TMP" || exit 1   # the files a test writes stay in its own directory
   mkdir -p bin state fixtures/media
   ln -s "$BATS_TEST_DIRNAME/fake_docker" bin/docker
+  cat > bin/psql <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_STATE/psql"
+exit 0
+EOF
+  chmod +x bin/psql
   export FAKE_STATE=$TMP/state PATH=$TMP/bin:$PATH
   for spec in jellyfin-10.11.8:10.11.8 jellyfin-12.4-from-123:12.2.0; do
     python3 "$BATS_TEST_DIRNAME/fake_server.py" copy "fixtures/${spec%%:*}"
@@ -268,6 +274,21 @@ EOS
   [ ! -e "$TMP/w" ]
 }
 
+@test "run.sh: --via-postgres without a PostgreSQL URL is refused, and nothing starts" {
+  run --separate-stderr run_gate "$TMP/w" --via-postgres
+  [ "$status" -eq 2 ]
+  # shellcheck disable=SC2154  # $stderr is set by bats' run --separate-stderr
+  [[ "$stderr" == *"--via-postgres needs a PostgreSQL URL"* ]]
+  run --separate-stderr run_gate "$TMP/w" --postgres-url postgres://ferrofin:ferrofin@127.0.0.1:55432/ferrofin
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"--postgres-url needs --via-postgres"* ]]
+  run --separate-stderr run_gate "$TMP/w" --via-postgres --postgres-url sqlite:///tmp/x.db
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"must start with postgres://"* ]]
+  [ ! -e "$TMP/w" ]
+  [ ! -e state/calls ]
+}
+
 # --- whole runs ------------------------------------------------------------------------------------
 
 @test "run.sh: the Debian-layout route runs Ferrofin and its export with the configuration apart, and returns to /config" {
@@ -432,6 +453,40 @@ EOS
   [ "$(started rt-both-)" = "$(removed rt-both-)" ]
   [ "$(started rt-both- | wc -l)" -eq 8 ]   # per route Ferrofin, the export and Jellyfin twice
   grep -qx 'rmi ferrofin-roundtrip:both' state/calls
+}
+
+@test "run.sh: --via-postgres copies the database into a scratch PostgreSQL database and back before the export" {
+  export FERROFIN_TEST_DATABASE_URL=postgres://ferrofin:ferrofin@127.0.0.1:55432/ferrofin
+  run run_gate "$TMP/w" --run-id pg --only 12.4-from-123 --via-postgres
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"PASS  12.4-from-123  "* ]]
+  # a scratch database of the run's own, dropped before it is made and after it is used
+  scratch=ferrofin_rt_pg_12_4_from_123
+  grep -qF "CREATE DATABASE \"$scratch\"" state/psql
+  [ "$(grep -cF "DROP DATABASE IF EXISTS \"$scratch\"" state/psql)" -eq 2 ]
+  # in, then back into a fresh file, then the export on that file
+  mapfile -t legs < state/dbmigrate
+  [ "${#legs[@]}" -eq 2 ]
+  [ "${legs[0]}" = "sqlite->postgres $TMP/w/12.4-from-123/ferrofin/data/jellyfin.db postgres://ferrofin:ferrofin@127.0.0.1:55432/$scratch" ]
+  [ "${legs[1]}" = "postgres->sqlite postgres://ferrofin:ferrofin@127.0.0.1:55432/$scratch $TMP/w/12.4-from-123/pg/jellyfin.db" ]
+  [ "$(cat state/exported)" = "$(sha256sum state/pg.db | cut -d' ' -f1)" ]
+  [ "$(grep -n -- '--name rt-pg-12.4-from-123-postgres-out ' state/calls | cut -d: -f1)" -lt \
+    "$(grep -n -- '--name rt-pg-12.4-from-123-export ' state/calls | cut -d: -f1)" ]
+  [ "$(started rt-pg-)" = "$(removed rt-pg-)" ]
+}
+
+@test "run.sh: a failed PostgreSQL leg fails its route before the export, and drops the scratch database" {
+  FAKE_DBMIGRATE=in-fails run run_gate "$TMP/w" --run-id pgfail --only 12.4-from-123 --via-postgres \
+    --postgres-url postgres://ferrofin:ferrofin@127.0.0.1:55432/ferrofin
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"FAIL  12.4-from-123  the copy into PostgreSQL failed with status 1"* ]]
+  # the route stops there: no copy back, no export, no Jellyfin
+  run ! grep -q -- '--name rt-pgfail-[^ ]*-postgres-out ' state/calls
+  run ! grep -q -- '--name rt-pgfail-[^ ]*-export ' state/calls
+  run ! grep -q -- '--name rt-pgfail-[^ ]*-jellyfin ' state/calls
+  # the scratch database was dropped again, by the stage
+  [ "$(grep -cF "DROP DATABASE IF EXISTS \"ferrofin_rt_pgfail_12_4_from_123\"" state/psql)" -eq 2 ]
+  [ "$(started rt-pgfail-)" = "$(removed rt-pgfail-)" ]
 }
 
 @test "run.sh: an export that leaves the history as it was fails the 10.11.8 route, naming the migration Jellyfin could not apply" {

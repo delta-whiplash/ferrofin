@@ -15,7 +15,7 @@ export_stage() {
   # export writes <out>.partial beside the output and renames it. A library's size bounds it, as a scan's.
   # Waited for in the background: bash runs a trap only once a foreground command ends, and a run stopped
   # meanwhile must stop at once (its cleanup removes the container).
-  rt_run_once "$SCAN_TIMEOUT" "$name" "$cid" "$TAG" "${SERVER_DIRS[@]}" \
+  rt_run_once "$SCAN_TIMEOUT" "$name" "$cid" "$TAG" --network none "${SERVER_DIRS[@]}" \
     -v "$dst:/route" -- export-jellyfin --out /route/jellyfin > "$dst/export.log" 2>&1 &
   wait "$!" || rc=$?
   last=$(grep -v '^[[:space:]]*$' "$dst/export.log" | tail -n 1 | sed 's/^[[:space:]]*//')

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# gates/roundtrip/run.sh [--image IMAGE] [--jellyfin-image IMAGE] [--fixtures DIR] [--only ROUTE[,ROUTE…]] [--run-id ID] [--work DIR]
+# gates/roundtrip/run.sh [--image IMAGE] [--jellyfin-image IMAGE] [--fixtures DIR] [--only ROUTE[,ROUTE…]] [--run-id ID] [--work DIR] [--via-postgres [--postgres-url URL]]
 #
 # The way back to Jellyfin, proved on real Jellyfin: for each route in routes.sh, on a FRESH copy of a
 # pristine synthetic fixture (gates/adoption/build-fixtures.sh), each stage records each of its checks:
@@ -57,6 +57,16 @@
 # playlists' or the libraries' refresh may take (default 600, as the adoption gate's); ROUNDTRIP_STOP_TIMEOUT,
 # the seconds a TERM is given before docker kills the server (default 60); ROUNDTRIP_DOCKER_TIMEOUT, the
 # seconds any other docker call may take (default 120).
+# --via-postgres adds a round trip through PostgreSQL between Ferrofin's stop and the export: the SQLite
+# database it left is copied into a scratch PostgreSQL database and back into a fresh SQLite file with
+# `ferrofin-server db-migrate` (in a container of IMAGE, on the host's network), and the export then reads
+# that file, so Jellyfin's boot at the end proves the export still works after SQLite -> PostgreSQL -> SQLite.
+# Its URL is --postgres-url or FERROFIN_TEST_DATABASE_URL, which must name a database of a disposable
+# PostgreSQL reachable from this host (the database is only where a scratch one is created from; it is made
+# and dropped per route, so runs do not interfere). psql must be installed. For one on this host:
+#   docker run -d --rm --name ferrofin-pg -e POSTGRES_PASSWORD=ferrofin -e POSTGRES_USER=ferrofin \
+#     -e POSTGRES_DB=ferrofin -p 127.0.0.1:55432:5432 --tmpfs /var/lib/postgresql/data postgres:17-alpine
+#   export FERROFIN_TEST_DATABASE_URL=postgres://ferrofin:ferrofin@127.0.0.1:55432/ferrofin
 set -uo pipefail
 CALLER=$PWD
 SELF=$(cd "$(dirname "$0")" && pwd)/${0##*/}
@@ -70,11 +80,11 @@ gates_supervise "$CALLER" "$0" "$@"   # the run itself goes to a worker (gates/l
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$SELF"; }
 die() { echo "roundtrip: $*" >&2; exit 2; }
 HERE=gates/roundtrip
-IMAGE=ferrofin:bench JELLYFIN_IMAGE='' FIXTURES=${FERROFIN_ADOPTION_FIXTURES:-} ONLY='' RUN_ID='' WORK=''
+IMAGE=ferrofin:bench JELLYFIN_IMAGE='' FIXTURES=${FERROFIN_ADOPTION_FIXTURES:-} ONLY='' RUN_ID='' WORK='' VIA_POSTGRES='' POSTGRES_URL=''
 abs() { case $1 in /*) printf '%s\n' "$1";; *) printf '%s/%s\n' "$CALLER" "$1";; esac; }
 while [ $# -gt 0 ]; do
   case $1 in
-    --image|--jellyfin-image|--fixtures|--only|--run-id|--work) [ $# -ge 2 ] || die "$1 needs a value";;
+    --image|--jellyfin-image|--fixtures|--only|--run-id|--work|--postgres-url) [ $# -ge 2 ] || die "$1 needs a value";;
   esac
   case $1 in
     --image) IMAGE=$2; shift 2;;
@@ -83,10 +93,19 @@ while [ $# -gt 0 ]; do
     --only) ONLY=$2; shift 2;;
     --run-id) RUN_ID=$2; shift 2;;
     --work) WORK=$(abs "$2"); shift 2;;
+    --postgres-url) POSTGRES_URL=$2; shift 2;;
+    --via-postgres) VIA_POSTGRES=1; shift;;
     -h|--help) usage; exit 0;;
     *) die "unknown argument $1";;
   esac
 done
+if [ -n "$VIA_POSTGRES" ]; then
+  POSTGRES_URL=${POSTGRES_URL:-${FERROFIN_TEST_DATABASE_URL:-}}
+  [ -n "$POSTGRES_URL" ] || die "--via-postgres needs a PostgreSQL URL: --postgres-url or FERROFIN_TEST_DATABASE_URL"
+  [[ $POSTGRES_URL =~ ^postgres(ql)?:// ]] || die "the PostgreSQL URL must start with postgres:// or postgresql://, not '$POSTGRES_URL'"
+elif [ -n "$POSTGRES_URL" ]; then
+  die "--postgres-url needs --via-postgres"
+fi
 READY_TIMEOUT=${ROUNDTRIP_READY_TIMEOUT:-300}
 SCAN_TIMEOUT=${ROUNDTRIP_SCAN_TIMEOUT:-600}
 STOP_TIMEOUT=${ROUNDTRIP_STOP_TIMEOUT:-60}
@@ -95,6 +114,8 @@ for setting in READY_TIMEOUT SCAN_TIMEOUT STOP_TIMEOUT; do
 done
 [[ "$ROUNDTRIP_DOCKER_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || die "ROUNDTRIP_DOCKER_TIMEOUT must be a positive integer"
 for t in docker sqlite3 jq curl python3 timeout pgrep; do command -v "$t" >/dev/null || die "$t not installed"; done
+[ -z "$VIA_POSTGRES" ] || command -v psql >/dev/null ||
+  die "psql not installed (--via-postgres creates its scratch database with the PostgreSQL client)"
 # every allowlist entry must name what Jellyfin's schema has, and say why: one that cannot apply explains nothing
 held=$(python3 "$HERE/allowlist.py" check --schema "$RT_SCHEMA" 2>&1) || die "the allowlist does not hold: $held"
 RUN_ID=${RUN_ID:-$(rt_new_run_id)}
@@ -132,6 +153,7 @@ export ADOPTION_USER
 { mkdir -p "$(dirname "$WORK")" && mkdir "$WORK"; } 2>/dev/null || die "cannot create $WORK (a run's work directory is never reused)"
 MADE=()   # the cidfile of every container this run started, removed however it ends
 TAGGED=""
+PG_SCRATCH=''   # the scratch PostgreSQL database of the route running, dropped however the run ends
 REPORT_PY=gates/adoption/adoption_report.py
 record() { python3 "$REPORT_PY" "$@" >/dev/null 2>&1 || true; }
 record_detail() { local detail=${!#}; set -- "${@:1:$#-1}"; printf '%s' "$detail" | python3 "$REPORT_PY" "$@" --detail-stdin >/dev/null 2>&1 || true; }
@@ -149,6 +171,7 @@ cleanup() {
     rt_remove "$cid"
   done
   [ -z "$TAGGED" ] || rt_docker rmi "$TAG" >/dev/null 2>&1   # the tag only: the image keeps its other names
+  [ -z "$PG_SCRATCH" ] || rt_pg_drop || echo "roundtrip: the scratch database $PG_SCRATCH could not be dropped" >&2
   if report=$(python3 "$HERE/report.py" build "$WORK" 2>&1); then echo "report: $report"; else echo "report: $report" >&2; fi
   exit "$rc"
 }
@@ -184,6 +207,8 @@ reasons() { local out; out=$("$@" 2>&1) || printf '%s\n' "${out:-$1 failed}"; }
 . "$HERE/stage_jellyfin.sh"   # jellyfin_stage
 # shellcheck source=gates/roundtrip/stage_drift.sh
 . "$HERE/stage_drift.sh"      # drift_stage
+# shellcheck source=gates/roundtrip/stage_postgres.sh
+. "$HERE/stage_postgres.sh"   # pg_stage
 
 
 # timed <stage function>: run it, adding its wall time to took[].
@@ -205,7 +230,7 @@ for spec in "${SELECTED[@]}"; do
   mkdir -p "$dst"
   record begin "$WORK" "$route" "$kind" "$generation"
   why=(); mark_from=0; took=(); size=''
-  if timed ferrofin_stage && timed export_stage; then
+  if timed ferrofin_stage && { [ -z "$VIA_POSTGRES" ] || timed pg_stage; } && timed export_stage; then
     [ "$kind" != scale ] || size=$(du -sh "$dst/jellyfin" 2>/dev/null | cut -f1)   # as written, before Jellyfin's start
     [ "$kind" != native ] || drift_stage   # the history as the export wrote it, before Jellyfin opens it
     # Jellyfin serves on the port the export carried over from Ferrofin's settings
@@ -214,7 +239,9 @@ for spec in "${SELECTED[@]}"; do
   verdict=PASS; [ "${#why[@]}" = 0 ] || { verdict=FAIL; failed=1; }
   detail=$(printf '%s; ' "${why[@]}"); detail=${detail%; }
   if [ "$kind" = scale ]; then   # recorded, not gated
-    detail+="${detail:+; }took: Ferrofin ${took[0]:-not run}, export ${took[1]:-not run}, Jellyfin ${took[2]:-not run}; the export ${size:-not written}"
+    i=0; pg=''
+    if [ -n "$VIA_POSTGRES" ]; then pg=", PostgreSQL ${took[1]:-not run}"; i=1; fi
+    detail+="${detail:+; }took: Ferrofin ${took[0]:-not run}${pg}, export ${took[$((i + 1))]:-not run}, Jellyfin ${took[$((i + 2))]:-not run}; the export ${size:-not written}"
   fi
   printf '%-5s %-14s %s\n' "$verdict" "$route" "$detail"
   record_detail row "$WORK" "$route" "$kind" "$generation" "$verdict" "$detail"

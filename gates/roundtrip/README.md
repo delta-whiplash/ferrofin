@@ -109,7 +109,8 @@ events, the adoption report's format). Each route also has a folder with:
 
 Options: `--image IMAGE` (default `ferrofin:bench`), `--jellyfin-image IMAGE` (default
 `jellyfin/jellyfin:<minor of UPSTREAM_TAG>`), `--fixtures DIR` (default the adoption fixtures under the
-output root), `--only ROUTE[,ROUTE…]`, `--run-id ID` and `--work DIR` (the run directory). The gate never builds
+output root), `--only ROUTE[,ROUTE…]`, `--run-id ID`, `--work DIR` (the run directory), and `--via-postgres`
+with `--postgres-url URL` ([below](#the-postgresql-round-trip---via-postgres)). The gate never builds
 or pulls an image. It runs Jellyfin by its image id, and the report names both images with their ids, so
 a later `docker pull` of the same tag is never confused with this run's.
 It refuses a fixture or work directory on a network filesystem, and so a real library or a NAS: the
@@ -124,6 +125,39 @@ Settings (environment), each a whole number of seconds:
 | `ROUNDTRIP_STOP_TIMEOUT` | 60 | how long a server is given to stop after TERM before docker kills it |
 | `ROUNDTRIP_DOCKER_TIMEOUT` | 120 | how long any other docker call may take (a stop gets `ROUNDTRIP_STOP_TIMEOUT` more) |
 
+## The PostgreSQL round trip (`--via-postgres`)
+
+With `--via-postgres` a route is proved through the PostgreSQL backend as well: after Ferrofin has stopped
+and before the export, its SQLite database is copied into a scratch PostgreSQL database and back into a
+fresh SQLite file with the image's own copy tool, each leg in a container of the image under test on the
+host's network:
+
+```
+ferrofin-server db-migrate --from sqlite:///<ferrofin db> --to postgres://<url>
+ferrofin-server db-migrate --from postgres://<url> --to sqlite:///<a fresh file>
+```
+
+The export then reads the returned file instead of Ferrofin's, so the Jellyfin boot at the end proves the
+export still works after SQLite -> PostgreSQL -> SQLite, and that the PostgreSQL copy held every table and
+row of Ferrofin's.
+
+The URL is `--postgres-url` or `FERROFIN_TEST_DATABASE_URL`, and without one the run is refused. It must
+name a database of a disposable PostgreSQL this host reaches; the gate starts none itself. That database is
+only where a scratch one is created from: each route makes its own `ferrofin_rt_<run id>_<route>` database,
+empty for the copy in, and drops it after (the run's cleanup drops one a stopped run leaves), so runs never
+interfere. `psql` must be installed. `db-migrate` needs an empty PostgreSQL database for the first leg and
+a new SQLite file for the second, which is what the scratch database and the run's own file give it. For a
+disposable PostgreSQL on this host:
+
+```bash
+docker run -d --rm --name ferrofin-pg -e POSTGRES_PASSWORD=ferrofin -e POSTGRES_USER=ferrofin \
+  -e POSTGRES_DB=ferrofin -p 127.0.0.1:55432:5432 --tmpfs /var/lib/postgresql/data postgres:17-alpine
+export FERROFIN_TEST_DATABASE_URL=postgres://ferrofin:ferrofin@127.0.0.1:55432/ferrofin
+```
+
+Nothing else changes: the routes, checks and report are the same, with one more stage (`PostgreSQL`)
+recorded between Ferrofin's and the export's.
+
 ## Stages and checks
 
 | Stage | Check | Fails when |
@@ -137,6 +171,8 @@ Settings (environment), each a whole number of seconds:
 | | usage stage, then Ferrofin's answers | an action fails (named), an action does not show in the answers, or no answers were written |
 | | clean stop | the server does not exit 0 on TERM (judged only when every check before it passed) |
 | | a legacy library.db.old beside its database, which only Jellyfin's code migrations would read | the native route only: `native.py decoy` cannot write `data/library.db.old` (a movie marked a folder, a user-data row of no item) |
+| PostgreSQL (`--via-postgres` only) | the database is copied into PostgreSQL | the scratch database cannot be dropped or created empty (the URL's database must exist), or `db-migrate` into it fails or runs past `ROUNDTRIP_SCAN_TIMEOUT` |
+| | and back to SQLite, which the export reads | the copy back fails or runs past `ROUNDTRIP_SCAN_TIMEOUT`, or its file cannot replace Ferrofin's (on the native route through its link, so `ferrofin.db` stays the database); the export reads the returned file |
 | Export | the export completes | `export-jellyfin`, run from the image under test in a container of its own on the stopped server's data directory, exits non-zero (its last line is the reason) or runs past `ROUNDTRIP_SCAN_TIMEOUT` |
 | | every stored path is in the export, none under the directory Ferrofin ran at | a path in `BaseItems.Path`, `BaseItemImageInfos.Path`, `Chapters.ImagePath`, `MediaStreamInfos.Path` or `ImageInfos.Path` of the exported database does not resolve as Jellyfin's image reads it (`/config/…` in the export, `%AppDataPath%` and `%MetadataPath%` under its `data` and `metadata`, `/media/…` in the route's media tree), or lies under a directory Ferrofin ran at (`/data`, and its configuration directory where it is apart) or the copy's own path; and no string value of an item's `BaseItems.Data` (a library's `PhysicalLocationsList`, a video's `SubtitleFiles`, ...) may lie under one either, though those are not checked for resolving ([`checks_paths.py`](checks_paths.py) `stored`). A path the same column of the database Ferrofin stopped with already stored without a file where it points, in the copy or the media (a person whose folder Jellyfin never made, a file gone from the media), is not the export's to resolve and is left out of that half of the check; an absolute path outside both never is. Checked before Jellyfin opens the file |
 | | its database has Jellyfin's schema, and its loss report every table of Ferrofin's that held rows | the exported database's tables (each column's name, type, `NOT NULL`, default and key, in order, and whether the key is `AUTOINCREMENT`) and indexes (columns and uniqueness; a partial index's `WHERE` aside) differ from Jellyfin's pinned schema (`RT_SCHEMA`, the 12.2 dump: 12.3 and 12.4 add no schema migration), as the export's own test compares them (`AUTOINCREMENT` aside, which only the gate compares), so a table or index of Ferrofin's left behind fails; or a table of Ferrofin's (`Ferrofin*`, `_sqlx_migrations`) that held rows in the database the export read has no `  <table> (<n> rows): ` line in the export's `ferrofin-export-report.txt`; or that database holds no table of Ferrofin's (nothing to find in the report) ([`checks_db.py`](checks_db.py) `export`) |
@@ -344,6 +380,8 @@ Runs do not share anything:
   refused. An id whose tag exists (another run holds it) is refused too.
 - Every port is one docker picks (`-p 127.0.0.1::<port>`, the port the server serves on: 8096, or the one the
   export carried over from Ferrofin's settings).
+- With `--via-postgres`, its scratch PostgreSQL database is `ferrofin_rt_<run id>_<route>`, made empty per
+  route and dropped after it.
 
 There is no lock. On any exit a run removes only the containers whose ids docker wrote to its own
 cidfiles, never one by a name another run could hold, and only the tag it made. Unlike the adoption gate
