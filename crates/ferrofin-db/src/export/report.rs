@@ -7,10 +7,26 @@
 
 /// What each Ferrofin table holds and where Jellyfin keeps the same, if
 /// anywhere, by name.
-const TABLE_NOTES: [(&str, &str); 21] = [
+const TABLE_NOTES: [(&str, &str); 25] = [
     (
         "FerrofinAdoption",
         "which Jellyfin release Ferrofin adopted the database from; nothing Jellyfin needs",
+    ),
+    (
+        "FerrofinBusCursors",
+        "each Ferrofin pod's read position on the cross-pod bus; Jellyfin has no bus",
+    ),
+    (
+        "FerrofinBusMessages",
+        "the cross-pod bus (cache invalidations and commands between Ferrofin replicas), kept until it expires; Jellyfin runs a single server and has none",
+    ),
+    (
+        "FerrofinConfigVersions",
+        "the per-key version and cross-pod write lock of Ferrofin's configuration files; Jellyfin keeps its configuration in files only",
+    ),
+    (
+        "FerrofinInstances",
+        "the Ferrofin pods currently in the cluster and their roles; Jellyfin runs a single server and has none",
     ),
     (
         "FerrofinExternalIdentities",

@@ -108,7 +108,7 @@ pub fn postgres_placeholders(sql: &str) -> String {
 mod tests {
     use super::{
         Sql, insert_or_ignore, json_array_each, json_array_values, json_list_has,
-        json_list_without, nocase, postgres_placeholders,
+        json_list_without, nocase, now_ms, postgres_placeholders,
     };
     use crate::backend::DbDialect;
     use crate::transfer::Value;
@@ -195,6 +195,18 @@ mod tests {
         assert!(pg.starts_with("translate("), "{pg}");
         assert!(pg.contains("'ABCDEFGHIJKLMNOPQRSTUVWXYZ'"), "{pg}");
         assert!(!pg.contains("lower("), "{pg}");
+    }
+
+    #[test]
+    fn now_ms_is_each_dialects_database_clock() {
+        assert_eq!(
+            now_ms(DbDialect::Sqlite),
+            "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"
+        );
+        assert_eq!(
+            now_ms(DbDialect::Postgres),
+            "(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint"
+        );
     }
 
     #[test]
@@ -327,6 +339,22 @@ impl Sql {
     #[must_use]
     pub fn into_parts(self) -> (String, Vec<Bind>) {
         (self.text, self.binds)
+    }
+}
+
+/// The database clock, in milliseconds since the Unix epoch, as an SQL
+/// expression.
+///
+/// Every lease, heartbeat and expiry column is written and compared with this,
+/// never with a process clock: a pod's wall clock may be skewed, the database's
+/// is the one every pod shares (HA-15). PostgreSQL uses `clock_timestamp()`,
+/// the clock at statement execution (not `now()`, fixed for the transaction);
+/// SQLite derives the same instant from `julianday('now')` (UTC).
+#[must_use]
+pub fn now_ms(dialect: DbDialect) -> &'static str {
+    match dialect {
+        DbDialect::Sqlite => "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)",
+        DbDialect::Postgres => "(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint",
     }
 }
 
