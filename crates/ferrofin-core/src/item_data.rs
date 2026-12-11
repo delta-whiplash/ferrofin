@@ -35,6 +35,7 @@
 //! byte-for-byte, so they survive Ferrofin's writes.
 
 use ferrofin_db::Database;
+use ferrofin_db::backend::DbDialect;
 use ferrofin_db::dialect::Sql;
 use ferrofin_db::executor::DbExec;
 use ferrofin_db::store::guid_to_db;
@@ -867,38 +868,48 @@ pub(crate) async fn playlists_owned_by(
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub(crate) async fn playlist_permissions_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     playlist: Uuid,
 ) -> Result<Option<PlaylistPermissions>, ServiceError> {
     let playlist_db = guid_to_db(playlist);
-    let row: Option<(Option<String>, bool)> = sqlx::query_as(
+    let mut read = Sql::new(
         r#"SELECT p."OwnerUserId", p."OpenAccess"
            FROM "FerrofinPlaylists" p JOIN "BaseItems" bi ON bi."Id" = p."PlaylistId"
            WHERE p."PlaylistId" = ?1"#,
-    )
-    .bind(&playlist_db)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(db_err)?;
-    let Some((owner, open_access)) = row else {
+    );
+    read.bind(DbValue::Text(playlist_db.clone()));
+    let rows = conn
+        .fetch_all(&read)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let Some(row) = rows.first() else {
         return Ok(None);
     };
-    let rows: Vec<(String, bool)> = sqlx::query_as(
+    let owner = row.text("OwnerUserId").map(str::to_owned);
+    let open_access = matches!(row.get("OpenAccess"), Some(DbValue::Integer(v)) if *v != 0);
+    // Share order is the rows' order. SQLite keeps it as the rowid; PostgreSQL
+    // has none, so it orders by user id (as `get_playlist_shares` does).
+    let order = match conn.dialect() {
+        DbDialect::Sqlite => "s.rowid",
+        DbDialect::Postgres => r#"s."UserId""#,
+    };
+    let mut shares_sql = Sql::new(format!(
         r#"SELECT s."UserId", s."CanEdit" FROM "FerrofinPlaylistShares" s
            WHERE s."PlaylistId" = ?1
              AND EXISTS (SELECT 1 FROM "Users" u WHERE u."Id" = s."UserId")
-           ORDER BY s.rowid"#,
-    )
-    .bind(&playlist_db)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(db_err)?;
+           ORDER BY {order}"#
+    ));
+    shares_sql.bind(DbValue::Text(playlist_db));
+    let rows = conn
+        .fetch_all(&shares_sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     let shares = rows
-        .into_iter()
-        .filter_map(|(user, can_edit)| {
-            Uuid::parse_str(&user).ok().map(|user| {
-                ferrofin_model::entities_media::PlaylistUserPermissions::new(user, can_edit)
-            })
+        .iter()
+        .filter_map(|row| {
+            let user = Uuid::parse_str(row.text("UserId")?).ok()?;
+            let can_edit = matches!(row.get("CanEdit"), Some(DbValue::Integer(v)) if *v != 0);
+            Some(ferrofin_model::entities_media::PlaylistUserPermissions::new(user, can_edit))
         })
         .collect();
     Ok(Some(PlaylistPermissions {

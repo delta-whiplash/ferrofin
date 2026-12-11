@@ -3263,3 +3263,81 @@ async fn set_data_key_runs_on_both_backends() {
     exercise_set_data_key(&test.db).await;
     test.cleanup().await;
 }
+
+/// `playlist_permissions_in` reads the owner, open access and the shares of
+/// existing users in share order, and `None` without a permission row, on
+/// either backend.
+async fn exercise_playlist_permissions(db: &Database) -> (bool, usize, Vec<String>) {
+    use ferrofin_db::store::guid_to_db;
+
+    use crate::item_data::{playlist_permissions_in, share_playlist_in};
+
+    let playlist = uuid::Uuid::from_u128(0xB301);
+    // Ascending ids, so SQLite's rowid order and PostgreSQL's user-id order agree.
+    let first = uuid::Uuid::from_u128(0xB310);
+    let second = uuid::Uuid::from_u128(0xB311);
+    let deleted = uuid::Uuid::from_u128(0xB312);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    for table in ["FerrofinPlaylistShares", "FerrofinPlaylists"] {
+        connection
+            .execute(&Sql::new(format!("DELETE FROM \"{table}\"")))
+            .await
+            .expect("clear");
+    }
+    let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?"#);
+    clear.bind(Value::Text(guid_to_db(playlist)));
+    connection.execute(&clear).await.expect("clear playlist");
+    insert_stub_item(&mut connection, playlist, "Playlist").await;
+    for user in [first, second] {
+        seed_user(&mut connection, user).await;
+    }
+    let mut owner = Sql::new(
+        r#"INSERT INTO "FerrofinPlaylists" ("PlaylistId", "OwnerUserId", "OpenAccess")
+           VALUES (?, ?, 1)"#,
+    );
+    owner.bind(Value::Text(guid_to_db(playlist)));
+    owner.bind(Value::Text(guid_to_db(first)));
+    connection.execute(&owner).await.expect("permissions");
+    for user in [first, second, deleted] {
+        share_playlist_in(&mut connection, playlist, user, user == second)
+            .await
+            .expect("share");
+    }
+
+    let permissions = playlist_permissions_in(&mut connection, playlist)
+        .await
+        .expect("permissions")
+        .expect("a row");
+    assert_eq!(permissions.owner, Some(first));
+    assert!(permissions.open_access);
+    let shares: Vec<String> = permissions
+        .shares
+        .iter()
+        .map(|share| share.user_id.to_string())
+        .collect();
+    assert_eq!(shares, vec![first.to_string(), second.to_string()]);
+    assert!(permissions.shares[1].can_edit);
+
+    let absent = uuid::Uuid::from_u128(0xB302);
+    let none = playlist_permissions_in(&mut connection, absent)
+        .await
+        .expect("absent");
+    (none.is_none(), shares.len(), shares)
+}
+
+#[tokio::test]
+async fn playlist_permissions_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let expected = exercise_playlist_permissions(&sqlite).await;
+    assert!(expected.0);
+    assert_eq!(expected.1, 2);
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let actual = exercise_playlist_permissions(&test.db).await;
+    test.cleanup().await;
+    assert_eq!(expected, actual);
+}
