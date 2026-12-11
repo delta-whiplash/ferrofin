@@ -12,16 +12,16 @@ use ferrofin_db::executor::DbConnection;
 use ferrofin_db::transfer::Value;
 
 /// A PostgreSQL database for one test, with its schema name to clean up.
-struct PostgresTest {
-    db: Database,
-    schema: String,
-    url: String,
+pub(crate) struct PostgresTest {
+    pub(crate) db: Database,
+    pub(crate) schema: String,
+    pub(crate) url: String,
 }
 
 impl PostgresTest {
     /// Opens a PostgreSQL database whose schema is the translation of the
     /// SQLite chain, or `None` without `FERROFIN_TEST_DATABASE_URL`.
-    async fn new() -> Option<Self> {
+    pub(crate) async fn new() -> Option<Self> {
         use sqlx::{AssertSqlSafe, Connection as _};
         let url = std::env::var("FERROFIN_TEST_DATABASE_URL").ok()?;
         let schema = format!("core_{}", std::process::id());
@@ -56,7 +56,7 @@ impl PostgresTest {
     }
 
     /// Drops the schema.
-    async fn cleanup(self) {
+    pub(crate) async fn cleanup(self) {
         use sqlx::{AssertSqlSafe, Connection as _};
         drop(self.db);
         let Ok(mut admin) = sqlx::PgConnection::connect(&self.url).await else {
@@ -3037,6 +3037,272 @@ fn exercise_invalidation_sink(db: &Database) {
         sink.take().is_empty(),
         "no invalidation after the sink was cleared"
     );
+}
+
+/// The session rows: upsert keeps one row per key, expiry is invisible at
+/// once and swept, versions are optimistic, ownership lapses, and a
+/// live-stream release under either id drops one viewer exactly once.
+#[allow(clippy::too_many_lines)]
+async fn exercise_session_rows(db: &Database) {
+    use ferrofin_db::cluster_sessions::{self, LiveStreamSessionRecord, SessionRecord};
+
+    let mut connection = db.acquire().await.expect("acquire");
+    let mut record = SessionRecord {
+        id: "0123456789abcdef0123456789abcdef".to_owned(),
+        session_key: "webdevice0123456789abcdef0123456789abcdef".to_owned(),
+        user_id: Some("11111111-2222-3333-4444-555555555555".to_owned()),
+        user_name: Some("alice".to_owned()),
+        client: Some("Web".to_owned()),
+        device_id: "device-1".to_owned(),
+        device_name: Some("Chrome".to_owned()),
+        application_version: Some("1.0".to_owned()),
+        remote_end_point: Some("127.0.0.1".to_owned()),
+        server_id: Some("server-1".to_owned()),
+        capabilities: "{}".to_owned(),
+        play_state: "{}".to_owned(),
+        now_playing_queue: "[]".to_owned(),
+        additional_users: "[]".to_owned(),
+        last_activity_at_ms: 1,
+        last_playback_check_in_at_ms: 1,
+        heartbeat_at_ms: 1,
+        expires_at_ms: i64::MAX,
+        ..SessionRecord::default()
+    };
+    let inserted = cluster_sessions::upsert(&mut connection, &record)
+        .await
+        .expect("insert");
+    assert_eq!(inserted.id, record.id);
+    assert_eq!(inserted.row_version, 0);
+    assert_eq!(
+        cluster_sessions::by_key(&mut connection, &record.session_key)
+            .await
+            .expect("by key")
+            .map(|row| row.id),
+        Some(record.id.clone())
+    );
+    assert_eq!(
+        cluster_sessions::by_id(&mut connection, &record.id)
+            .await
+            .expect("by id")
+            .map(|row| row.client),
+        Some(Some("Web".to_owned()))
+    );
+
+    // A touch through the session key keeps one row and bumps its version.
+    record.client = Some("Android".to_owned());
+    let updated = cluster_sessions::upsert(&mut connection, &record)
+        .await
+        .expect("touch");
+    assert_eq!(updated.row_version, 1, "the conflict updated, not inserted");
+    assert_eq!(updated.client.as_deref(), Some("Android"));
+    assert_eq!(
+        cluster_sessions::live(&mut connection)
+            .await
+            .expect("live")
+            .len(),
+        1
+    );
+
+    // Optimistic update: the stale version loses, the current one wins.
+    let mut next = updated.clone();
+    next.user_name = Some("alice2".to_owned());
+    assert!(
+        cluster_sessions::update(&mut connection, &next, updated.row_version - 1)
+            .await
+            .expect("stale update")
+            .is_none(),
+        "an old version must not overwrite"
+    );
+    let next = cluster_sessions::update(&mut connection, &next, updated.row_version)
+        .await
+        .expect("update")
+        .expect("the current version wins");
+    assert_eq!(next.row_version, 2);
+    assert_eq!(next.user_name.as_deref(), Some("alice2"));
+
+    // Activity refreshes the idle deadline from the database clock.
+    assert_eq!(
+        cluster_sessions::touch(&mut connection, &record.id, 60_000)
+            .await
+            .expect("touch"),
+        1
+    );
+    let touched = cluster_sessions::by_id(&mut connection, &record.id)
+        .await
+        .expect("by id")
+        .expect("still live");
+    assert!(
+        touched.expires_at_ms > 60_000 && touched.expires_at_ms < i64::MAX,
+        "touch wrote a fresh deadline, not the old one: {}",
+        touched.expires_at_ms
+    );
+
+    // An expired row is invisible at once, and the sweep removes it.
+    let now = ferrofin_db::dialect::now_ms(connection.dialect());
+    connection
+        .execute(&Sql::new(format!(
+            r#"UPDATE "FerrofinSessions" SET "ExpiresAtMs" = {now} - 1 WHERE "Id" = '{}'"#,
+            record.id
+        )))
+        .await
+        .expect("expire");
+    assert!(
+        cluster_sessions::by_id(&mut connection, &record.id)
+            .await
+            .expect("by id")
+            .is_none(),
+        "an expired session is invisible before the sweep"
+    );
+    assert_eq!(
+        cluster_sessions::live(&mut connection)
+            .await
+            .expect("live")
+            .len(),
+        0
+    );
+    assert_eq!(
+        cluster_sessions::expire_sessions(&mut connection, 10)
+            .await
+            .expect("sweep"),
+        vec![record.id.clone()]
+    );
+
+    // Ownership: two sockets, a heartbeat, then a lapsed owner is cleared.
+    let mut record = record.clone();
+    record.expires_at_ms = i64::MAX;
+    cluster_sessions::upsert(&mut connection, &record)
+        .await
+        .expect("reinsert");
+    for _ in 0..2 {
+        cluster_sessions::claim_owner(&mut connection, &record.id, "pod-a", 60_000)
+            .await
+            .expect("claim");
+    }
+    let owned = cluster_sessions::by_id(&mut connection, &record.id)
+        .await
+        .expect("by id")
+        .expect("row");
+    assert_eq!(owned.owner_instance_id.as_deref(), Some("pod-a"));
+    assert_eq!(owned.socket_count, 2);
+    assert_eq!(
+        cluster_sessions::heartbeat_owner(&mut connection, &record.id, "pod-a", 60_000)
+            .await
+            .expect("heartbeat"),
+        1
+    );
+    connection
+        .execute(&Sql::new(format!(
+            r#"UPDATE "FerrofinSessions" SET "OwnerExpiresAtMs" = {now} - 1 WHERE "Id" = '{}'"#,
+            record.id
+        )))
+        .await
+        .expect("lapse");
+    assert_eq!(
+        cluster_sessions::expire_owners(&mut connection)
+            .await
+            .expect("expire owners"),
+        1
+    );
+    let unowned = cluster_sessions::by_id(&mut connection, &record.id)
+        .await
+        .expect("by id")
+        .expect("row survives its owner");
+    assert_eq!(unowned.owner_instance_id, None);
+    assert_eq!(unowned.socket_count, 0);
+
+    // Admission: the count is per user, the lock is transaction-scoped.
+    assert_eq!(
+        cluster_sessions::count_for_user(&mut connection, "11111111-2222-3333-4444-555555555555")
+            .await
+            .expect("count"),
+        1
+    );
+    drop(connection);
+    let mut transaction = db.begin().await.expect("begin");
+    cluster_sessions::lock_admission(&mut transaction, "11111111-2222-3333-4444-555555555555")
+        .await
+        .expect("lock");
+    transaction.commit().await.expect("commit");
+    let mut connection = db.acquire().await.expect("acquire");
+
+    // Live-stream pairing: a duplicate release under either id counts once.
+    cluster_sessions::add_live_stream_session(&mut connection, "live-1", "s-a", "p-a")
+        .await
+        .expect("pair a");
+    cluster_sessions::add_live_stream_session(&mut connection, "live-1", "s-b", "p-b")
+        .await
+        .expect("pair b");
+    let released =
+        cluster_sessions::release_live_stream_session(&mut connection, "live-1", "s-a", "p-a")
+            .await
+            .expect("release a");
+    assert_eq!(released.removed, vec![("s-a".to_owned(), "p-a".to_owned())]);
+    assert_eq!(released.remaining, 1, "the other viewer still holds it");
+    let again =
+        cluster_sessions::release_live_stream_session(&mut connection, "live-1", "s-a", "p-a")
+            .await
+            .expect("duplicate release");
+    assert!(
+        again.removed.is_empty(),
+        "a duplicate release removes nothing"
+    );
+    assert_eq!(again.remaining, 1);
+    assert_eq!(
+        cluster_sessions::live_stream_sessions(&mut connection, "live-1")
+            .await
+            .expect("viewers"),
+        vec![LiveStreamSessionRecord {
+            live_stream_id: "live-1".to_owned(),
+            session_id: "s-b".to_owned(),
+            play_session_id: "p-b".to_owned(),
+        }]
+    );
+    assert_eq!(
+        cluster_sessions::release_session_from_live_streams(&mut connection, "s-b")
+            .await
+            .expect("release session"),
+        vec!["live-1".to_owned()],
+        "the last viewer closes the stream"
+    );
+    assert_eq!(
+        cluster_sessions::live_stream_sessions(&mut connection, "live-1")
+            .await
+            .expect("viewers")
+            .len(),
+        0
+    );
+    assert_eq!(
+        cluster_sessions::release_socket(&mut connection, &record.id)
+            .await
+            .expect("release socket"),
+        1
+    );
+    assert!(
+        cluster_sessions::delete(&mut connection, &record.id)
+            .await
+            .expect("delete")
+            .is_some()
+    );
+    assert!(
+        cluster_sessions::by_id(&mut connection, &record.id)
+            .await
+            .expect("by id")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn cluster_session_tables_run_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_session_rows(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_session_rows(&test.db).await;
+    test.cleanup().await;
 }
 
 #[tokio::test]

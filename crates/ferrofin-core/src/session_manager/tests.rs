@@ -5013,3 +5013,6 @@ mod playback_events;
 
 /// The session DTO members that do not follow the playback state.
 mod session_dto;
+
+/// `HA-01`: the durable session rows, on PostgreSQL.
+mod durable;
