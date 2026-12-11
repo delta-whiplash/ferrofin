@@ -485,6 +485,23 @@ CREATE TABLE "FerrofinPluginOfferedItems" (
     PRIMARY KEY ("ItemId", "PluginId")
 );
 
+CREATE TABLE "FerrofinQuickConnectRequests" (
+    "ApplicationVersion" text,
+    "Authenticated" bigint NOT NULL DEFAULT 0,
+    "ClaimedAtMs" bigint,
+    "Client" text,
+    "Code" text NOT NULL,
+    "CreatedAtMs" bigint NOT NULL,
+    "DeviceId" text,
+    "DeviceName" text,
+    "ExpiresAtMs" bigint NOT NULL,
+    "RemoteIp" text,
+    "Result" text,
+    "Secret" text NOT NULL,
+    "UserId" text,
+    PRIMARY KEY ("Code")
+);
+
 CREATE TABLE "FerrofinSessions" (
     "AdditionalUsers" text NOT NULL DEFAULT '[]',
     "ApplicationVersion" text,
@@ -518,6 +535,26 @@ CREATE TABLE "FerrofinSessions" (
     "UserName" text,
     "UserPrimaryImageTag" text,
     PRIMARY KEY ("Id")
+);
+
+CREATE TABLE "FerrofinSyncPlayGroups" (
+    "CreatedAtMs" bigint NOT NULL,
+    "Id" text NOT NULL,
+    "Name" text,
+    "PlayQueue" text NOT NULL,
+    "RowVersion" bigint NOT NULL DEFAULT 0,
+    "State" text NOT NULL,
+    "UpdatedAtMs" bigint NOT NULL,
+    PRIMARY KEY ("Id")
+);
+
+CREATE TABLE "FerrofinSyncPlayMembers" (
+    "GroupId" text NOT NULL,
+    "JoinedAtMs" bigint NOT NULL,
+    "SessionId" text NOT NULL,
+    "UserId" text,
+    "UserName" text,
+    PRIMARY KEY ("GroupId", "SessionId")
 );
 
 CREATE TABLE "FerrofinUserDataRetentionKeys" (
@@ -804,6 +841,8 @@ ALTER TABLE "FerrofinPlaylists" ADD CONSTRAINT "FerrofinPlaylists_PlaylistId_fke
 
 ALTER TABLE "FerrofinPluginOfferedItems" ADD CONSTRAINT "FerrofinPluginOfferedItems_ItemId_fkey" FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
+ALTER TABLE "FerrofinSyncPlayMembers" ADD CONSTRAINT "FerrofinSyncPlayMembers_GroupId_fkey" FOREIGN KEY ("GroupId") REFERENCES "FerrofinSyncPlayGroups" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
+
 ALTER TABLE "FerrofinUserDataRetentionKeys" ADD CONSTRAINT "FerrofinUserDataRetentionKeys_SnapshotId_fkey" FOREIGN KEY ("SnapshotId") REFERENCES "FerrofinUserDataRetentionSnapshots" ("SnapshotId") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
 
 ALTER TABLE "FerrofinUserDataRetentionSnapshots" ADD CONSTRAINT "FerrofinUserDataRetentionSnapshots_UserId_fkey" FOREIGN KEY ("UserId") REFERENCES "Users" ("Id") ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;
@@ -891,6 +930,12 @@ CREATE INDEX "FerrofinIX_Peoples_NameNoCase_Cover" ON "Peoples" (lower("Name"), 
 
 CREATE INDEX "FerrofinIX_PlaybackSessions_DecidedAt" ON "FerrofinPlaybackSessions" ("DecidedAt");
 
+CREATE INDEX "FerrofinIX_QuickConnect_ExpiresAt" ON "FerrofinQuickConnectRequests" ("ExpiresAtMs");
+
+CREATE INDEX "FerrofinIX_QuickConnect_RemoteIp" ON "FerrofinQuickConnectRequests" ("RemoteIp", "CreatedAtMs");
+
+CREATE UNIQUE INDEX "FerrofinIX_QuickConnect_Secret" ON "FerrofinQuickConnectRequests" ("Secret");
+
 CREATE INDEX "FerrofinIX_RetentionKeys_Kind_Key" ON "FerrofinUserDataRetentionKeys" ("Kind", "Key", "SnapshotId");
 
 CREATE INDEX "FerrofinIX_RetentionSnapshots_RetentionDate" ON "FerrofinUserDataRetentionSnapshots" ("RetentionDate");
@@ -906,6 +951,8 @@ CREATE INDEX "FerrofinIX_Sessions_OwnerExpiresAt" ON "FerrofinSessions" ("OwnerE
 CREATE UNIQUE INDEX "FerrofinIX_Sessions_SessionKey" ON "FerrofinSessions" ("SessionKey");
 
 CREATE INDEX "FerrofinIX_Sessions_UserId" ON "FerrofinSessions" ("UserId");
+
+CREATE UNIQUE INDEX "FerrofinIX_SyncPlayMembers_SessionId" ON "FerrofinSyncPlayMembers" ("SessionId");
 
 CREATE INDEX "FerrofinIX_UserData_UserId" ON "UserData" ("UserId");
 

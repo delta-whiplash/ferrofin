@@ -55,7 +55,7 @@ if [ -n "$proof_ids" ]; then
     while read -r id; do
       [ -n "$id" ] || continue
       needle=$(printf '%s' "$id" | tr 'A-Z-' 'a-z_')
-      if ! printf '%s\n' "$tests" | grep -qE "(^|[^a-z0-9])${needle}([^0-9]|$)"; then
+      if ! grep -qE "(^|[^a-z0-9])${needle}([^0-9]|$)" <<< "$tests"; then
         echo "no test proves $id (expected a test name carrying the token ${needle})"
         fail=1
       fi

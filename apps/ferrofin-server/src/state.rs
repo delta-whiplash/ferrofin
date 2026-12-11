@@ -3275,12 +3275,20 @@ pub async fn build_app_state(
     let auth_context: Arc<dyn ferrofin_traits::net::AuthorizationContext> =
         Arc::new(auth_context_concrete);
 
-    let quick_connect: Arc<dyn ferrofin_traits::security::QuickConnect> =
-        Arc::new(FerrofinQuickConnect::with_pending_per_ip(
+    let quick_connect: Arc<dyn ferrofin_traits::security::QuickConnect> = {
+        let manager = FerrofinQuickConnect::with_pending_per_ip(
             Arc::clone(&config_trait),
             Arc::clone(&sessions),
             config.quick_connect_pending_per_ip.unwrap_or(0) as usize,
-        ));
+        );
+        // On PostgreSQL the pairing requests are shared rows (HA-04); SQLite
+        // stays single-process.
+        if db.is_sqlite() {
+            Arc::new(manager)
+        } else {
+            Arc::new(manager.with_cluster(db.clone()))
+        }
+    };
 
     // Clone the collaborators the media-encoding pair needs before they are
     // moved into `AppState::new` below.
@@ -3474,12 +3482,19 @@ pub async fn build_app_state(
     // ---- SyncPlay ---------------------------------------------------------
     // The SyncPlay manager shares the session message bus (created with the
     // session manager above) to deliver group commands to member sockets.
-    let sync_play_core = Arc::new(
-        ferrofin_core::FerrofinSyncPlayManager::new(Arc::clone(&session_bus))
+    let sync_play_core = Arc::new({
+        let manager = ferrofin_core::FerrofinSyncPlayManager::new(Arc::clone(&session_bus))
             // So a group whose queue a user cannot see is hidden from them and
             // refuses their join (C# `Group.HasAccessToPlayQueue`).
-            .with_library_access(sync_play_users, sync_play_library),
-    );
+            .with_library_access(sync_play_users, sync_play_library);
+        // On PostgreSQL the groups are shared rows (HA-03); SQLite stays
+        // single-process.
+        if db.is_sqlite() {
+            manager
+        } else {
+            manager.with_cluster(db.clone())
+        }
+    });
     let sync_play: Arc<dyn ferrofin_traits::stubs::SyncPlayManager> =
         Arc::clone(&sync_play_core) as _;
     // A session that ended (its last socket closed, or it logged out) leaves its

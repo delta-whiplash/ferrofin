@@ -12,7 +12,9 @@
 pub mod art;
 pub mod backend;
 pub mod cluster;
+pub mod cluster_quick_connect;
 pub mod cluster_sessions;
+pub mod cluster_syncplay;
 pub mod database;
 pub mod dialect;
 pub mod entities;

@@ -17,8 +17,8 @@ DT-14 todo
 DT-15 todo
 HA-01 todo
 HA-02 todo
-HA-03 todo
-HA-04 todo
+HA-03 proof
+HA-04 proof
 HA-05 todo
 HA-06 todo
 HA-07 todo
