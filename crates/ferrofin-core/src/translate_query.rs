@@ -57,9 +57,12 @@ pub(crate) const PLACEHOLDER_ID: &str = "00000000-0000-0000-0000-000000000001";
 
 /// The literal of [`ALTERNATE_VERSION_HIDDEN`], for statements built with
 /// `concat!`.
+///
+/// The library comparison is `IS NOT DISTINCT FROM`, not SQLite's `IS`:
+/// SQLite aliases the two, and PostgreSQL has no `IS` between two expressions.
 macro_rules! alternate_version_hidden {
     () => {
-        r#" AND (bi."PrimaryVersionId" IS NULL OR NOT EXISTS (SELECT 1 FROM "BaseItems" p WHERE p."Id" = bi."PrimaryVersionId" AND p."TopParentId" IS bi."TopParentId"))"#
+        r#" AND (bi."PrimaryVersionId" IS NULL OR NOT EXISTS (SELECT 1 FROM "BaseItems" p WHERE p."Id" = bi."PrimaryVersionId" AND p."TopParentId" IS NOT DISTINCT FROM bi."TopParentId"))"#
     };
 }
 pub(crate) use alternate_version_hidden;
@@ -361,28 +364,41 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
 /// For the per-item folder counts, whose `filter` holds countable leaves
 /// (`IsFolder = false`) below one anchored `DescendantOfId` closure: the test
 /// is never a folder's roll-up.
-#[must_use]
-pub(crate) fn build_leaf_played_and_total_query(
+pub(crate) fn build_leaf_played_and_total_query_into<S: QuerySink>(
+    sink: &mut S,
     filter: &InternalItemsQuery,
-) -> QueryBuilder<Sqlite> {
+) {
     debug_assert!(
         filter.is_folder == Some(false) && filter.descendant_of_id.is_some(),
         "the per-item count's row set: countable leaves below one folder"
     );
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("SELECT COUNT(*), ");
+    // The aliases are load-bearing: PostgreSQL names both columns `count`
+    // (or `?column?` for the literal) and a row keeps one value per name.
+    sink.push(r#"SELECT COUNT(*) AS "Total", "#);
     match filter.user_id() {
         Some(user_id) => {
-            qb.push("COUNT(CASE WHEN ");
-            push_is_played_by(&mut qb, r#"bi."Id""#, &guid_to_db(user_id));
-            qb.push(" THEN 1 END)");
+            sink.push("COUNT(CASE WHEN ");
+            push_is_played_by(sink, r#"bi."Id""#, &guid_to_db(user_id));
+            sink.push(r#" THEN 1 END) AS "Played""#);
         }
         None => {
-            qb.push("0");
+            sink.push(r#"0 AS "Played""#);
         }
     }
-    qb.push(r#" FROM "BaseItems" AS bi WHERE bi."Id" <> "#)
-        .push_bind(PLACEHOLDER_ID);
-    append_predicates(&mut qb, filter);
+    sink.push(r#" FROM "BaseItems" AS bi WHERE bi."Id" <> "#)
+        .push_bind_str(PLACEHOLDER_ID);
+    append_predicates(sink, filter);
+}
+
+/// [`build_leaf_played_and_total_query_into`] on a SQLite builder, for the
+/// plan tests.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn build_leaf_played_and_total_query(
+    filter: &InternalItemsQuery,
+) -> QueryBuilder<Sqlite> {
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("");
+    build_leaf_played_and_total_query_into(&mut qb, filter);
     qb
 }
 
@@ -2679,7 +2695,7 @@ const COUNTABLE_LEAF: &str = r#"l."IsFolder" = 0 AND l."IsVirtualItem" = 0"#;
 /// `InternalItemsQuery(user)`.
 const ACCESSIBLE_LEAF: &str = r#"l."IsFolder" = 0 AND l."IsVirtualItem" = 0
     AND (l."PrimaryVersionId" IS NULL OR NOT EXISTS (SELECT 1 FROM "BaseItems" p
-         WHERE p."Id" = l."PrimaryVersionId" AND p."TopParentId" IS l."TopParentId"))
+         WHERE p."Id" = l."PrimaryVersionId" AND p."TopParentId" IS NOT DISTINCT FROM l."TopParentId"))
     AND (l."OwnerId" IS NULL OR l."OwnerId" = '00000000-0000-0000-0000-000000000000'
          OR l."ExtraType" IS NOT NULL)"#;
 
