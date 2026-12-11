@@ -2636,3 +2636,143 @@ async fn insert_credit_rows_writes_a_credit_on_both_backends() {
     exercise_insert_credits(&test.db).await;
     test.cleanup().await;
 }
+
+/// A playlist's shares are read in a defined order, one is removed through a
+/// neutral write transaction, and the playlist's `Data` is re-synced from the
+/// tables: on either backend.
+#[allow(clippy::too_many_lines)] // one linear scenario: seed, read, remove, sync
+async fn exercise_playlist_shares(db: &Database) -> (Vec<(String, bool)>, Vec<String>, usize) {
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_model::data::BaseItemKind;
+    use ferrofin_traits::collections::PlaylistManager as _;
+
+    use crate::collection_manager::FerrofinPlaylistManager;
+    use crate::item_type_lookup::stored_type_name;
+
+    let playlist = uuid::Uuid::from_u128(0xE000);
+    let owner = uuid::Uuid::from_u128(0xE010);
+    let first = uuid::Uuid::from_u128(0xE011);
+    let second = uuid::Uuid::from_u128(0xE012);
+    let playlist_type = stored_type_name(BaseItemKind::Playlist)
+        .unwrap_or_default()
+        .to_owned();
+    let data = serde_json::json!({
+        "OwnerUserId": owner.to_string(),
+        "OpenAccess": true,
+        "Shares": [
+            {"UserId": first.to_string(), "CanEdit": true},
+            {"UserId": second.to_string(), "CanEdit": false},
+        ],
+    })
+    .to_string();
+
+    let mut connection = db.acquire_writer().await.expect("writer");
+    for table in ["FerrofinPlaylistShares", "FerrofinPlaylists"] {
+        connection
+            .execute(&Sql::new(format!("DELETE FROM \"{table}\"")))
+            .await
+            .expect("clear");
+    }
+    let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?"#);
+    clear.bind(Value::Text(guid_to_db(playlist)));
+    connection.execute(&clear).await.expect("clear playlist");
+    let mut insert = Sql::new(
+        r#"INSERT INTO "BaseItems"
+           ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+            "IsSeries", "IsVirtualItem", "Type", "Data")
+           VALUES (?, 0, 0, 0, 0, 0, 0, 0, ?, ?)"#,
+    );
+    insert
+        .bind(Value::Text(guid_to_db(playlist)))
+        .bind(Value::Text(playlist_type))
+        .bind(Value::Text(data));
+    connection.execute(&insert).await.expect("playlist");
+    let mut insert = Sql::new(
+        r#"INSERT INTO "FerrofinPlaylists" ("PlaylistId", "OwnerUserId", "OpenAccess")
+           VALUES (?, ?, 1)"#,
+    );
+    insert
+        .bind(Value::Text(guid_to_db(playlist)))
+        .bind(Value::Text(guid_to_db(owner)));
+    connection.execute(&insert).await.expect("permissions");
+    // Ascending user id, so the rowid order and the user-id order agree.
+    for (user, can_edit) in [(first, 1_i64), (second, 0_i64)] {
+        let mut insert = Sql::new(
+            r#"INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit")
+               VALUES (?, ?, ?)"#,
+        );
+        insert
+            .bind(Value::Text(guid_to_db(playlist)))
+            .bind(Value::Text(guid_to_db(user)))
+            .bind(Value::Integer(can_edit));
+        connection.execute(&insert).await.expect("share");
+    }
+    drop(connection);
+
+    let temporary = tempfile::tempdir().expect("tempdir");
+    let paths: std::sync::Arc<dyn ferrofin_traits::system::ServerApplicationPaths> =
+        std::sync::Arc::new(crate::app_paths::FerrofinServerApplicationPaths::new(
+            temporary.path(),
+            temporary.path().join("log"),
+            temporary.path().join("config"),
+            temporary.path().join("cache"),
+            temporary.path().join("web"),
+        ));
+    let manager = FerrofinPlaylistManager::new(
+        db.clone(),
+        crate::test_support::library_manager_over(db.clone()),
+        crate::test_support::item_repository_over(db.clone()),
+        paths,
+    );
+
+    let shares = manager.get_playlist_shares(playlist).await.expect("shares");
+    let listed: Vec<(String, bool)> = shares
+        .iter()
+        .map(|share| (share.user_id.to_string(), share.can_edit))
+        .collect();
+    manager
+        .remove_user_from_shares(playlist, first, &shares[0])
+        .await
+        .expect("remove");
+    let remaining: Vec<String> = manager
+        .get_playlist_shares(playlist)
+        .await
+        .expect("shares after")
+        .iter()
+        .map(|share| share.user_id.to_string())
+        .collect();
+
+    let mut connection = db.acquire().await.expect("acquire");
+    let mut read = Sql::new(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?"#);
+    read.bind(Value::Text(guid_to_db(playlist)));
+    let rows = connection.fetch_all(&read).await.expect("read data");
+    drop(connection);
+    let synced: serde_json::Value =
+        serde_json::from_str(rows[0].text("Data").unwrap_or_default()).expect("json");
+    let synced = synced["Shares"].as_array().map_or(0, Vec::len);
+    (listed, remaining, synced)
+}
+
+#[tokio::test]
+async fn playlist_shares_run_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let expected = exercise_playlist_shares(&sqlite).await;
+    assert_eq!(
+        expected.0,
+        vec![
+            (uuid::Uuid::from_u128(0xE011).to_string(), true),
+            (uuid::Uuid::from_u128(0xE012).to_string(), false),
+        ]
+    );
+    assert_eq!(expected.1, vec![uuid::Uuid::from_u128(0xE012).to_string()]);
+    assert_eq!(expected.2, 1, "the Data sync kept the remaining share");
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let actual = exercise_playlist_shares(&test.db).await;
+    test.cleanup().await;
+    assert_eq!(expected, actual);
+}
