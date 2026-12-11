@@ -24,7 +24,9 @@ use ferrofin_db::store::guid_to_db;
 use ferrofin_db::transfer::Value as DbValue;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::ItemCounts;
-use sqlx::{Execute, QueryBuilder, Sqlite};
+#[cfg(test)]
+use sqlx::Execute;
+use sqlx::{QueryBuilder, Sqlite};
 use uuid::Uuid;
 
 use ferrofin_traits::error::ServiceError;
@@ -34,10 +36,11 @@ use ferrofin_traits::persistence::{ExtraCounts, ItemCountService, NameItemRow, P
 use crate::aggregate_folder::RootFolderIds;
 use crate::db_error::db_err;
 use crate::item_type_lookup::stored_type_name;
+#[cfg(test)]
+use crate::translate_query::append_parental_restrictions;
 use crate::translate_query::{
     ALTERNATE_VERSION_HIDDEN, QueryShape, TopParentTerm, alternate_version_hidden,
-    append_parental_restrictions, build_leaf_played_and_total_query, build_query,
-    push_access_filter, push_is_played_by,
+    build_leaf_played_and_total_query, build_query, push_access_filter, push_is_played_by,
 };
 
 /// Re-opens a bound aggregate and lets `push` add predicates before its
@@ -54,6 +57,7 @@ use crate::translate_query::{
 ///   must end inside the outer `WHERE`, with its terms `AND`ed: `push` adds
 ///   ` AND …` terms, and a top-level `OR` would take them on its last arm
 ///   only. Nothing checks this; the caller keeps it.
+#[cfg(test)]
 fn before_group_by<'q>(
     mut query: impl Execute<'q, Sqlite>,
     push: impl FnOnce(&mut QueryBuilder<Sqlite>),
@@ -88,6 +92,7 @@ fn before_group_by<'q>(
 /// primary-key lookup; without a `related_id` the statement must read the
 /// counted row as `bi`, as the child-count aggregates and the whole-server
 /// played arm do.
+#[cfg(test)]
 fn restrict_count_query<'q>(
     query: impl Execute<'q, Sqlite>,
     filter: &InternalItemsQuery,
@@ -1534,32 +1539,43 @@ impl FerrofinItemCountService {
         let preferences = crate::query_restrictions::resolve(&self.db, &filter).await?;
         let filter = preferences.unwrap_or(filter);
         let (aggregate, user_root) = (guid_to_db(roots.aggregate), guid_to_db(roots.user_root));
-        let mut total_query = restrict_count_query(
-            sqlx::query(WHOLE_SERVER_TOTAL_COUNT_SQL)
-                .bind(aggregate.as_str())
-                .bind(user_root.as_str()),
-            &filter,
-            Some(r#"anc."ItemId""#),
-        )?;
-        let total: i64 = total_query
-            .build_query_scalar()
-            .fetch_one(self.db.pool())
+        let mut total_statement = Sql::new(WHOLE_SERVER_TOTAL_COUNT_SQL);
+        total_statement.bind(DbValue::Text(aggregate.clone()));
+        total_statement.bind(DbValue::Text(user_root.clone()));
+        let total_restricted =
+            restrict_count_query_sql(total_statement, &filter, Some(r#"anc."ItemId""#))?;
+
+        let mut played_statement = Sql::new(WHOLE_SERVER_PLAYED_COUNT_SQL);
+        played_statement.bind(DbValue::Text(aggregate.clone()));
+        played_statement.bind(DbValue::Text(user_root.clone()));
+        played_statement.bind(DbValue::Text(user.id.clone()));
+        played_statement.bind(DbValue::Text(user.id.clone()));
+        let played_restricted = restrict_count_query_sql(played_statement, &filter, None)?;
+
+        let mut connection = self
+            .db
+            .acquire()
             .await
-            .map_err(db_err)?;
-        let mut played_query = restrict_count_query(
-            sqlx::query(WHOLE_SERVER_PLAYED_COUNT_SQL)
-                .bind(aggregate.as_str())
-                .bind(user_root.as_str())
-                .bind(user.id.as_str())
-                .bind(user.id.as_str()),
-            &filter,
-            None,
-        )?;
-        let played: i64 = played_query
-            .build_query_scalar()
-            .fetch_one(self.db.pool())
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let scalar = |row: &ferrofin_db::executor::DbRow| -> i64 {
+            match row.at(0) {
+                Some(DbValue::Integer(value)) => *value,
+                _ => 0,
+            }
+        };
+        let total: i64 = connection
+            .fetch_all(&total_restricted)
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .first()
+            .map_or(0, scalar);
+        let played: i64 = connection
+            .fetch_all(&played_restricted)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .first()
+            .map_or(0, scalar);
+        drop(connection);
         Ok(PlayedAndTotal {
             played: i32::try_from(played).unwrap_or(i32::MAX),
             total: i32::try_from(total).unwrap_or(i32::MAX),
