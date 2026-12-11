@@ -4103,6 +4103,8 @@ mod tests {
         seed_item, seed_item_genre, seed_named_item, set_clean_name, test_db,
     };
     use ferrofin_db::Database;
+    use ferrofin_db::dialect::Sql;
+    use ferrofin_db::transfer::Value;
     use ferrofin_model::data::BaseItemKind;
     use ferrofin_model::entities::ImageType;
 
@@ -6932,19 +6934,24 @@ mod tests {
         let (one, two) = (dir.path().join("one.jpg"), dir.path().join("two.jpg"));
         std::fs::write(&one, "ONE").unwrap();
         std::fs::write(&two, "TWO").unwrap();
+        let mut connection = db.acquire_writer().await.expect("writer");
         for (n, path) in [(0u128, &one), (1, &two)] {
-            sqlx::query(
+            let mut insert = Sql::new(
                 r#"INSERT INTO "BaseItemImageInfos"
                     ("Id", "Blurhash", "DateModified", "Height", "ImageType", "ItemId", "Path", "Width")
                     VALUES (?1, NULL, NULL, 0, 2, ?2, ?3, 0)"#,
-            )
-            .bind(ferrofin_db::store::guid_to_db(Uuid::from_u128(0xA110 + n)))
-            .bind(ferrofin_db::store::guid_to_db(item))
-            .bind(path.to_string_lossy().as_ref())
-            .execute(db.writer())
-            .await
-            .expect("insert backdrop");
+            );
+            insert
+                .bind(Value::Text(ferrofin_db::store::guid_to_db(
+                    Uuid::from_u128(0xA110 + n),
+                )))
+                .bind(Value::Text(ferrofin_db::store::guid_to_db(item)))
+                .bind(Value::Text(path.to_string_lossy().into_owned()));
+            connection.execute(&insert).await.expect("insert backdrop");
         }
+        // The in-memory SQLite pool has one connection: release it before the
+        // manager runs.
+        drop(connection);
         let mgr = manager(&db);
 
         // Primary does not allow multiple images → InvalidInput (the 400).
@@ -7453,14 +7460,15 @@ mod tests {
         seed_named_item(&db, grandparent, BaseItemKind::Folder, "Library").await;
         seed_named_item(&db, parent, BaseItemKind::Series, "Show").await;
         seed_named_item(&db, child, BaseItemKind::Episode, "Pilot").await;
+        let mut connection = db.acquire_writer().await.expect("writer");
         for (id, parent_id) in [(child, parent), (parent, grandparent)] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
-                .bind(ferrofin_db::store::guid_to_db(id))
-                .bind(ferrofin_db::store::guid_to_db(parent_id))
-                .execute(db.writer())
-                .await
-                .expect("set parent");
+            let mut update = Sql::new(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#);
+            update
+                .bind(Value::Text(ferrofin_db::store::guid_to_db(id)))
+                .bind(Value::Text(ferrofin_db::store::guid_to_db(parent_id)));
+            connection.execute(&update).await.expect("set parent");
         }
+        drop(connection);
         let mgr = manager(&db);
 
         let ancestors = mgr
@@ -7503,14 +7511,15 @@ mod tests {
         seed_named_item(&db, b, BaseItemKind::Folder, "B").await;
         seed_named_item(&db, child, BaseItemKind::Episode, "C").await;
         // child -> A -> B -> A (cycle)
+        let mut connection = db.acquire_writer().await.expect("writer");
         for (id, parent_id) in [(child, a), (a, b), (b, a)] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
-                .bind(ferrofin_db::store::guid_to_db(id))
-                .bind(ferrofin_db::store::guid_to_db(parent_id))
-                .execute(db.writer())
-                .await
-                .expect("set parent");
+            let mut update = Sql::new(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#);
+            update
+                .bind(Value::Text(ferrofin_db::store::guid_to_db(id)))
+                .bind(Value::Text(ferrofin_db::store::guid_to_db(parent_id)));
+            connection.execute(&update).await.expect("set parent");
         }
+        drop(connection);
         let mgr = manager(&db);
         let anc = mgr
             .get_ancestors(child)
@@ -7574,20 +7583,23 @@ mod tests {
         let item = Uuid::from_u128(0x501);
         seed_item(&db, item, BaseItemKind::Movie).await;
         // One English audio stream plus one with no language (→ 'und').
+        let mut connection = db.acquire_writer().await.expect("writer");
         for (idx, lang) in [(0_i64, Some("eng")), (1, None)] {
-            sqlx::query(
+            let mut insert = Sql::new(
                 r#"INSERT INTO "MediaStreamInfos"
                    ("ItemId", "StreamIndex", "IsDefault", "IsExternal", "IsForced",
                     "StreamType", "Language")
                    VALUES (?1, ?2, 0, 0, 0, 0, ?3)"#,
-            )
-            .bind(ferrofin_db::store::guid_to_db(item))
-            .bind(idx)
-            .bind(lang)
-            .execute(db.writer())
-            .await
-            .expect("insert stream");
+            );
+            insert.bind(Value::Text(ferrofin_db::store::guid_to_db(item)));
+            insert.bind(Value::Integer(idx));
+            match lang {
+                Some(lang) => insert.bind(Value::Text(lang.to_owned())),
+                None => insert.bind_typed(Value::Null, "text"),
+            };
+            connection.execute(&insert).await.expect("insert stream");
         }
+        drop(connection);
         let mgr = manager(&db);
 
         let mut langs = mgr
@@ -7607,31 +7619,28 @@ mod tests {
         let value_id = ferrofin_db::store::guid_to_db(Uuid::from_u128(0x401));
         let song = Uuid::from_u128(0x402);
         seed_named_item(&db, song, BaseItemKind::Audio, "So What").await;
-        sqlx::query(
+        let mut connection = db.acquire_writer().await.expect("writer");
+        let mut value = Sql::new(
             r#"INSERT INTO "ItemValues" ("ItemValueId","Type","Value","CleanValue")
                VALUES (?1, 1, 'Miles Davis', 'miles davis')"#,
-        )
-        .bind(&value_id)
-        .execute(db.writer())
-        .await
-        .expect("value");
-        sqlx::query(r#"INSERT INTO "ItemValuesMap" ("ItemId","ItemValueId") VALUES (?1,?2)"#)
-            .bind(ferrofin_db::store::guid_to_db(song))
-            .bind(&value_id)
-            .execute(db.writer())
-            .await
-            .expect("map");
-        sqlx::query(
+        );
+        value.bind(Value::Text(value_id.clone()));
+        connection.execute(&value).await.expect("value");
+        let mut map =
+            Sql::new(r#"INSERT INTO "ItemValuesMap" ("ItemId","ItemValueId") VALUES (?1,?2)"#);
+        map.bind(Value::Text(ferrofin_db::store::guid_to_db(song)))
+            .bind(Value::Text(value_id.clone()));
+        connection.execute(&map).await.expect("map");
+        let mut row = Sql::new(
             r#"INSERT INTO "BaseItems"
                ("Id","Type","Name","CleanName","IsFolder","IsInMixedFolder",
                 "IsLocked","IsMovie","IsRepeat","IsSeries","IsVirtualItem")
                VALUES (?1,'MediaBrowser.Controller.Entities.Audio.MusicArtist',
                        'Miles Davis','miles davis',0,0,0,0,0,0,0)"#,
-        )
-        .bind(&value_id)
-        .execute(db.writer())
-        .await
-        .expect("by-name row");
+        );
+        row.bind(Value::Text(value_id));
+        connection.execute(&row).await.expect("by-name row");
+        drop(connection);
         let mgr = manager(&db);
 
         let result = mgr
@@ -7737,12 +7746,12 @@ mod tests {
     /// Sets a row's `Width` column so the merge primary-selection heuristic has a
     /// deterministic winner.
     async fn set_width(db: &Database, id: Uuid, width: i64) {
-        sqlx::query(r#"UPDATE "BaseItems" SET "Width" = ?1 WHERE "Id" = ?2"#)
-            .bind(width)
-            .bind(ferrofin_db::store::guid_to_db(id))
-            .execute(db.writer())
-            .await
-            .expect("set width");
+        let mut connection = db.acquire_writer().await.expect("writer");
+        let mut update = Sql::new(r#"UPDATE "BaseItems" SET "Width" = ?1 WHERE "Id" = ?2"#);
+        update
+            .bind(Value::Integer(width))
+            .bind(Value::Text(ferrofin_db::store::guid_to_db(id)));
+        connection.execute(&update).await.expect("set width");
     }
 
     #[tokio::test]

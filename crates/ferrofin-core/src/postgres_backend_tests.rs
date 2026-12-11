@@ -2777,6 +2777,73 @@ async fn playlist_shares_run_on_both_backends() {
     assert_eq!(expected, actual);
 }
 
+/// The library manager's answers that never reach a repository: the id guards
+/// of `item_exists`, the image-type guard of `swap_images` and a chapter read
+/// with no chapter manager. On a PostgreSQL-backed database they must answer
+/// the same without asking for the SQLite pool.
+async fn exercise_library_manager_guards(db: &Database) -> (Vec<bool>, String, bool) {
+    use std::sync::Arc;
+
+    use ferrofin_model::entities::ImageType;
+    use ferrofin_traits::library::LibraryManager as _;
+
+    use crate::item_count_service::FerrofinItemCountService;
+    use crate::item_persistence_service::FerrofinItemPersistenceService;
+    use crate::item_repository::FerrofinItemRepository;
+    use crate::item_type_lookup::ItemTypeLookup;
+    use crate::library_manager::FerrofinLibraryManager;
+    use crate::people_repository::FerrofinPeopleRepository;
+
+    let lookup: Arc<dyn ferrofin_traits::persistence::ItemTypeLookup> =
+        Arc::new(ItemTypeLookup::new());
+    let manager = FerrofinLibraryManager::new(
+        Arc::new(FerrofinItemRepository::new(db.clone(), lookup)),
+        Arc::new(FerrofinItemCountService::new(db.clone())),
+        Arc::new(FerrofinItemPersistenceService::new(db.clone())),
+        Arc::new(FerrofinPeopleRepository::new(db.clone())),
+    );
+    // The nil id and the placeholder row (id 1) are "not an item" before any
+    // query runs.
+    let exists = vec![
+        manager.item_exists(uuid::Uuid::nil()).await.expect("nil"),
+        manager
+            .item_exists(uuid::Uuid::from_u128(1))
+            .await
+            .expect("placeholder"),
+    ];
+    let error = manager
+        .swap_images(uuid::Uuid::from_u128(2), ImageType::Primary, 0, 1)
+        .await
+        .expect_err("a primary holds one image");
+    let chapter = manager
+        .get_chapter_image(uuid::Uuid::from_u128(2), 0)
+        .await
+        .expect("chapter");
+    (exists, error.to_string(), chapter.is_none())
+}
+
+#[tokio::test]
+async fn library_manager_guards_agree_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let expected = exercise_library_manager_guards(&sqlite).await;
+    assert_eq!(expected.0, vec![false, false]);
+    assert!(
+        expected.1.contains("backdrops and chapters"),
+        "{}",
+        expected.1
+    );
+    assert!(expected.2, "no chapter manager, no chapter image");
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let actual = exercise_library_manager_guards(&test.db).await;
+    test.cleanup().await;
+    assert_eq!(expected, actual);
+}
+
 // ── the HA coordination tables (ferrofin-db::cluster) ──────────────────────
 
 /// A sink that records what a committed write invalidated, in order.
