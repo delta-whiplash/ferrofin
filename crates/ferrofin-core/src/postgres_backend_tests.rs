@@ -3505,3 +3505,74 @@ async fn folder_at_runs_on_both_backends() {
     exercise_folder_at(&test.db).await;
     test.cleanup().await;
 }
+
+/// `add_parent_chain_in` records the parent and every parent above it, and
+/// skips a link whose row does not exist, on either backend.
+async fn exercise_add_parent_chain(db: &Database) {
+    use ferrofin_db::store::guid_to_db;
+
+    use crate::library_structure_repository::add_parent_chain_in;
+
+    let item = uuid::Uuid::from_u128(0xB601);
+    let parent = uuid::Uuid::from_u128(0xB602);
+    let grandparent = uuid::Uuid::from_u128(0xB603);
+    let root = uuid::Uuid::from_u128(0xB604);
+    let missing = uuid::Uuid::from_u128(0xB605);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "AncestorIds""#))
+        .await
+        .expect("clear ancestors");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "BaseItems""#))
+        .await
+        .expect("clear items");
+    for id in [item, parent, grandparent, root] {
+        insert_stub_item(&mut connection, id, "Folder").await;
+    }
+    for (child, above) in [(parent, grandparent), (grandparent, root)] {
+        let mut set = Sql::new(r#"UPDATE "BaseItems" SET "ParentId" = ? WHERE "Id" = ?"#);
+        set.bind(Value::Text(guid_to_db(above)));
+        set.bind(Value::Text(guid_to_db(child)));
+        connection.execute(&set).await.expect("parent");
+    }
+
+    add_parent_chain_in(&mut connection, item, parent)
+        .await
+        .expect("chain");
+    // A parent with no row is skipped, as its key could not be stored.
+    add_parent_chain_in(&mut connection, item, missing)
+        .await
+        .expect("missing chain");
+
+    let mut read = Sql::new(
+        r#"SELECT "ParentItemId" FROM "AncestorIds" WHERE "ItemId" = ? ORDER BY "ParentItemId""#,
+    );
+    read.bind(Value::Text(guid_to_db(item)));
+    let rows = connection.fetch_all(&read).await.expect("read");
+    let ids: Vec<String> = rows
+        .iter()
+        .filter_map(|row| row.text("ParentItemId").map(str::to_owned))
+        .collect();
+    let mut expected = vec![
+        guid_to_db(parent),
+        guid_to_db(grandparent),
+        guid_to_db(root),
+    ];
+    expected.sort();
+    assert_eq!(ids, expected);
+}
+
+#[tokio::test]
+async fn add_parent_chain_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_add_parent_chain(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_add_parent_chain(&test.db).await;
+    test.cleanup().await;
+}

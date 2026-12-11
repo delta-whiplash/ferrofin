@@ -313,26 +313,32 @@ pub(crate) async fn folder_of_kind(
 /// collection folders, such as a playlist under the Playlists folder. A link
 /// to a row that does not exist is skipped, as a key to it could not be stored.
 pub(crate) async fn add_parent_chain_in(
-    connection: &mut sqlx::SqliteConnection,
+    connection: &mut dyn DbExec,
     item: Uuid,
     parent: Uuid,
 ) -> Result<(), ServiceError> {
-    sqlx::query(
+    let dialect = connection.dialect();
+    let mut sql = Sql::new(format!(
         r#"WITH RECURSIVE "chain"("ParentItemId") AS (
                SELECT ?2
                UNION
                SELECT p."ParentId" FROM "chain" c
                  JOIN "BaseItems" p ON p."Id" = c."ParentItemId"
                 WHERE p."ParentId" IS NOT NULL)
-           INSERT OR IGNORE INTO "AncestorIds" ("ItemId", "ParentItemId")
-           SELECT ?1, "ParentItemId" FROM "chain"
-            WHERE "ParentItemId" IN (SELECT "Id" FROM "BaseItems")"#,
-    )
-    .bind(guid_to_db(item))
-    .bind(guid_to_db(parent))
-    .execute(&mut *connection)
-    .await
-    .map_err(db_err)?;
+           {}"#,
+        insert_or_ignore(
+            r#"INTO "AncestorIds" ("ItemId", "ParentItemId")
+               SELECT ?1, "ParentItemId" FROM "chain"
+                WHERE "ParentItemId" IN (SELECT "Id" FROM "BaseItems")"#,
+            dialect,
+        )
+    ));
+    sql.bind(Value::Text(guid_to_db(item)));
+    sql.bind(Value::Text(guid_to_db(parent)));
+    connection
+        .execute(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 
