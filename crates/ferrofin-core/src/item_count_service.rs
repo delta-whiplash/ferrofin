@@ -26,6 +26,7 @@ use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::ItemCounts;
 #[cfg(test)]
 use sqlx::Execute;
+#[cfg(test)]
 use sqlx::{QueryBuilder, Sqlite};
 use uuid::Uuid;
 
@@ -38,9 +39,11 @@ use crate::db_error::db_err;
 use crate::item_type_lookup::stored_type_name;
 #[cfg(test)]
 use crate::translate_query::append_parental_restrictions;
+#[cfg(test)]
+use crate::translate_query::build_leaf_played_and_total_query;
 use crate::translate_query::{
-    ALTERNATE_VERSION_HIDDEN, QueryShape, TopParentTerm, alternate_version_hidden,
-    build_leaf_played_and_total_query, build_query, push_access_filter, push_is_played_by,
+    ALTERNATE_VERSION_HIDDEN, QueryShape, QuerySink, TopParentTerm, alternate_version_hidden,
+    build_leaf_played_and_total_query_into, build_query, push_access_filter, push_is_played_by,
 };
 
 /// Re-opens a bound aggregate and lets `push` add predicates before its
@@ -202,9 +205,12 @@ fn access_filtered_count_query<'q>(
 /// index keeps the query scoped to the requested page, including parentless extras.
 fn extra_counts_sql(owner_count: usize) -> String {
     format!(
+        // The aliases are load-bearing: PostgreSQL names both aggregates
+        // `sum` and a row keeps one value per name, so unaliased columns
+        // would collapse into one.
         r#"SELECT "OwnerId",
-            SUM(CASE WHEN "ExtraType" IN (0,1,3,4,5,6,7,10,11) THEN 1 ELSE 0 END),
-            SUM(CASE WHEN "ExtraType" = 2 THEN 1 ELSE 0 END)
+            SUM(CASE WHEN "ExtraType" IN (0,1,3,4,5,6,7,10,11) THEN 1 ELSE 0 END) AS "SpecialFeatures",
+            SUM(CASE WHEN "ExtraType" = 2 THEN 1 ELSE 0 END) AS "LocalTrailers"
            FROM "BaseItems" WHERE "OwnerId" IN ({}) GROUP BY "OwnerId""#,
         placeholders(owner_count)
     )
@@ -669,20 +675,37 @@ impl FerrofinItemCountService {
         access_filter: &InternalItemsQuery,
     ) -> Result<HashMap<String, TaggedSeriesEpisodes>, ServiceError> {
         let mut out = HashMap::new();
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         for chunk in cleans.chunks(ferrofin_db::PADDED_LIST_MAX) {
-            let mut qb = tagged_series_episodes_query(chunk, value_types, access_filter);
-            for (clean, of_tagged, tagged_of_tagged) in qb
-                .build_query_as::<(String, i64, i64)>()
-                .fetch_all(self.db.pool())
+            let sql = tagged_series_episodes_query(
+                chunk,
+                value_types,
+                access_filter,
+                connection.dialect(),
+            );
+            for row in connection
+                .fetch_all(&sql)
                 .await
-                .map_err(db_err)?
+                .map_err(|e| ServiceError::Backend(e.to_string()))?
             {
+                let Some(clean) = row.text("CleanValue") else {
+                    continue;
+                };
                 out.insert(
-                    clean,
+                    clean.to_owned(),
                     TaggedSeriesEpisodes {
-                        of_tagged_series: i32::try_from(of_tagged).unwrap_or(i32::MAX),
-                        tagged_of_tagged_series: i32::try_from(tagged_of_tagged)
-                            .unwrap_or(i32::MAX),
+                        of_tagged_series: i32::try_from(
+                            row.integer("OfTaggedSeries").unwrap_or_default(),
+                        )
+                        .unwrap_or(i32::MAX),
+                        tagged_of_tagged_series: i32::try_from(
+                            row.integer("TaggedOfTaggedSeries").unwrap_or_default(),
+                        )
+                        .unwrap_or(i32::MAX),
                     },
                 );
             }
@@ -720,15 +743,24 @@ fn rolls_up_episodes(kind: BaseItemKind, related_item_kinds: &[BaseItemKind]) ->
 /// `ItemValues`, as [`item_value_counts_sql`] does, reach `BaseItems` by
 /// primary key, and are made distinct (an item may carry a value through two
 /// value types); `CROSS JOIN` keeps them the outer loop, each probing its
-/// episodes through `IX_BaseItems_SeriesId`. The `+` on the episode's `Type`
-/// keeps it off the `Type`-led composites, which would walk every episode on
-/// the server once per tagged series. `EXPLAIN QUERY PLAN` pinned by
+/// episodes through `IX_BaseItems_SeriesId`. On SQLite the `+` on the
+/// episode's `Type` keeps it off the `Type`-led composites, which would walk
+/// every episode on the server once per tagged series; PostgreSQL has no
+/// unary `+` on text, so it gets none. `EXPLAIN QUERY PLAN` pinned by
 /// `the_tagged_series_roll_up_seeks_from_the_values`.
 fn tagged_series_episodes_query(
     cleans: &[&str],
     value_types: &[ItemValueType],
     access_filter: &InternalItemsQuery,
-) -> QueryBuilder<Sqlite> {
+    dialect: ferrofin_db::backend::DbDialect,
+) -> Sql {
+    // `+` is SQLite's plan pin, and has no text operator on PostgreSQL: the
+    // episode's `Type` is text, so only SQLite gets it.
+    let type_pin = if dialect == ferrofin_db::backend::DbDialect::Sqlite {
+        "+"
+    } else {
+        ""
+    };
     let value_types = value_types
         .iter()
         .map(|t| i32::from(*t).to_string())
@@ -737,41 +769,61 @@ fn tagged_series_episodes_query(
     let series = stored_type_name(BaseItemKind::Series).unwrap_or_default();
     let episode = stored_type_name(BaseItemKind::Episode).unwrap_or_default();
     // Bound discriminants, not user input, inlined as in `item_value_counts_sql`.
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(format!(
-        r#"SELECT ts."CleanValue", COUNT(DISTINCT bi."Id"),
+    // The join conditions are in the WHERE, not `CROSS JOIN … ON`:
+    // PostgreSQL rejects ON on a cross join, and the CROSS JOIN still pins
+    // SQLite's join order.
+    let mut sink = Sql::new(format!(
+        // The aliases are load-bearing: PostgreSQL names both aggregates
+        // `count` and a row keeps one value per name.
+        r#"SELECT ts."CleanValue", COUNT(DISTINCT bi."Id") AS "OfTaggedSeries",
                   COUNT(DISTINCT CASE WHEN EXISTS (
                       SELECT 1 FROM "ItemValuesMap" em
-                      CROSS JOIN "ItemValues" ev ON ev."ItemValueId" = em."ItemValueId"
-                      WHERE em."ItemId" = bi."Id" AND ev."CleanValue" = ts."CleanValue"
-                        AND ev."Type" IN ({value_types})) THEN bi."Id" END)
+                      CROSS JOIN "ItemValues" ev
+                      WHERE ev."ItemValueId" = em."ItemValueId"
+                        AND em."ItemId" = bi."Id" AND ev."CleanValue" = ts."CleanValue"
+                        AND ev."Type" IN ({value_types})) THEN bi."Id" END) AS "TaggedOfTaggedSeries"
            FROM (SELECT DISTINCT iv."CleanValue" AS "CleanValue", bi."Id" AS "SeriesId"
                  FROM "ItemValues" iv
-                 CROSS JOIN "ItemValuesMap" ivm ON ivm."ItemValueId" = iv."ItemValueId"
-                 CROSS JOIN "BaseItems" bi ON bi."Id" = ivm."ItemId"
-                 WHERE iv."Type" IN ({value_types}) AND "#
+                 CROSS JOIN "ItemValuesMap" ivm
+                 CROSS JOIN "BaseItems" bi
+                 WHERE ivm."ItemValueId" = iv."ItemValueId" AND bi."Id" = ivm."ItemId"
+                   AND iv."Type" IN ({value_types}) AND "#
     ));
-    crate::translate_query::push_in_list(&mut qb, r#"iv."CleanValue""#, cleans);
-    qb.push(r#" AND bi."Type" = "#).push_bind(series);
+    if cleans.is_empty() {
+        sink.push("1 = 0");
+    } else {
+        sink.push(r#"iv."CleanValue" IN ("#);
+        // Padded to a power of two, as `push_in_list` was (gl-1243): the list's
+        // text is one of a few lengths whatever the count.
+        for (i, clean) in ferrofin_db::padded_in_list(cleans).into_iter().enumerate() {
+            if i > 0 {
+                sink.push(", ");
+            }
+            sink.push_bind_str(clean);
+        }
+        sink.push(")");
+    }
+    sink.push(r#" AND bi."Type" = "#).push_bind_str(series);
     push_access_filter(
-        &mut qb,
+        &mut sink,
         access_filter,
         &access_filter.top_parent_ids,
         TopParentTerm::Residual,
     );
-    qb.push(
+    sink.push(format!(
         r#") ts
-           CROSS JOIN "BaseItems" bi ON bi."SeriesId" = ts."SeriesId"
-           WHERE +bi."Type" = "#,
-    )
-    .push_bind(episode);
+           CROSS JOIN "BaseItems" bi
+           WHERE bi."SeriesId" = ts."SeriesId" AND {type_pin}bi."Type" = "#
+    ))
+    .push_bind_str(episode);
     push_access_filter(
-        &mut qb,
+        &mut sink,
         access_filter,
         &access_filter.top_parent_ids,
         TopParentTerm::Residual,
     );
-    qb.push(r#" GROUP BY ts."CleanValue""#);
-    qb
+    sink.push(r#" GROUP BY ts."CleanValue""#);
+    sink
 }
 
 #[async_trait]
@@ -783,20 +835,35 @@ impl ItemCountService for FerrofinItemCountService {
     ) -> Result<HashMap<Uuid, ExtraCounts>, ServiceError> {
         let mut counts = HashMap::new();
         for chunk in ferrofin_db::padded_in_chunks(owner_ids) {
-            let sql = extra_counts_sql(chunk.len());
-            let mut query = sqlx::query_as::<_, (String, i64, i64)>(sqlx::AssertSqlSafe(sql));
+            let mut statement = Sql::new(extra_counts_sql(chunk.len()));
             for id in chunk {
-                query = query.bind(guid_to_db(*id));
+                statement.bind(DbValue::Text(guid_to_db(*id)));
             }
-            for (owner, special_features, local_trailers) in
-                query.fetch_all(self.db.pool()).await.map_err(db_err)?
+            let mut connection = self
+                .db
+                .acquire()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            for row in connection
+                .fetch_all(&statement)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?
             {
-                if let Ok(owner) = Uuid::parse_str(&owner) {
+                let Some(owner) = row.text("OwnerId") else {
+                    continue;
+                };
+                if let Ok(owner) = Uuid::parse_str(owner) {
                     counts.insert(
                         owner,
                         ExtraCounts {
-                            special_features: i32::try_from(special_features).unwrap_or(i32::MAX),
-                            local_trailers: i32::try_from(local_trailers).unwrap_or(i32::MAX),
+                            special_features: i32::try_from(
+                                row.integer("SpecialFeatures").unwrap_or_default(),
+                            )
+                            .unwrap_or(i32::MAX),
+                            local_trailers: i32::try_from(
+                                row.integer("LocalTrailers").unwrap_or_default(),
+                            )
+                            .unwrap_or(i32::MAX),
                         },
                     );
                 }
@@ -863,16 +930,31 @@ impl ItemCountService for FerrofinItemCountService {
     ) -> Result<ItemCounts, ServiceError> {
         // A single by-name item is a batch of one; the caller passed only an
         // id, so this form is the one place that still reads the name columns.
-        let names: Option<(Option<String>, Option<String>)> =
-            sqlx::query_as::<_, (Option<String>, Option<String>)>(
-                r#"SELECT "Name", "CleanName" FROM "BaseItems" WHERE "Id" = ?1"#,
-            )
-            .bind(guid_to_db(id))
-            .fetch_optional(self.db.pool())
+        let mut statement =
+            Sql::new(r#"SELECT "Name", "CleanName" FROM "BaseItems" WHERE "Id" = ?"#);
+        statement.bind(DbValue::Text(guid_to_db(id)));
+        let mut connection = self
+            .db
+            .acquire()
             .await
-            .map_err(db_err)?;
-        let Some((name, clean_name)) = names else {
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let names = connection
+            .fetch_all(&statement)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .into_iter()
+            .next();
+        let Some(names) = names else {
             return Ok(ItemCounts::default());
+        };
+        drop(connection);
+        let name = match names.at(0) {
+            Some(DbValue::Text(name)) => Some(name.clone()),
+            _ => None,
+        };
+        let clean_name = match names.at(1) {
+            Some(DbValue::Text(clean_name)) => Some(clean_name.clone()),
+            _ => None,
         };
         let row = NameItemRow {
             id,
@@ -1102,11 +1184,25 @@ impl ItemCountService for FerrofinItemCountService {
         let leaves = self.countable_leaves_query(filter, parent_id).await?;
         // Both counts in one statement over one closure, as upstream's
         // `GetPlayedAndTotalCountFromQuery` counts them.
-        let (total, played): (i64, i64) = build_leaf_played_and_total_query(&leaves)
-            .build_query_as()
-            .fetch_one(self.db.pool())
+        let mut statement = Sql::new("");
+        build_leaf_played_and_total_query_into(&mut statement, &leaves);
+        let mut connection = self
+            .db
+            .acquire()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let row = connection
+            .fetch_all(&statement)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .into_iter()
+            .next();
+        let (total, played) = row.as_ref().map_or((0, 0), |row| {
+            (
+                row.integer("Total").unwrap_or_default(),
+                row.integer("Played").unwrap_or_default(),
+            )
+        });
         Ok(PlayedAndTotal {
             played: i32::try_from(played).unwrap_or(i32::MAX),
             total: i32::try_from(total).unwrap_or(i32::MAX),
@@ -1405,18 +1501,37 @@ impl ItemCountService for FerrofinItemCountService {
         let ids: Vec<String> = parent_ids.iter().copied().map(guid_to_db).collect();
         let mut grouped: HashMap<String, i64> = HashMap::new();
         // Chunked: an unpaged page can hold more parents than SQLite's bind limit.
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         for chunk in ferrofin_db::padded_in_chunks(&ids) {
-            let mut sql = String::from(
+            let mut statement = Sql::new(
                 r#"SELECT "ParentId", COUNT(*) FROM "LinkedChildren" WHERE "ParentId" IN ("#,
             );
-            sql.push_str(&placeholders(chunk.len()));
-            sql.push_str(r#") GROUP BY "ParentId""#);
-            let mut query = sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(sql));
-            for id in chunk {
-                query = query.bind(id.as_str());
+            for (i, id) in chunk.iter().enumerate() {
+                if i > 0 {
+                    statement.push(", ");
+                }
+                statement.push_bind_str(id);
             }
-            grouped.extend(query.fetch_all(self.db.pool()).await.map_err(db_err)?);
+            statement.push(r#") GROUP BY "ParentId""#);
+            for row in connection
+                .fetch_all(&statement)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?
+            {
+                // The count column has no stable name across backends: read
+                // by position.
+                if let (Some(DbValue::Text(parent)), Some(DbValue::Integer(count))) =
+                    (row.at(0), row.at(1))
+                {
+                    grouped.insert(parent.clone(), *count);
+                }
+            }
         }
+        drop(connection);
         let mut out = HashMap::with_capacity(parent_ids.len());
         for parent in parent_ids {
             if let Some(count) = grouped.get(&guid_to_db(*parent)) {
@@ -4632,6 +4747,24 @@ mod tests {
         assert_eq!(pair(scoped), (1, 1), "the open library only");
     }
 
+    /// `EXPLAIN QUERY PLAN` of a neutral statement, its binds included, as the
+    /// `detail` column of each step in outer-to-inner order.
+    async fn sql_plan(db: &Database, sql: Sql) -> Vec<String> {
+        let (text, binds) = sql.into_parts();
+        let mut explain = Sql::new(format!("EXPLAIN QUERY PLAN {text}"));
+        for bind in binds {
+            explain.bind_recorded(bind);
+        }
+        let mut connection = db.acquire().await.expect("connection");
+        connection
+            .fetch_all(&explain)
+            .await
+            .expect("explain query plan")
+            .iter()
+            .filter_map(|row| row.text("detail").map(str::to_owned))
+            .collect()
+    }
+
     /// `EXPLAIN QUERY PLAN` for one statement, as the `detail` column of each
     /// step in outer-to-inner order.
     async fn query_plan(db: &Database, sql: &str, binds: usize) -> Vec<String> {
@@ -4883,7 +5016,6 @@ mod tests {
     /// scope, and the per-episode tag test probes `ItemValuesMap` by item.
     #[tokio::test]
     async fn the_tagged_series_roll_up_seeks_from_the_values() {
-        use sqlx::{Execute, Row};
         let db = test_db().await;
         let scoped = InternalItemsQuery {
             top_parent_ids: vec![Uuid::from_u128(0x41A1), Uuid::from_u128(0x41A2)],
@@ -4895,18 +5027,16 @@ mod tests {
             ..Default::default()
         };
         for filter in [&InternalItemsQuery::default(), &scoped] {
-            let mut builder =
-                tagged_series_episodes_query(&["action", "drama"], &[ItemValueType::Genre], filter);
-            let mut built = builder.build();
-            let args = built.take_arguments().expect("arguments").expect("binds");
-            let explain = format!("EXPLAIN QUERY PLAN {}", built.sql().as_str());
-            let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(explain), args)
-                .fetch_all(db.pool())
-                .await
-                .expect("explain")
-                .iter()
-                .map(|row| row.get::<String, _>("detail"))
-                .collect();
+            let plan = sql_plan(
+                &db,
+                tagged_series_episodes_query(
+                    &["action", "drama"],
+                    &[ItemValueType::Genre],
+                    filter,
+                    ferrofin_db::backend::DbDialect::Sqlite,
+                ),
+            )
+            .await;
             let outer = plan.iter().position(|s| s == "SCAN ts").expect("ts drives");
             assert_eq!(
                 plan[outer + 1],
