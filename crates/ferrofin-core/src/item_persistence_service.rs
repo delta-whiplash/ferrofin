@@ -703,28 +703,37 @@ pub(crate) async fn insert_named_item_in(
 /// (`BaseItem.cs:200-209`), from the stored sort title when one is set, else
 /// from the new name ([`crate::kinds::saved_sort_name`]).
 pub(crate) async fn rename_named_item_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     id: Uuid,
     kind: BaseItemKind,
     name: &str,
 ) -> Result<(), ServiceError> {
-    let forced: Option<String> =
-        sqlx::query_scalar(r#"SELECT "ForcedSortName" FROM "BaseItems" WHERE "Id" = ?1"#)
-            .bind(guid_to_db(id))
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(db_err)?;
-    sqlx::query(
+    let id = guid_to_db(id);
+    let mut read = Sql::new(r#"SELECT "ForcedSortName" FROM "BaseItems" WHERE "Id" = ?1"#);
+    read.bind(Value::Text(id.clone()));
+    let rows = conn
+        .fetch_all(&read)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let Some(row) = rows.first() else {
+        return Err(db_err(sqlx::Error::RowNotFound));
+    };
+    let forced = row.text("ForcedSortName").map(str::to_owned);
+    let mut update = Sql::new(
         r#"UPDATE "BaseItems" SET "Name" = ?2, "CleanName" = ?3, "SortName" = ?4
            WHERE "Id" = ?1"#,
-    )
-    .bind(guid_to_db(id))
-    .bind(name)
-    .bind(get_clean_value(name))
-    .bind(crate::kinds::saved_sort_name(kind, name, forced.as_deref()))
-    .execute(&mut *conn)
-    .await
-    .map_err(db_err)?;
+    );
+    update.bind(Value::Text(id));
+    update.bind(Value::Text(name.to_owned()));
+    update.bind(Value::Text(get_clean_value(name)));
+    update.bind(Value::Text(crate::kinds::saved_sort_name(
+        kind,
+        name,
+        forced.as_deref(),
+    )));
+    conn.execute(&update)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 

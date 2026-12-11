@@ -3069,3 +3069,55 @@ async fn stamp_playlist_runs_on_both_backends() {
     exercise_stamp_playlist(&test.db).await;
     test.cleanup().await;
 }
+
+/// `rename_named_item_in` rewrites the name, the clean name and the sort name,
+/// the sort name from the stored forced sort title, on either backend.
+async fn exercise_rename_named_item(db: &Database) {
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_model::data::BaseItemKind;
+
+    use crate::item_persistence_service::rename_named_item_in;
+
+    let item = uuid::Uuid::from_u128(0xB001);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?"#);
+    clear.bind(Value::Text(guid_to_db(item)));
+    connection.execute(&clear).await.expect("clear");
+    insert_stub_item(&mut connection, item, "Playlist").await;
+    let mut forced = Sql::new(r#"UPDATE "BaseItems" SET "ForcedSortName" = ? WHERE "Id" = ?"#);
+    forced.bind(Value::Text("The Zed".to_owned()));
+    forced.bind(Value::Text(guid_to_db(item)));
+    connection.execute(&forced).await.expect("forced");
+
+    rename_named_item_in(
+        &mut connection,
+        item,
+        BaseItemKind::Playlist,
+        "The Road Trip",
+    )
+    .await
+    .expect("rename");
+
+    let mut read =
+        Sql::new(r#"SELECT "Name", "CleanName", "SortName" FROM "BaseItems" WHERE "Id" = ?"#);
+    read.bind(Value::Text(guid_to_db(item)));
+    let rows = connection.fetch_all(&read).await.expect("read");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text("Name"), Some("The Road Trip"));
+    assert_eq!(rows[0].text("CleanName"), Some("the road trip"));
+    assert_eq!(rows[0].text("SortName"), Some("zed"));
+}
+
+#[tokio::test]
+async fn rename_named_item_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_rename_named_item(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_rename_named_item(&test.db).await;
+    test.cleanup().await;
+}
