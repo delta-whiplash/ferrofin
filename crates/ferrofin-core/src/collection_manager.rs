@@ -2282,7 +2282,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
         let before = entries.len();
         entries.retain(|(child, _)| !removals.contains(child));
         if entries.len() != before {
-            write_entries(self.db.writer(), &pid, &entries).await?;
+            write_entries(&self.db, &pid, &entries).await?;
         }
         self.update_rating_to_items(playlist).await?;
         drop(edit);
@@ -2348,7 +2348,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
             n => shown.get(n - 1).map_or(entries.len(), |prior| prior + 1),
         };
         entries.insert(target, entry);
-        write_entries(self.db.writer(), &pid, &entries).await?;
+        write_entries(&self.db, &pid, &entries).await?;
         // The save and its savers' file write run after the edit guard.
         drop(edit);
         self.announce_updated(playlist).await;
@@ -2472,13 +2472,18 @@ async fn read_entries(
 /// playlist's create, add and update's replace, and a box set's add and
 /// remove, run [`write_entries_in`] inside their own writer transaction.
 async fn write_entries(
-    pool: &sqlx::SqlitePool,
+    db: &ferrofin_db::Database,
     playlist_id: &str,
     entries: &[Entry],
 ) -> Result<(), ServiceError> {
-    let mut tx = pool.begin().await.map_err(db_err)?;
+    let mut tx = db
+        .begin()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     write_entries_in(&mut tx, playlist_id, entries).await?;
-    tx.commit().await.map_err(db_err)
+    tx.commit()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))
 }
 
 /// [`write_entries`] on a connection the caller holds, normally a writer
@@ -2486,24 +2491,28 @@ async fn write_entries(
 /// changes write their rows through it too. An entry whose item row is gone
 /// is skipped ([`INSERT_ENTRIES_SQL`]).
 async fn write_entries_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     playlist_id: &str,
     entries: &[Entry],
 ) -> Result<(), ServiceError> {
-    sqlx::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1"#)
-        .bind(playlist_id)
-        .execute(&mut *conn)
+    let mut delete = Sql::new(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1"#);
+    delete.bind(Value::Text(playlist_id.to_owned()));
+    conn.execute(&delete)
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     let pairs = serde_json::to_string(entries)
         .map_err(|e| ServiceError::Backend(format!("serialize linked children: {e}")))?;
-    let inserted = sqlx::query(INSERT_ENTRIES_SQL)
-        .bind(playlist_id)
-        .bind(pairs)
-        .execute(&mut *conn)
+    let text = match conn.dialect() {
+        ferrofin_db::backend::DbDialect::Sqlite => INSERT_ENTRIES_SQL,
+        ferrofin_db::backend::DbDialect::Postgres => INSERT_ENTRIES_SQL_POSTGRES,
+    };
+    let mut insert = Sql::new(text);
+    insert.bind(Value::Text(playlist_id.to_owned()));
+    insert.bind(Value::Text(pairs));
+    let inserted = conn
+        .execute(&insert)
         .await
-        .map_err(db_err)?
-        .rows_affected();
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     let skipped = u64::try_from(entries.len())
         .unwrap_or(u64::MAX)
         .saturating_sub(inserted);
@@ -2532,6 +2541,15 @@ const INSERT_ENTRIES_SQL: &str = r#"
            json_extract("value", '$[0]'), json_extract("value", '$[1]')
     FROM json_each(?2)
     WHERE EXISTS (SELECT 1 FROM "BaseItems" WHERE "Id" = json_extract("value", '$[0]'))"#;
+
+/// [`INSERT_ENTRIES_SQL`] for PostgreSQL: the pairs expand as jsonb, the
+/// element index is the ordinality, and the fields are read as text and cast.
+const INSERT_ENTRIES_SQL_POSTGRES: &str = r#"
+    INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
+    SELECT ?1, ROW_NUMBER() OVER (ORDER BY e.ord) - 1,
+           e.value ->> 0, (e.value ->> 1)::bigint
+    FROM jsonb_array_elements(?2::jsonb) WITH ORDINALITY AS e(value, ord)
+    WHERE EXISTS (SELECT 1 FROM "BaseItems" WHERE "Id" = e.value ->> 0)"#;
 
 #[cfg(test)]
 mod tests {
@@ -5948,7 +5966,7 @@ mod tests {
             .iter()
             .map(|id| (guid_to_db(*id), 0))
             .collect();
-        super::write_entries(db.writer(), &guid_to_db(parent), &entries)
+        super::write_entries(&db, &guid_to_db(parent), &entries)
             .await
             .expect("write");
         assert_eq!(
