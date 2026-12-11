@@ -774,7 +774,7 @@ async fn shares(f: &Fixture, rel: &str) -> Vec<(Uuid, bool)> {
     let id = guid_to_db(f.id(BaseItemKind::Playlist, rel));
     let rows: Vec<(String, bool)> = sqlx::query_as(
         r#"SELECT "UserId", "CanEdit" FROM "FerrofinPlaylistShares"
-           WHERE "PlaylistId" = ?1 ORDER BY rowid"#,
+           WHERE "PlaylistId" = ?1 ORDER BY "SortOrder""#,
     )
     .bind(&id)
     .fetch_all(f.db.pool())

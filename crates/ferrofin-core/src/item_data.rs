@@ -35,7 +35,6 @@
 //! byte-for-byte, so they survive Ferrofin's writes.
 
 use ferrofin_db::Database;
-use ferrofin_db::backend::DbDialect;
 use ferrofin_db::dialect::Sql;
 use ferrofin_db::executor::DbExec;
 use ferrofin_db::store::guid_to_db;
@@ -887,18 +886,12 @@ pub(crate) async fn playlist_permissions_in(
     };
     let owner = row.text("OwnerUserId").map(str::to_owned);
     let open_access = matches!(row.get("OpenAccess"), Some(DbValue::Integer(v)) if *v != 0);
-    // Share order is the rows' order. SQLite keeps it as the rowid; PostgreSQL
-    // has none, so it orders by user id (as `get_playlist_shares` does).
-    let order = match conn.dialect() {
-        DbDialect::Sqlite => "s.rowid",
-        DbDialect::Postgres => r#"s."UserId""#,
-    };
-    let mut shares_sql = Sql::new(format!(
+    let mut shares_sql = Sql::new(
         r#"SELECT s."UserId", s."CanEdit" FROM "FerrofinPlaylistShares" s
            WHERE s."PlaylistId" = ?1
              AND EXISTS (SELECT 1 FROM "Users" u WHERE u."Id" = s."UserId")
-           ORDER BY {order}"#
-    ));
+           ORDER BY s."SortOrder""#,
+    );
     shares_sql.bind(DbValue::Text(playlist_db));
     let rows = conn
         .fetch_all(&shares_sql)
@@ -950,14 +943,10 @@ pub(crate) async fn hand_playlist_to_in(
         .map_err(|e| ServiceError::Backend(e.to_string()))?;
     // `Shares = rankedShares.Skip(1)`: the rest, editors first, each group in
     // its share order (`OrderByDescending(x => x.CanEdit)` is stable).
-    let order = match conn.dialect() {
-        DbDialect::Sqlite => "rowid",
-        DbDialect::Postgres => r#""UserId""#,
-    };
-    let mut read = Sql::new(format!(
+    let mut read = Sql::new(
         r#"SELECT "UserId", "CanEdit" FROM "FerrofinPlaylistShares"
-           WHERE "PlaylistId" = ?1 ORDER BY {order}"#
-    ));
+           WHERE "PlaylistId" = ?1 ORDER BY "SortOrder""#,
+    );
     read.bind(DbValue::Text(playlist_db.clone()));
     let rows = conn
         .fetch_all(&read)
@@ -978,14 +967,17 @@ pub(crate) async fn hand_playlist_to_in(
     conn.execute(&clear)
         .await
         .map_err(|e| ServiceError::Backend(e.to_string()))?;
-    for (user, can_edit) in rest {
+    for (position, (user, can_edit)) in rest.into_iter().enumerate() {
         let mut insert = Sql::new(
-            r#"INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit")
-               VALUES (?1, ?2, ?3)"#,
+            r#"INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit", "SortOrder")
+               VALUES (?1, ?2, ?3, ?4)"#,
         );
         insert.bind(DbValue::Text(playlist_db.clone()));
         insert.bind(DbValue::Text(user));
         insert.bind(DbValue::Integer(i64::from(can_edit)));
+        insert.bind(DbValue::Integer(
+            i64::try_from(position).unwrap_or(i64::MAX),
+        ));
         conn.execute(&insert)
             .await
             .map_err(|e| ServiceError::Backend(e.to_string()))?;
@@ -998,7 +990,7 @@ pub(crate) async fn hand_playlist_to_in(
 /// removes an existing entry and appends (a re-share moves the user to the
 /// end, with its new `CanEdit`).
 ///
-/// The share order is the rows' `rowid` order. Every writer inserts in the
+/// The share order is the rows' `"SortOrder"`. Every writer sets it in the
 /// order upstream's `Shares` list holds (a create or an update in the
 /// request's order, the boot import in `Data`'s, a hand-over editors
 /// first), and every reader and the `Data` sync read in it. A whole list is
@@ -1021,13 +1013,27 @@ pub(crate) async fn share_playlist_in(
     conn.execute(&delete)
         .await
         .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    // The re-share goes last: the next order after the playlist's highest.
+    let mut read = Sql::new(
+        r#"SELECT COALESCE(MAX("SortOrder"), -1) + 1 AS "Next"
+           FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1"#,
+    );
+    read.bind(DbValue::Text(playlist_db.clone()));
+    let next = conn
+        .fetch_all(&read)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .first()
+        .and_then(|row| row.integer("Next"))
+        .unwrap_or(0);
     let mut insert = Sql::new(
-        r#"INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit")
-           VALUES (?1, ?2, ?3)"#,
+        r#"INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit", "SortOrder")
+           VALUES (?1, ?2, ?3, ?4)"#,
     );
     insert.bind(DbValue::Text(playlist_db));
     insert.bind(DbValue::Text(user_db));
     insert.bind(DbValue::Integer(i64::from(can_edit)));
+    insert.bind(DbValue::Integer(next));
     conn.execute(&insert)
         .await
         .map_err(|e| ServiceError::Backend(e.to_string()))?;
@@ -1036,7 +1042,8 @@ pub(crate) async fn share_playlist_in(
 
 /// Writes the share list a create, an update or the boot import gives
 /// `playlist` (C# `Shares = request.Users`, or `Data`'s `Shares`), in its
-/// order, after the caller cleared the old rows.
+/// order, after the caller cleared the old rows: each entry's position is the
+/// row's `"SortOrder"`.
 ///
 /// Upstream stores every entry and grants edit when any entry for the caller
 /// can (`Shares.Any(s => s.CanEdit && …)`). The share table holds one row per
@@ -1051,10 +1058,10 @@ pub(crate) async fn add_listed_shares_in(
     playlist_db: &str,
     shares: &[(Uuid, bool)],
 ) -> Result<(), ServiceError> {
-    for &(user, can_edit) in shares {
+    for (position, &(user, can_edit)) in shares.iter().enumerate() {
         let mut sql = Sql::new(
-            r#"INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit")
-               VALUES (?1, ?2, ?3)
+            r#"INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit", "SortOrder")
+               VALUES (?1, ?2, ?3, ?4)
                ON CONFLICT("PlaylistId", "UserId") DO UPDATE
                SET "CanEdit" = CASE WHEN "FerrofinPlaylistShares"."CanEdit" <> 0
                     OR excluded."CanEdit" <> 0 THEN 1 ELSE 0 END"#,
@@ -1062,6 +1069,9 @@ pub(crate) async fn add_listed_shares_in(
         sql.bind(DbValue::Text(playlist_db.to_owned()));
         sql.bind(DbValue::Text(guid_to_db(user)));
         sql.bind(DbValue::Integer(i64::from(can_edit)));
+        sql.bind(DbValue::Integer(
+            i64::try_from(position).unwrap_or(i64::MAX),
+        ));
         conn.execute(&sql)
             .await
             .map_err(|e| ServiceError::Backend(e.to_string()))?;
@@ -1096,16 +1106,10 @@ pub(crate) async fn playlist_ownership(
     let Some(owner) = owner else {
         return Ok(None);
     };
-    // PostgreSQL has no rowid: the user id is the stable order (the share's
-    // own key part).
-    let order = match connection.dialect() {
-        ferrofin_db::backend::DbDialect::Sqlite => "rowid",
-        ferrofin_db::backend::DbDialect::Postgres => r#""UserId""#,
-    };
-    let mut shares_sql = Sql::new(format!(
+    let mut shares_sql = Sql::new(
         r#"SELECT "UserId", "CanEdit" FROM "FerrofinPlaylistShares"
-           WHERE "PlaylistId" = ?1 ORDER BY {order}"#
-    ));
+           WHERE "PlaylistId" = ?1 ORDER BY "SortOrder""#,
+    );
     shares_sql.bind(DbValue::Text(playlist_db.clone()));
     #[allow(clippy::needless_collect)] // the connection is released before the mapping
     let shares: Vec<(String, bool)> = connection
@@ -1155,14 +1159,10 @@ pub(crate) async fn merge_playlist_shares_in(
     replace: bool,
 ) -> Result<(), ServiceError> {
     let playlist_db = guid_to_db(playlist);
-    let order = match conn.dialect() {
-        ferrofin_db::backend::DbDialect::Sqlite => "rowid",
-        ferrofin_db::backend::DbDialect::Postgres => r#""UserId""#,
-    };
-    let mut read = Sql::new(format!(
+    let mut read = Sql::new(
         r#"SELECT "UserId", "CanEdit" FROM "FerrofinPlaylistShares"
-           WHERE "PlaylistId" = ?1 ORDER BY {order}"#
-    ));
+           WHERE "PlaylistId" = ?1 ORDER BY "SortOrder""#,
+    );
     read.bind(DbValue::Text(playlist_db.clone()));
     let stored: Vec<(String, bool)> = conn
         .fetch_all(&read)
@@ -1219,12 +1219,9 @@ async fn sync_playlist_meta(
         }
         map.insert("OpenAccess".to_owned(), Value::Bool(open_access));
     }
-    // By `UserId`, not `rowid`: PostgreSQL has no rowid, and a share is
-    // (user, can-edit), so a stable key keeps both backends identical. Pending
-    // the owner's review (docs/investigations/postgres-ha-distributed.md).
     let mut read = Sql::new(
         r#"SELECT "UserId", "CanEdit" FROM "FerrofinPlaylistShares"
-           WHERE "PlaylistId" = ?1 ORDER BY "UserId""#,
+           WHERE "PlaylistId" = ?1 ORDER BY "SortOrder""#,
     );
     read.bind(DbValue::Text(container_db.to_owned()));
     let shares: Vec<ShareJson> = conn
@@ -2009,8 +2006,8 @@ mod tests {
         seed_named_item(&db, playlist, BaseItemKind::Playlist, "Mix").await;
         seed_playlist_owner(&db, playlist, Uuid::new_v4()).await;
         sqlx::query(
-            r#"INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit")
-               VALUES (?1, ?2, 1)"#,
+            r#"INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit", "SortOrder")
+               VALUES (?1, ?2, 1, 0)"#,
         )
         .bind(guid_to_db(playlist))
         .bind(guid_to_db(bob))
