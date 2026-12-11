@@ -3121,3 +3121,91 @@ async fn rename_named_item_runs_on_both_backends() {
     exercise_rename_named_item(&test.db).await;
     test.cleanup().await;
 }
+
+/// `insert_named_item_in` writes a reachable folder row with the parent chain
+/// and a NULL `DateModified`, and a path-less non-folder with a `DateModified`,
+/// on either backend.
+async fn exercise_insert_named_item(db: &Database) {
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_model::data::BaseItemKind;
+
+    use crate::item_persistence_service::insert_named_item_in;
+
+    let parent = uuid::Uuid::from_u128(0xB101);
+    let boxset = uuid::Uuid::from_u128(0xB102);
+    let movie = uuid::Uuid::from_u128(0xB103);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "BaseItems""#))
+        .await
+        .expect("clear");
+    insert_stub_item(&mut connection, parent, "Folder").await;
+
+    insert_named_item_in(
+        &mut connection,
+        boxset,
+        BaseItemKind::BoxSet,
+        "Heat 2",
+        true,
+        Some(parent),
+        true,
+    )
+    .await
+    .expect("box set");
+    insert_named_item_in(
+        &mut connection,
+        movie,
+        BaseItemKind::Movie,
+        "Heat",
+        false,
+        None,
+        false,
+    )
+    .await
+    .expect("movie");
+
+    let mut read = Sql::new(
+        r#"SELECT "Name", "SortName", "CleanName", "ParentId", "TopParentId", "IsFolder",
+                  "IsLocked", "DateModified", "DateLastSaved" FROM "BaseItems" WHERE "Id" = ?"#,
+    );
+    read.bind(Value::Text(guid_to_db(boxset)));
+    let rows = connection.fetch_all(&read).await.expect("read box set");
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.text("Name"), Some("Heat 2"));
+    assert_eq!(row.text("SortName"), Some("heat 0000000002"));
+    assert_eq!(row.text("CleanName"), Some("heat 2"));
+    assert_eq!(row.text("ParentId"), Some(guid_to_db(parent).as_str()));
+    assert_eq!(row.text("TopParentId"), Some(guid_to_db(parent).as_str()));
+    assert_eq!(row.integer("IsFolder"), Some(1));
+    assert_eq!(row.integer("IsLocked"), Some(1));
+    assert_eq!(
+        row.get("DateModified"),
+        Some(&Value::Null),
+        "a folder has none"
+    );
+    assert!(row.text("DateLastSaved").is_some());
+
+    let mut read = Sql::new(
+        r#"SELECT "ParentId", "DateModified", "DateLastSaved" FROM "BaseItems" WHERE "Id" = ?"#,
+    );
+    read.bind(Value::Text(guid_to_db(movie)));
+    let rows = connection.fetch_all(&read).await.expect("read movie");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get("ParentId"), Some(&Value::Null));
+    assert_eq!(rows[0].text("DateModified"), rows[0].text("DateLastSaved"));
+}
+
+#[tokio::test]
+async fn insert_named_item_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_insert_named_item(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_insert_named_item(&test.db).await;
+    test.cleanup().await;
+}

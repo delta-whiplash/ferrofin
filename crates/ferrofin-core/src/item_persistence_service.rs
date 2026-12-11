@@ -616,7 +616,7 @@ pub(crate) async fn insert_named_item(
 /// sets `IsLocked = options.IsLocked`; callers that create an always-unlocked
 /// row (playlists, the auto-provisioned folders) pass `false`.
 pub(crate) async fn insert_named_item_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     id: Uuid,
     kind: BaseItemKind,
     name: &str,
@@ -626,7 +626,7 @@ pub(crate) async fn insert_named_item_in(
 ) -> Result<(), ServiceError> {
     let type_name = stored_type_name(kind)
         .ok_or_else(|| ServiceError::backend(format!("no stored type name for {kind:?}")))?;
-    sqlx::query(
+    let mut sql = Sql::new(
         // `SortName` persisted, not derived on read. jellyfin-web's Collections
         // and Playlists tabs both send `SortBy=SortName`; with the column NULL
         // they came back in creation order while each DTO still carried a
@@ -667,32 +667,35 @@ pub(crate) async fn insert_named_item_in(
             unset_columns!(),
             r#")
            VALUES (?1, ?2, ?3, 0, ?10, 0, 0, 0, 0, ?4, ?5, ?7, ?6, ?6, ?8, ?9,
-                   CASE WHEN ?3 THEN NULL ELSE ?9 END, ?9, ?11, "#,
+                   CASE WHEN ?3 <> 0 THEN NULL ELSE ?9 END, ?9, ?11, "#,
             unset_values!(),
             ")"
         ),
-    )
-    .bind(guid_to_db(id))
-    .bind(type_name)
-    .bind(i64::from(is_folder))
-    .bind(name)
-    .bind(crate::kinds::saved_sort_name(kind, name, None))
-    .bind(container.map(guid_to_db))
-    .bind(crate::kinds::presentation_unique_key(
+    );
+    sql.bind(Value::Text(guid_to_db(id)));
+    sql.bind(Value::Text(type_name.to_owned()));
+    sql.bind(Value::Integer(i64::from(is_folder)));
+    sql.bind(Value::Text(name.to_owned()));
+    sql.bind(Value::Text(crate::kinds::saved_sort_name(kind, name, None)));
+    match container {
+        Some(container) => sql.bind(Value::Text(guid_to_db(container))),
+        None => sql.bind_typed(Value::Null, "text"),
+    };
+    sql.bind(Value::Text(crate::kinds::presentation_unique_key(
         kind,
         id,
         Some(name),
         None,
         None,
         None,
-    ))
-    .bind(crate::text_util::get_clean_value(name))
-    .bind(datetime_to_db(chrono::Utc::now()))
-    .bind(i64::from(is_locked))
-    .bind(unrated_type_name(kind))
-    .execute(&mut *conn)
-    .await
-    .map_err(db_err)?;
+    )));
+    sql.bind(Value::Text(crate::text_util::get_clean_value(name)));
+    sql.bind(Value::Text(datetime_to_db(chrono::Utc::now())));
+    sql.bind(Value::Integer(i64::from(is_locked)));
+    sql.bind(Value::Text(unrated_type_name(kind)));
+    conn.execute(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 
