@@ -1307,27 +1307,29 @@ pub async fn reconcile_playlist_permissions(db: &Database) -> Result<usize, Serv
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub(crate) async fn set_data_key_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     item: Uuid,
     key: &str,
     value: Value,
 ) -> Result<(), ServiceError> {
     let item_db = guid_to_db(item);
-    let data: Option<Option<String>> =
-        sqlx::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
-            .bind(&item_db)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(db_err)?;
-    let Some(data) = data else { return Ok(()) };
-    let mut map = parse_data(data.as_deref());
-    map.insert(key.to_owned(), value);
-    sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
-        .bind(&item_db)
-        .bind(data_to_string(&map)?)
-        .execute(&mut *conn)
+    let mut read = Sql::new(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#);
+    read.bind(DbValue::Text(item_db.clone()));
+    let rows = conn
+        .fetch_all(&read)
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let Some(row) = rows.first() else {
+        return Ok(());
+    };
+    let mut map = parse_data(row.text("Data"));
+    map.insert(key.to_owned(), value);
+    let mut update = Sql::new(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#);
+    update.bind(DbValue::Text(item_db));
+    update.bind(DbValue::Text(data_to_string(&map)?));
+    conn.execute(&update)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 

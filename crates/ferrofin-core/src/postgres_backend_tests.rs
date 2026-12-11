@@ -3209,3 +3209,57 @@ async fn insert_named_item_runs_on_both_backends() {
     exercise_insert_named_item(&test.db).await;
     test.cleanup().await;
 }
+
+/// `set_data_key_in` adds one key to the stored JSON and keeps the rest, and a
+/// missing item is a no-op, on either backend.
+async fn exercise_set_data_key(db: &Database) {
+    use ferrofin_db::store::guid_to_db;
+
+    use crate::item_data::set_data_key_in;
+
+    let item = uuid::Uuid::from_u128(0xB201);
+    let missing = uuid::Uuid::from_u128(0xB202);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" IN (?, ?)"#);
+    clear.bind(Value::Text(guid_to_db(item)));
+    clear.bind(Value::Text(guid_to_db(missing)));
+    connection.execute(&clear).await.expect("clear");
+    insert_stub_item(&mut connection, item, "Playlist").await;
+    let mut seed = Sql::new(r#"UPDATE "BaseItems" SET "Data" = ? WHERE "Id" = ?"#);
+    seed.bind(Value::Text(r#"{"Keep":1}"#.to_owned()));
+    seed.bind(Value::Text(guid_to_db(item)));
+    connection.execute(&seed).await.expect("seed");
+
+    set_data_key_in(&mut connection, item, "Added", serde_json::json!("value"))
+        .await
+        .expect("set key");
+    set_data_key_in(
+        &mut connection,
+        missing,
+        "Added",
+        serde_json::json!("value"),
+    )
+    .await
+    .expect("missing is a no-op");
+
+    let mut read = Sql::new(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?"#);
+    read.bind(Value::Text(guid_to_db(item)));
+    let rows = connection.fetch_all(&read).await.expect("read");
+    let data: serde_json::Value =
+        serde_json::from_str(rows[0].text("Data").unwrap_or_default()).expect("json");
+    assert_eq!(data, serde_json::json!({"Keep": 1, "Added": "value"}));
+}
+
+#[tokio::test]
+async fn set_data_key_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_set_data_key(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_set_data_key(&test.db).await;
+    test.cleanup().await;
+}
