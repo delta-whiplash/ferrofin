@@ -2967,3 +2967,57 @@ async fn set_provider_ids_runs_on_both_backends() {
     exercise_set_provider_ids(&test.db).await;
     test.cleanup().await;
 }
+
+/// `share_playlist_in` keeps one row per user and a re-share replaces its
+/// `CanEdit`, on either backend.
+async fn exercise_share_playlist(db: &Database) {
+    use ferrofin_db::store::guid_to_db;
+
+    use crate::item_data::share_playlist_in;
+
+    let playlist = uuid::Uuid::from_u128(0xAE01);
+    let user = uuid::Uuid::from_u128(0xAE02);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    let mut clear = Sql::new(r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?"#);
+    clear.bind(Value::Text(guid_to_db(playlist)));
+    connection.execute(&clear).await.expect("clear shares");
+    let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?"#);
+    clear.bind(Value::Text(guid_to_db(playlist)));
+    connection.execute(&clear).await.expect("clear playlist");
+    insert_stub_item(&mut connection, playlist, "Playlist").await;
+
+    share_playlist_in(&mut connection, playlist, user, false)
+        .await
+        .expect("share");
+    share_playlist_in(&mut connection, playlist, user, true)
+        .await
+        .expect("re-share");
+
+    let mut read = Sql::new(
+        r#"SELECT "CanEdit" FROM "FerrofinPlaylistShares"
+           WHERE "PlaylistId" = ? AND "UserId" = ?"#,
+    );
+    read.bind(Value::Text(guid_to_db(playlist)));
+    read.bind(Value::Text(guid_to_db(user)));
+    let rows = connection.fetch_all(&read).await.expect("read");
+    assert_eq!(rows.len(), 1, "one share row per user");
+    assert_eq!(
+        rows[0].integer("CanEdit"),
+        Some(1),
+        "the re-share replaced it"
+    );
+}
+
+#[tokio::test]
+async fn share_playlist_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_share_playlist(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_share_playlist(&test.db).await;
+    test.cleanup().await;
+}

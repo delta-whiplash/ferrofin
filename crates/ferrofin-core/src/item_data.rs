@@ -981,30 +981,30 @@ pub(crate) async fn hand_playlist_to_in(
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub(crate) async fn share_playlist_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     playlist: Uuid,
     user: Uuid,
     can_edit: bool,
 ) -> Result<(), ServiceError> {
     let (playlist_db, user_db) = (guid_to_db(playlist), guid_to_db(user));
-    sqlx::query(
+    let mut delete = Sql::new(
         r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1 AND "UserId" = ?2"#,
-    )
-    .bind(&playlist_db)
-    .bind(&user_db)
-    .execute(&mut *conn)
-    .await
-    .map_err(db_err)?;
-    sqlx::query(
+    );
+    delete.bind(DbValue::Text(playlist_db.clone()));
+    delete.bind(DbValue::Text(user_db.clone()));
+    conn.execute(&delete)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut insert = Sql::new(
         r#"INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit")
            VALUES (?1, ?2, ?3)"#,
-    )
-    .bind(&playlist_db)
-    .bind(&user_db)
-    .bind(can_edit)
-    .execute(&mut *conn)
-    .await
-    .map_err(db_err)?;
+    );
+    insert.bind(DbValue::Text(playlist_db));
+    insert.bind(DbValue::Text(user_db));
+    insert.bind(DbValue::Integer(i64::from(can_edit)));
+    conn.execute(&insert)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 
