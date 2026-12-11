@@ -3060,3 +3060,430 @@ async fn cluster_tables_run_on_both_backends() {
     exercise_invalidation_sink(&test.db);
     test.cleanup().await;
 }
+
+/// Inserts one `BaseItems` row with the columns the item-repository reads look
+/// at, on whichever backend `connection` is.
+#[allow(clippy::too_many_arguments)]
+async fn seed_base_item(
+    connection: &mut ferrofin_db::executor::DbConnection,
+    id: uuid::Uuid,
+    type_name: &str,
+    is_folder: bool,
+    parent: Option<uuid::Uuid>,
+    primary_version: Option<uuid::Uuid>,
+    owner: Option<uuid::Uuid>,
+    locked: bool,
+    data: Option<&str>,
+) {
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_db::transfer::Value;
+
+    let mut insert = Sql::new(
+        r#"INSERT INTO "BaseItems"
+           ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+            "IsSeries", "IsVirtualItem", "Type", "ParentId", "PrimaryVersionId",
+            "OwnerId", "Data")
+           VALUES (?, ?, 0, ?, 0, 0, 0, 0, ?, ?, ?, ?, ?)"#,
+    );
+    insert.bind(Value::Text(guid_to_db(id)));
+    insert.bind(Value::Integer(i64::from(is_folder)));
+    insert.bind(Value::Integer(i64::from(locked)));
+    insert.bind(Value::Text(type_name.to_owned()));
+    for value in [
+        parent.map(guid_to_db),
+        primary_version.map(guid_to_db),
+        owner.map(guid_to_db),
+    ] {
+        match value {
+            Some(value) => insert.bind(Value::Text(value)),
+            None => insert.bind_typed(Value::Null, "text"),
+        };
+    }
+    match data {
+        Some(data) => insert.bind(Value::Text(data.to_owned())),
+        None => insert.bind_typed(Value::Null, "text"),
+    };
+    connection.execute(&insert).await.expect("item");
+}
+
+/// Runs the ported `item_repository` reads over a seeded item tree.
+#[allow(clippy::too_many_lines)] // one seeded tree, then every ported read over it
+async fn exercise_item_repository(db: &Database) {
+    use crate::item_repository::{
+        FerrofinItemRepository, has_linked_children, library_ids, query_user,
+        resolve_descendant_query, rows_by_primary_flagged, select_item_rows,
+    };
+    use crate::item_type_lookup::{ItemTypeLookup, stored_type_name};
+    use ferrofin_db::enums::ItemValueType;
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_db::transfer::Value;
+    use ferrofin_model::data::BaseItemKind;
+    use ferrofin_traits::options::InternalItemsQuery;
+    use ferrofin_traits::persistence::ItemRepository as _;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    let repository = FerrofinItemRepository::new(db.clone(), Arc::new(ItemTypeLookup::new()));
+    let id = Uuid::from_u128;
+    let [
+        top,
+        parent,
+        child,
+        version,
+        sub_version,
+        locked,
+        collection,
+        extra,
+        merged,
+        sub_merged,
+        playlist,
+        linked_folder,
+        music_artist,
+        user,
+    ] = [
+        0xB001, 0xB002, 0xB003, 0xB004, 0xB005, 0xB006, 0xB007, 0xB008, 0xB009, 0xB00A, 0xB00B,
+        0xB00C, 0xB00D, 0xB100,
+    ]
+    .map(id);
+    let folder = stored_type_name(BaseItemKind::Folder).expect("folder");
+    let movie = stored_type_name(BaseItemKind::Movie).expect("movie");
+    let video = stored_type_name(BaseItemKind::Video).expect("video");
+    let collection_folder = stored_type_name(BaseItemKind::CollectionFolder).expect("collection");
+    let playlist_type = stored_type_name(BaseItemKind::Playlist).expect("playlist");
+    let music_artist_type = stored_type_name(BaseItemKind::MusicArtist).expect("artist");
+
+    let mut connection = db.acquire_writer().await.expect("writer");
+    for (item, type_name, is_folder, parent, primary, owner, locked_flag, data) in [
+        (top, folder, true, None, None, None, false, None),
+        (parent, folder, true, Some(top), None, None, false, None),
+        (
+            child,
+            movie,
+            false,
+            Some(parent),
+            Some(version),
+            None,
+            false,
+            None,
+        ),
+        (version, video, false, None, None, None, false, None),
+        (
+            sub_version,
+            video,
+            false,
+            None,
+            Some(version),
+            None,
+            false,
+            None,
+        ),
+        (locked, movie, false, None, None, None, true, None),
+        (
+            collection,
+            collection_folder,
+            true,
+            None,
+            None,
+            None,
+            false,
+            Some(r#"{"PhysicalFolderIds":[]}"#),
+        ),
+        (
+            extra,
+            video,
+            false,
+            None,
+            Some(child),
+            Some(child),
+            false,
+            None,
+        ),
+        (merged, video, false, None, Some(child), None, false, None),
+        (
+            sub_merged,
+            video,
+            false,
+            None,
+            Some(merged),
+            None,
+            false,
+            None,
+        ),
+        (playlist, playlist_type, true, None, None, None, false, None),
+        (linked_folder, folder, true, None, None, None, false, None),
+        (
+            music_artist,
+            music_artist_type,
+            false,
+            None,
+            None,
+            None,
+            false,
+            None,
+        ),
+    ] {
+        seed_base_item(
+            &mut connection,
+            item,
+            type_name,
+            is_folder,
+            parent,
+            primary,
+            owner,
+            locked_flag,
+            data,
+        )
+        .await;
+    }
+    let mut insert_user = Sql::new(
+        r#"INSERT INTO "Users"
+           ("Id", "AuthenticationProviderId", "DisplayCollectionsView", "DisplayMissingEpisodes",
+            "EnableAutoLogin", "EnableLocalPassword", "EnableNextEpisodeAutoPlay",
+            "EnableUserPreferenceAccess", "HidePlayedInLatest", "InternalId",
+            "InvalidLoginAttemptCount", "MaxActiveSessions", "MustUpdatePassword",
+            "PasswordResetProviderId", "PlayDefaultAudioTrack", "RememberAudioSelections",
+            "RememberSubtitleSelections", "RowVersion", "SubtitleMode", "SyncPlayAccess",
+            "Username", "NormalizedUsername")
+           VALUES (?, 'Default', 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 'Default', 0, 0, 0, 0, 0, 0, ?, ?)"#,
+    );
+    insert_user.bind(Value::Text(guid_to_db(user)));
+    insert_user.bind(Value::Text("watcher".to_owned()));
+    insert_user.bind(Value::Text("WATCHER".to_owned()));
+    connection.execute(&insert_user).await.expect("user");
+
+    // A provider id, spelled uppercase while the read folds case.
+    let mut provider = Sql::new(
+        r#"INSERT INTO "BaseItemProviders" ("ItemId", "ProviderId", "ProviderValue")
+           VALUES (?, 'IMDB', ?)"#,
+    );
+    provider.bind(Value::Text(guid_to_db(child)));
+    provider.bind(Value::Text("tt-1".to_owned()));
+    connection.execute(&provider).await.expect("provider");
+
+    // Linked children: the playlist links a movie twice and a folder once, so
+    // both the repeated-member read and the descendant walk have data.
+    for (sort, linked) in [(0, child), (1, child), (2, linked_folder)] {
+        let mut link = Sql::new(
+            r#"INSERT INTO "LinkedChildren" ("ParentId", "ChildId", "ChildType", "SortOrder")
+               VALUES (?, ?, 1, ?)"#,
+        );
+        link.bind(Value::Text(guid_to_db(playlist)));
+        link.bind(Value::Text(guid_to_db(linked)));
+        link.bind(Value::Integer(sort));
+        connection.execute(&link).await.expect("link");
+    }
+    let mut meta = Sql::new(
+        r#"INSERT INTO "FerrofinPlaylists" ("PlaylistId", "OwnerUserId", "OpenAccess")
+           VALUES (?, ?, 1)"#,
+    );
+    meta.bind(Value::Text(guid_to_db(playlist)));
+    meta.bind(Value::Text(guid_to_db(user)));
+    connection.execute(&meta).await.expect("playlist meta");
+    let mut share = Sql::new(
+        r#"INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit")
+           VALUES (?, ?, 1)"#,
+    );
+    share.bind(Value::Text(guid_to_db(playlist)));
+    share.bind(Value::Text(guid_to_db(user)));
+    connection.execute(&share).await.expect("playlist share");
+
+    // One studios value and one genre value, each mapped to an item.
+    let studios = i64::from(i32::from(ItemValueType::Studios));
+    let genre = i64::from(i32::from(ItemValueType::Genre));
+    for (value_id, value_type, value, item) in [
+        ("studio-1", studios, "Acme", child),
+        ("genre-1", genre, "Comedy", child),
+    ] {
+        let mut insert_value = Sql::new(
+            r#"INSERT INTO "ItemValues" ("ItemValueId", "Type", "Value", "CleanValue")
+               VALUES (?, ?, ?, ?)"#,
+        );
+        insert_value
+            .bind(Value::Text(value_id.to_owned()))
+            .bind(Value::Integer(value_type))
+            .bind(Value::Text(value.to_owned()))
+            .bind(Value::Text(value.to_owned()));
+        connection.execute(&insert_value).await.expect("value");
+        let mut mapping =
+            Sql::new(r#"INSERT INTO "ItemValuesMap" ("ItemValueId", "ItemId") VALUES (?, ?)"#);
+        mapping
+            .bind(Value::Text(value_id.to_owned()))
+            .bind(Value::Text(guid_to_db(item)));
+        connection.execute(&mapping).await.expect("mapping");
+    }
+    drop(connection);
+
+    // Single-row reads.
+    let stored = |item: Uuid| guid_to_db(item);
+    let row = repository
+        .retrieve_item(child)
+        .await
+        .expect("retrieve")
+        .expect("found");
+    assert_eq!(row.id, stored(child));
+    assert!(repository.item_exists(child).await.expect("exists"));
+    assert!(!repository.item_exists(id(0xB0FF)).await.expect("missing"));
+    assert_eq!(
+        repository.locked_item_ids().await.expect("locked"),
+        vec![locked]
+    );
+    let chain = repository
+        .get_ancestor_chain(child)
+        .await
+        .expect("chain")
+        .expect("some");
+    assert_eq!(
+        chain.iter().map(|row| row.id.clone()).collect::<Vec<_>>(),
+        vec![stored(parent), stored(top)],
+        "nearest ancestor first"
+    );
+
+    // Version reads.
+    let mut versions = repository
+        .get_items_by_primary_version(version)
+        .await
+        .expect("by primary");
+    versions.sort_by(|a, b| a.id.cmp(&b.id));
+    assert_eq!(
+        versions
+            .iter()
+            .map(|row| row.id.clone())
+            .collect::<Vec<_>>(),
+        vec![stored(child), stored(sub_version)]
+    );
+    assert_eq!(
+        repository
+            .get_merged_version_ids(child)
+            .await
+            .expect("merged"),
+        vec![merged],
+        "the owner's extra is not a merged version"
+    );
+    let batch = repository
+        .get_items_by_primary_version_batch(&[version])
+        .await
+        .expect("batch");
+    assert_eq!(batch.get(&version).map(Vec::len), Some(2));
+    let flagged = rows_by_primary_flagged(db, &[child])
+        .await
+        .expect("flagged");
+    let mut flags: Vec<(String, bool)> = flagged[&child]
+        .iter()
+        .map(|(row, has_versions)| (row.id.clone(), *has_versions))
+        .collect();
+    flags.sort();
+    assert_eq!(
+        flags,
+        vec![(stored(extra), false), (stored(merged), true)],
+        "only the row another row points at has versions"
+    );
+
+    // Case-folded provider read and the id-chunked row reads.
+    assert_eq!(
+        repository
+            .get_items_with_provider_id("imdb")
+            .await
+            .expect("provider"),
+        vec![(child, "tt-1".to_owned())]
+    );
+    let rows = select_item_rows(db, r#""ParentId""#, &[parent])
+        .await
+        .expect("select rows");
+    assert_eq!(
+        rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>(),
+        vec![stored(child)]
+    );
+    let mut stored_rows = repository
+        .retrieve_items(&[child, locked])
+        .await
+        .expect("retrieve items");
+    stored_rows.sort_by(|a, b| a.id.cmp(&b.id));
+    assert_eq!(
+        stored_rows
+            .iter()
+            .map(|row| row.id.clone())
+            .collect::<Vec<_>>(),
+        vec![stored(child), stored(locked)]
+    );
+    let flagged_batch = repository
+        .get_items_by_primary_version_batch_flagged(&[child])
+        .await
+        .expect("flagged batch");
+    let mut flags: Vec<(String, bool)> = flagged_batch[&child]
+        .iter()
+        .map(|(row, has_versions)| (row.id.clone(), *has_versions))
+        .collect();
+    flags.sort();
+    assert_eq!(flags, vec![(stored(extra), false), (stored(merged), true)]);
+
+    // User, libraries and link presence.
+    let user_row = query_user(db, user).await.expect("user").expect("found");
+    assert_eq!(user_row.username, "watcher");
+    assert!(
+        library_ids(db)
+            .await
+            .expect("libraries")
+            .contains(&stored(collection))
+    );
+    assert!(has_linked_children(db, playlist).await.expect("linked"));
+    assert!(!has_linked_children(db, top).await.expect("unlinked"));
+
+    // The descendant walk follows links through the json expansion.
+    let resolved = resolve_descendant_query(
+        db,
+        &InternalItemsQuery {
+            descendant_of_id: Some(playlist),
+            ..InternalItemsQuery::default()
+        },
+    )
+    .await
+    .expect("descendants")
+    .expect("resolved");
+    let roots = resolved.descendant_roots.expect("roots");
+    assert!(roots.link_roots.contains(&linked_folder), "{roots:?}");
+    assert!(roots.closure_roots.contains(&linked_folder), "{roots:?}");
+
+    // Playlist members with their access columns, a repeated member held once.
+    let with_access = repository
+        .get_playlist_items_with_access(playlist, user, 1)
+        .await
+        .expect("playlist items");
+    assert_eq!(
+        with_access
+            .members
+            .items
+            .iter()
+            .map(|row| row.id.clone())
+            .collect::<Vec<_>>(),
+        vec![stored(child), stored(linked_folder)]
+    );
+    assert_eq!(with_access.members.entries, vec![0, 0, 1]);
+    let access = with_access.access.expect("access");
+    assert_eq!(access.owner_user_id, Some(stored(user)));
+    assert_eq!(access.open_access, Some(1));
+    assert_eq!(access.share_can_edit, Some(1));
+
+    // The generic QuerySink statements run on either backend.
+    assert_eq!(
+        repository.get_studio_names().await.expect("studio names"),
+        vec!["Acme".to_owned()]
+    );
+    assert_eq!(
+        repository.get_genre_names().await.expect("genre names"),
+        vec!["Comedy".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn item_repository_reads_run_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_item_repository(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_item_repository(&test.db).await;
+    test.cleanup().await;
+}
