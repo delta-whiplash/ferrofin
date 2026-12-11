@@ -733,22 +733,28 @@ pub(crate) async fn rename_named_item_in(
 /// the create's `SetMediaType`) and `DateLastMediaAdded`
 /// (`AddToPlaylistInternal`). `None` leaves a column as it is.
 pub(crate) async fn stamp_playlist_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     playlist: Uuid,
     media_type: Option<&str>,
     media_added: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<(), ServiceError> {
-    sqlx::query(
+    let mut sql = Sql::new(
         r#"UPDATE "BaseItems" SET "MediaType" = COALESCE(?2, "MediaType"),
                "DateLastMediaAdded" = COALESCE(?3, "DateLastMediaAdded")
            WHERE "Id" = ?1"#,
-    )
-    .bind(guid_to_db(playlist))
-    .bind(media_type)
-    .bind(opt_datetime_to_db(media_added))
-    .execute(&mut *conn)
-    .await
-    .map_err(db_err)?;
+    );
+    sql.bind(Value::Text(guid_to_db(playlist)));
+    match media_type {
+        Some(media_type) => sql.bind(Value::Text(media_type.to_owned())),
+        None => sql.bind_typed(Value::Null, "text"),
+    };
+    match media_added {
+        Some(added) => sql.bind(Value::Text(datetime_to_db(added))),
+        None => sql.bind_typed(Value::Null, "text"),
+    };
+    conn.execute(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 

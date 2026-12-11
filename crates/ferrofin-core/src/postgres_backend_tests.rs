@@ -3021,3 +3021,51 @@ async fn share_playlist_runs_on_both_backends() {
     exercise_share_playlist(&test.db).await;
     test.cleanup().await;
 }
+
+/// `stamp_playlist_in` writes the media type and the last-added date, and a
+/// `None` leaves each as it is, on either backend.
+async fn exercise_stamp_playlist(db: &Database) {
+    use ferrofin_db::store::{datetime_to_db, guid_to_db};
+
+    use crate::item_persistence_service::stamp_playlist_in;
+
+    let playlist = uuid::Uuid::from_u128(0xAF01);
+    let added = chrono::DateTime::parse_from_rfc3339("2024-01-02T03:04:05Z")
+        .expect("date")
+        .with_timezone(&chrono::Utc);
+    let stored = datetime_to_db(added);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?"#);
+    clear.bind(Value::Text(guid_to_db(playlist)));
+    connection.execute(&clear).await.expect("clear");
+    insert_stub_item(&mut connection, playlist, "Playlist").await;
+
+    stamp_playlist_in(&mut connection, playlist, Some("Video"), Some(added))
+        .await
+        .expect("stamp");
+    stamp_playlist_in(&mut connection, playlist, None, None)
+        .await
+        .expect("no-op");
+
+    let mut read =
+        Sql::new(r#"SELECT "MediaType", "DateLastMediaAdded" FROM "BaseItems" WHERE "Id" = ?"#);
+    read.bind(Value::Text(guid_to_db(playlist)));
+    let rows = connection.fetch_all(&read).await.expect("read");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text("MediaType"), Some("Video"));
+    assert_eq!(rows[0].text("DateLastMediaAdded"), Some(stored.as_str()));
+}
+
+#[tokio::test]
+async fn stamp_playlist_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_stamp_playlist(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_stamp_playlist(&test.db).await;
+    test.cleanup().await;
+}
