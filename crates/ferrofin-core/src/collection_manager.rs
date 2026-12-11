@@ -510,25 +510,35 @@ async fn linked_children_for_parents(
     child_type: Option<i32>,
 ) -> Result<std::collections::HashMap<Uuid, std::collections::HashSet<Uuid>>, ServiceError> {
     let mut result = std::collections::HashMap::new();
+    let mut connection = db
+        .acquire()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     for parents in ferrofin_db::padded_in_chunks(parents) {
-        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-            r#"SELECT "ParentId", "ChildId" FROM "LinkedChildren" WHERE "ParentId" IN ("#,
+        let placeholders = ferrofin_db::numbered_placeholders(1..=parents.len());
+        let mut text = format!(
+            r#"SELECT "ParentId", "ChildId" FROM "LinkedChildren" WHERE "ParentId" IN ({placeholders})"#
         );
-        let mut separated = query.separated(", ");
+        if child_type.is_some() {
+            let kind = parents.len() + 1;
+            text.push_str(r#" AND "ChildType" = ?"#);
+            text.push_str(&kind.to_string());
+        }
+        let mut query = Sql::new(text);
         for parent in parents {
-            separated.push_bind(guid_to_db(*parent));
+            query.bind(Value::Text(guid_to_db(*parent)));
         }
-        query.push(")");
         if let Some(kind) = child_type {
-            query.push(r#" AND "ChildType" = "#).push_bind(kind);
+            query.bind(Value::Integer(i64::from(kind)));
         }
-        let rows: Vec<(String, String)> = query
-            .build_query_as()
-            .fetch_all(db.pool())
+        let rows = connection
+            .fetch_all(&query)
             .await
-            .map_err(db_err)?;
-        for (parent, child) in rows {
-            if let (Ok(parent), Ok(child)) = (Uuid::parse_str(&parent), Uuid::parse_str(&child)) {
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        for row in &rows {
+            if let (Some(parent), Some(child)) = (row.text("ParentId"), row.text("ChildId"))
+                && let (Ok(parent), Ok(child)) = (Uuid::parse_str(parent), Uuid::parse_str(child))
+            {
                 result
                     .entry(parent)
                     .or_insert_with(std::collections::HashSet::new)
@@ -939,13 +949,8 @@ impl CollectionManager for FerrofinCollectionManager {
         // whole list, which rewrites the box set's rows from 0 (gl-1637). It
         // reads before it writes, so it takes the lock first (CONTRIBUTING.md).
         let parent = guid_to_db(collection_id);
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
-        let mut entries = read_entries(&mut *tx, &parent).await?;
+        let mut tx = self.db.begin().await.map_err(|e| db_err(e.into()))?;
+        let mut entries = read_entries(&mut tx, &parent).await?;
         let mut listed: std::collections::HashSet<Uuid> = entries
             .iter()
             .filter_map(|(child, _)| Uuid::parse_str(child).ok())
@@ -960,7 +965,7 @@ impl CollectionManager for FerrofinCollectionManager {
         if added {
             write_entries_in(&mut tx, &parent, &entries).await?;
         }
-        tx.commit().await.map_err(db_err)?;
+        tx.commit().await.map_err(|e| db_err(e.into()))?;
         // `AddToCollectionAsync` re-rates, saves and queues its refresh only
         // when an item was new.
         if added {
@@ -991,16 +996,11 @@ impl CollectionManager for FerrofinCollectionManager {
         // `collection.LinkedChildren = ….Except(list)` and the save, which
         // rewrites the box set's rows from 0 whatever it removed (gl-1637).
         let parent = guid_to_db(collection_id);
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
-        let mut entries = read_entries(&mut *tx, &parent).await?;
+        let mut tx = self.db.begin().await.map_err(|e| db_err(e.into()))?;
+        let mut entries = read_entries(&mut tx, &parent).await?;
         entries.retain(|(child, _)| !Uuid::parse_str(child).is_ok_and(|c| item_ids.contains(&c)));
         write_entries_in(&mut tx, &parent, &entries).await?;
-        tx.commit().await.map_err(db_err)?;
+        tx.commit().await.map_err(|e| db_err(e.into()))?;
         self.update_rating_to_items(collection_id, Rerate::Refresh)
             .await?;
         // `RemoveFromCollectionAsync` saves and queues its refresh whatever it
@@ -1790,20 +1790,30 @@ impl FerrofinPlaylistManager {
         user_id: Uuid,
     ) -> Result<PlaylistAccess, ServiceError> {
         require_user(user_id)?;
-        let row: Option<(Option<String>, Option<i64>, Option<i64>)> = sqlx::query_as(
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(
             r#"SELECT p."OwnerUserId", p."OpenAccess", s."CanEdit"
                FROM "BaseItems" bi
                LEFT JOIN "FerrofinPlaylists" p ON p."PlaylistId" = bi."Id"
                LEFT JOIN "FerrofinPlaylistShares" s ON s."PlaylistId" = bi."Id" AND s."UserId" = ?2
                WHERE bi."Id" = ?1"#,
-        )
-        .bind(guid_to_db(playlist_id))
-        .bind(guid_to_db(user_id))
-        .fetch_optional(self.db.pool())
-        .await
-        .map_err(db_err)?;
+        );
+        sql.bind(Value::Text(guid_to_db(playlist_id)));
+        sql.bind(Value::Text(guid_to_db(user_id)));
+        let rows = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        drop(connection);
         let not_found = || ServiceError::not_found(format!("playlist {playlist_id}"));
-        let (owner, open_access, can_edit) = row.ok_or_else(not_found)?;
+        let row = rows.first().ok_or_else(not_found)?;
+        let owner = row.text("OwnerUserId").map(str::to_owned);
+        let open_access = row.integer("OpenAccess");
+        let can_edit = row.integer("CanEdit");
         let access = decide_access(owner.as_deref(), open_access, can_edit, user_id)
             .ok_or_else(not_found)?;
         self.require_visible(playlist_id, user_id).await?;
@@ -2149,23 +2159,16 @@ impl PlaylistManager for FerrofinPlaylistManager {
         _share: &PlaylistUserPermissions,
     ) -> Result<(), ServiceError> {
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.begin().await.map_err(|e| db_err(e.into()))?;
         item_data::import_playlist_meta_if_missing_in(&mut tx, playlist_id).await?;
-        sqlx::query(
+        let mut delete = Sql::new(
             r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1 AND "UserId" = ?2"#,
-        )
-        .bind(guid_to_db(playlist_id))
-        .bind(guid_to_db(user_id))
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        );
+        delete.bind(Value::Text(guid_to_db(playlist_id)));
+        delete.bind(Value::Text(guid_to_db(user_id)));
+        tx.execute(&delete).await.map_err(|e| db_err(e.into()))?;
         item_data::sync_container_data_in(&mut tx, playlist_id).await?;
-        tx.commit().await.map_err(db_err)?;
+        tx.commit().await.map_err(|e| db_err(e.into()))?;
         self.announce_updated(playlist_id).await;
         Ok(())
     }
@@ -2174,23 +2177,33 @@ impl PlaylistManager for FerrofinPlaylistManager {
         &self,
         playlist_id: Uuid,
     ) -> Result<Vec<PlaylistUserPermissions>, ServiceError> {
-        let rows: Vec<(String, i64)> = sqlx::query_as(
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        // PostgreSQL has no rowid: the user id is the stable order (the
+        // share's own key part), as the `Data` sync reads it.
+        let order = match connection.dialect() {
+            ferrofin_db::backend::DbDialect::Sqlite => "rowid",
+            ferrofin_db::backend::DbDialect::Postgres => r#""UserId""#,
+        };
+        let mut sql = Sql::new(format!(
             r#"SELECT "UserId", "CanEdit" FROM "FerrofinPlaylistShares"
-               WHERE "PlaylistId" = ?1 ORDER BY rowid"#,
-        )
-        .bind(guid_to_db(playlist_id))
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
+               WHERE "PlaylistId" = ?1 ORDER BY {order}"#
+        ));
+        sql.bind(Value::Text(guid_to_db(playlist_id)));
+        let rows = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(rows
-            .into_iter()
-            .filter_map(|(uid, can_edit)| {
-                Uuid::parse_str(&uid)
+            .iter()
+            .filter_map(|row| {
+                let can_edit = row.integer("CanEdit").is_some_and(|value| value != 0);
+                Uuid::parse_str(row.text("UserId")?)
                     .ok()
-                    .map(|user_id| PlaylistUserPermissions {
-                        user_id,
-                        can_edit: can_edit != 0,
-                    })
+                    .map(|user_id| PlaylistUserPermissions { user_id, can_edit })
             })
             .collect())
     }
