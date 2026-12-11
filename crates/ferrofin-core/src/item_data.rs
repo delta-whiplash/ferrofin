@@ -1241,15 +1241,29 @@ async fn sync_playlist_meta(
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub async fn reconcile_playlist_permissions(db: &Database) -> Result<usize, ServiceError> {
     let [playlist_type, _] = container_type_names();
-    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+    let mut connection = db
+        .acquire()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut read = Sql::new(
         r#"SELECT bi."Id", bi."Data" FROM "BaseItems" bi
            WHERE bi."Type" = ?1
              AND NOT EXISTS (SELECT 1 FROM "FerrofinPlaylists" p WHERE p."PlaylistId" = bi."Id")"#,
-    )
-    .bind(playlist_type)
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)?;
+    );
+    read.bind(DbValue::Text(playlist_type.to_owned()));
+    let rows: Vec<(String, Option<String>)> = connection
+        .fetch_all(&read)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .iter()
+        .map(|row| {
+            (
+                row.text("Id").unwrap_or_default().to_owned(),
+                row.text("Data").map(str::to_owned),
+            )
+        })
+        .collect();
+    drop(connection);
     let mut imported = 0usize;
     for (id, data) in rows {
         let map = parse_data(data.as_deref());
@@ -1270,12 +1284,13 @@ pub async fn reconcile_playlist_permissions(db: &Database) -> Result<usize, Serv
         // The import re-checks for the row and reads before it writes: take the
         // write lock first, as the previous version may still be writing.
         let mut tx = db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
+            .begin()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         import_playlist_meta_if_missing_in(&mut tx, playlist).await?;
-        tx.commit().await.map_err(db_err)?;
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         imported += 1;
     }
     if imported > 0 {
