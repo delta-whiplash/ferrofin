@@ -10,7 +10,11 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use ferrofin_db::{
     Database,
+    backend::DbDialect,
+    dialect::{Sql, insert_or_ignore},
+    executor::DbExec,
     store::{datetime_to_db, guid_to_db},
+    transfer::Value,
 };
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::error::ServiceError;
@@ -257,16 +261,34 @@ pub(crate) async fn folder_at(
     path: &str,
     token: &str,
 ) -> Result<Option<FolderRow>, ServiceError> {
-    sqlx::query_as(
+    let mut connection = db
+        .acquire()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    // The oldest row wins. SQLite orders by rowid; PostgreSQL has none, so it
+    // orders by the id, which is as stable and unique.
+    let order = match connection.dialect() {
+        DbDialect::Sqlite => "rowid",
+        DbDialect::Postgres => r#""Id""#,
+    };
+    let mut read = Sql::new(format!(
         r#"SELECT "Id", "Path", "Name" FROM "BaseItems"
-           WHERE "Path" IN (?1, ?2) AND "Type" = ?3 ORDER BY rowid LIMIT 1"#,
-    )
-    .bind(path)
-    .bind(token)
-    .bind(stored_type_name(kind).unwrap_or_default())
-    .fetch_optional(db.pool())
-    .await
-    .map_err(db_err)
+           WHERE "Path" IN (?1, ?2) AND "Type" = ?3 ORDER BY {order} LIMIT 1"#
+    ));
+    read.bind(Value::Text(path.to_owned()));
+    read.bind(Value::Text(token.to_owned()));
+    read.bind(Value::Text(
+        stored_type_name(kind).unwrap_or_default().to_owned(),
+    ));
+    let rows = connection
+        .fetch_all(&read)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    Ok(rows.first().map(|row| FolderRow {
+        id: row.text("Id").unwrap_or_default().to_owned(),
+        path: row.text("Path").map(str::to_owned),
+        name: row.text("Name").map(str::to_owned),
+    }))
 }
 
 /// The `kind` row stored under `id`.
@@ -291,26 +313,32 @@ pub(crate) async fn folder_of_kind(
 /// collection folders, such as a playlist under the Playlists folder. A link
 /// to a row that does not exist is skipped, as a key to it could not be stored.
 pub(crate) async fn add_parent_chain_in(
-    connection: &mut sqlx::SqliteConnection,
+    connection: &mut dyn DbExec,
     item: Uuid,
     parent: Uuid,
 ) -> Result<(), ServiceError> {
-    sqlx::query(
+    let dialect = connection.dialect();
+    let mut sql = Sql::new(format!(
         r#"WITH RECURSIVE "chain"("ParentItemId") AS (
                SELECT ?2
                UNION
                SELECT p."ParentId" FROM "chain" c
                  JOIN "BaseItems" p ON p."Id" = c."ParentItemId"
                 WHERE p."ParentId" IS NOT NULL)
-           INSERT OR IGNORE INTO "AncestorIds" ("ItemId", "ParentItemId")
-           SELECT ?1, "ParentItemId" FROM "chain"
-            WHERE "ParentItemId" IN (SELECT "Id" FROM "BaseItems")"#,
-    )
-    .bind(guid_to_db(item))
-    .bind(guid_to_db(parent))
-    .execute(&mut *connection)
-    .await
-    .map_err(db_err)?;
+           {}"#,
+        insert_or_ignore(
+            r#"INTO "AncestorIds" ("ItemId", "ParentItemId")
+               SELECT ?1, "ParentItemId" FROM "chain"
+                WHERE "ParentItemId" IN (SELECT "Id" FROM "BaseItems")"#,
+            dialect,
+        )
+    ));
+    sql.bind(Value::Text(guid_to_db(item)));
+    sql.bind(Value::Text(guid_to_db(parent)));
+    connection
+        .execute(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 
@@ -318,20 +346,23 @@ pub(crate) async fn add_parent_chain_in(
 /// and the libraries it belongs to. An ancestor with no row yet is skipped, as
 /// a key to it could not be stored.
 pub(crate) async fn add_ancestors_in(
-    connection: &mut sqlx::SqliteConnection,
+    connection: &mut dyn DbExec,
     item: Uuid,
     ancestors: &[Uuid],
 ) -> Result<(), ServiceError> {
+    let dialect = connection.dialect();
     for ancestor in ancestors {
-        sqlx::query(
-            r#"INSERT OR IGNORE INTO "AncestorIds" ("ItemId", "ParentItemId")
+        let mut sql = Sql::new(insert_or_ignore(
+            r#"INTO "AncestorIds" ("ItemId", "ParentItemId")
                SELECT ?1, "Id" FROM "BaseItems" WHERE "Id" = ?2"#,
-        )
-        .bind(guid_to_db(item))
-        .bind(guid_to_db(*ancestor))
-        .execute(&mut *connection)
-        .await
-        .map_err(db_err)?;
+            dialect,
+        ));
+        sql.bind(Value::Text(guid_to_db(item)));
+        sql.bind(Value::Text(guid_to_db(*ancestor)));
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
     }
     Ok(())
 }

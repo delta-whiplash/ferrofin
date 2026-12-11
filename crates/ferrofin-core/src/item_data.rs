@@ -35,6 +35,7 @@
 //! byte-for-byte, so they survive Ferrofin's writes.
 
 use ferrofin_db::Database;
+use ferrofin_db::backend::DbDialect;
 use ferrofin_db::dialect::Sql;
 use ferrofin_db::executor::DbExec;
 use ferrofin_db::store::guid_to_db;
@@ -867,38 +868,48 @@ pub(crate) async fn playlists_owned_by(
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub(crate) async fn playlist_permissions_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     playlist: Uuid,
 ) -> Result<Option<PlaylistPermissions>, ServiceError> {
     let playlist_db = guid_to_db(playlist);
-    let row: Option<(Option<String>, bool)> = sqlx::query_as(
+    let mut read = Sql::new(
         r#"SELECT p."OwnerUserId", p."OpenAccess"
            FROM "FerrofinPlaylists" p JOIN "BaseItems" bi ON bi."Id" = p."PlaylistId"
            WHERE p."PlaylistId" = ?1"#,
-    )
-    .bind(&playlist_db)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(db_err)?;
-    let Some((owner, open_access)) = row else {
+    );
+    read.bind(DbValue::Text(playlist_db.clone()));
+    let rows = conn
+        .fetch_all(&read)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let Some(row) = rows.first() else {
         return Ok(None);
     };
-    let rows: Vec<(String, bool)> = sqlx::query_as(
+    let owner = row.text("OwnerUserId").map(str::to_owned);
+    let open_access = matches!(row.get("OpenAccess"), Some(DbValue::Integer(v)) if *v != 0);
+    // Share order is the rows' order. SQLite keeps it as the rowid; PostgreSQL
+    // has none, so it orders by user id (as `get_playlist_shares` does).
+    let order = match conn.dialect() {
+        DbDialect::Sqlite => "s.rowid",
+        DbDialect::Postgres => r#"s."UserId""#,
+    };
+    let mut shares_sql = Sql::new(format!(
         r#"SELECT s."UserId", s."CanEdit" FROM "FerrofinPlaylistShares" s
            WHERE s."PlaylistId" = ?1
              AND EXISTS (SELECT 1 FROM "Users" u WHERE u."Id" = s."UserId")
-           ORDER BY s.rowid"#,
-    )
-    .bind(&playlist_db)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(db_err)?;
+           ORDER BY {order}"#
+    ));
+    shares_sql.bind(DbValue::Text(playlist_db));
+    let rows = conn
+        .fetch_all(&shares_sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     let shares = rows
-        .into_iter()
-        .filter_map(|(user, can_edit)| {
-            Uuid::parse_str(&user).ok().map(|user| {
-                ferrofin_model::entities_media::PlaylistUserPermissions::new(user, can_edit)
-            })
+        .iter()
+        .filter_map(|row| {
+            let user = Uuid::parse_str(row.text("UserId")?).ok()?;
+            let can_edit = matches!(row.get("CanEdit"), Some(DbValue::Integer(v)) if *v != 0);
+            Some(ferrofin_model::entities_media::PlaylistUserPermissions::new(user, can_edit))
         })
         .collect();
     Ok(Some(PlaylistPermissions {
@@ -917,52 +928,67 @@ pub(crate) async fn playlist_permissions_in(
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub(crate) async fn hand_playlist_to_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     playlist: Uuid,
     heir: Uuid,
 ) -> Result<(), ServiceError> {
     let (playlist_db, heir_db) = (guid_to_db(playlist), guid_to_db(heir));
-    sqlx::query(r#"UPDATE "FerrofinPlaylists" SET "OwnerUserId" = ?2 WHERE "PlaylistId" = ?1"#)
-        .bind(&playlist_db)
-        .bind(&heir_db)
-        .execute(&mut *conn)
+    let mut update =
+        Sql::new(r#"UPDATE "FerrofinPlaylists" SET "OwnerUserId" = ?2 WHERE "PlaylistId" = ?1"#);
+    update.bind(DbValue::Text(playlist_db.clone()));
+    update.bind(DbValue::Text(heir_db.clone()));
+    conn.execute(&update)
         .await
-        .map_err(db_err)?;
-    sqlx::query(
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut delete = Sql::new(
         r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1 AND "UserId" = ?2"#,
-    )
-    .bind(&playlist_db)
-    .bind(&heir_db)
-    .execute(&mut *conn)
-    .await
-    .map_err(db_err)?;
+    );
+    delete.bind(DbValue::Text(playlist_db.clone()));
+    delete.bind(DbValue::Text(heir_db));
+    conn.execute(&delete)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     // `Shares = rankedShares.Skip(1)`: the rest, editors first, each group in
     // its share order (`OrderByDescending(x => x.CanEdit)` is stable).
-    let mut rest: Vec<(String, bool)> = sqlx::query_as(
+    let order = match conn.dialect() {
+        DbDialect::Sqlite => "rowid",
+        DbDialect::Postgres => r#""UserId""#,
+    };
+    let mut read = Sql::new(format!(
         r#"SELECT "UserId", "CanEdit" FROM "FerrofinPlaylistShares"
-           WHERE "PlaylistId" = ?1 ORDER BY rowid"#,
-    )
-    .bind(&playlist_db)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(db_err)?;
-    rest.sort_by_key(|(_, can_edit)| !can_edit);
-    sqlx::query(r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1"#)
-        .bind(&playlist_db)
-        .execute(&mut *conn)
+           WHERE "PlaylistId" = ?1 ORDER BY {order}"#
+    ));
+    read.bind(DbValue::Text(playlist_db.clone()));
+    let rows = conn
+        .fetch_all(&read)
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut rest: Vec<(String, bool)> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.text("UserId").unwrap_or_default().to_owned(),
+                matches!(row.get("CanEdit"), Some(DbValue::Integer(v)) if *v != 0),
+            )
+        })
+        .collect();
+    rest.sort_by_key(|(_, can_edit)| !can_edit);
+    let mut clear = Sql::new(r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1"#);
+    clear.bind(DbValue::Text(playlist_db.clone()));
+    conn.execute(&clear)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     for (user, can_edit) in rest {
-        sqlx::query(
+        let mut insert = Sql::new(
             r#"INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit")
                VALUES (?1, ?2, ?3)"#,
-        )
-        .bind(&playlist_db)
-        .bind(user)
-        .bind(can_edit)
-        .execute(&mut *conn)
-        .await
-        .map_err(db_err)?;
+        );
+        insert.bind(DbValue::Text(playlist_db.clone()));
+        insert.bind(DbValue::Text(user));
+        insert.bind(DbValue::Integer(i64::from(can_edit)));
+        conn.execute(&insert)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
     }
     sync_container_data_in(conn, playlist).await
 }
@@ -981,30 +1007,30 @@ pub(crate) async fn hand_playlist_to_in(
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub(crate) async fn share_playlist_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     playlist: Uuid,
     user: Uuid,
     can_edit: bool,
 ) -> Result<(), ServiceError> {
     let (playlist_db, user_db) = (guid_to_db(playlist), guid_to_db(user));
-    sqlx::query(
+    let mut delete = Sql::new(
         r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1 AND "UserId" = ?2"#,
-    )
-    .bind(&playlist_db)
-    .bind(&user_db)
-    .execute(&mut *conn)
-    .await
-    .map_err(db_err)?;
-    sqlx::query(
+    );
+    delete.bind(DbValue::Text(playlist_db.clone()));
+    delete.bind(DbValue::Text(user_db.clone()));
+    conn.execute(&delete)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut insert = Sql::new(
         r#"INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit")
            VALUES (?1, ?2, ?3)"#,
-    )
-    .bind(&playlist_db)
-    .bind(&user_db)
-    .bind(can_edit)
-    .execute(&mut *conn)
-    .await
-    .map_err(db_err)?;
+    );
+    insert.bind(DbValue::Text(playlist_db));
+    insert.bind(DbValue::Text(user_db));
+    insert.bind(DbValue::Integer(i64::from(can_edit)));
+    conn.execute(&insert)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 
@@ -1307,27 +1333,29 @@ pub async fn reconcile_playlist_permissions(db: &Database) -> Result<usize, Serv
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub(crate) async fn set_data_key_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     item: Uuid,
     key: &str,
     value: Value,
 ) -> Result<(), ServiceError> {
     let item_db = guid_to_db(item);
-    let data: Option<Option<String>> =
-        sqlx::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
-            .bind(&item_db)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(db_err)?;
-    let Some(data) = data else { return Ok(()) };
-    let mut map = parse_data(data.as_deref());
-    map.insert(key.to_owned(), value);
-    sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
-        .bind(&item_db)
-        .bind(data_to_string(&map)?)
-        .execute(&mut *conn)
+    let mut read = Sql::new(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#);
+    read.bind(DbValue::Text(item_db.clone()));
+    let rows = conn
+        .fetch_all(&read)
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let Some(row) = rows.first() else {
+        return Ok(());
+    };
+    let mut map = parse_data(row.text("Data"));
+    map.insert(key.to_owned(), value);
+    let mut update = Sql::new(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#);
+    update.bind(DbValue::Text(item_db));
+    update.bind(DbValue::Text(data_to_string(&map)?));
+    conn.execute(&update)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 

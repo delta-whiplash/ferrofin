@@ -8,7 +8,7 @@
 use ferrofin_db::Database;
 use ferrofin_db::backend::DbDialect;
 use ferrofin_db::dialect::Sql;
-use ferrofin_db::executor::DbConnection;
+use ferrofin_db::executor::{DbConnection, DbExec};
 use ferrofin_db::transfer::Value;
 
 /// A PostgreSQL database for one test, with its schema name to clean up.
@@ -3486,4 +3486,850 @@ async fn item_repository_reads_run_on_both_backends() {
     };
     exercise_item_repository(&test.db).await;
     test.cleanup().await;
+}
+
+/// `row_exists` sees a stored `BaseItems` row and reports nothing for an id
+/// with no row.
+async fn exercise_row_exists(db: &Database) {
+    use ferrofin_db::store::guid_to_db;
+
+    use crate::item_persistence_service::row_exists;
+
+    let present = uuid::Uuid::from_u128(0xAB01);
+    let absent = uuid::Uuid::from_u128(0xAB02);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?"#);
+    clear.bind(Value::Text(guid_to_db(present)));
+    connection.execute(&clear).await.expect("clear");
+    let mut insert = Sql::new(
+        r#"INSERT INTO "BaseItems"
+           ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+            "IsSeries", "IsVirtualItem", "Type")
+           VALUES (?, 0, 0, 0, 0, 0, 0, 0, ?)"#,
+    );
+    insert
+        .bind(Value::Text(guid_to_db(present)))
+        .bind(Value::Text("Movie".to_owned()));
+    connection.execute(&insert).await.expect("item");
+    drop(connection);
+
+    assert!(row_exists(db, present).await.expect("present"));
+    assert!(!row_exists(db, absent).await.expect("absent"));
+}
+
+#[tokio::test]
+async fn row_exists_reads_either_backend() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_row_exists(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_row_exists(&test.db).await;
+    test.cleanup().await;
+}
+
+/// Inserts a minimal `BaseItems` row (the NOT NULL columns and `Type`) through
+/// the neutral connection.
+async fn insert_stub_item(connection: &mut dyn DbExec, id: uuid::Uuid, kind: &str) {
+    use ferrofin_db::store::guid_to_db;
+
+    let mut insert = Sql::new(
+        r#"INSERT INTO "BaseItems"
+           ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+            "IsSeries", "IsVirtualItem", "Type")
+           VALUES (?, 0, 0, 0, 0, 0, 0, 0, ?)"#,
+    );
+    insert
+        .bind(Value::Text(guid_to_db(id)))
+        .bind(Value::Text(kind.to_owned()));
+    connection.execute(&insert).await.expect("stub item");
+}
+
+/// `add_ancestors_in` records every ancestor that has a row and skips one that
+/// has none.
+async fn exercise_add_ancestors(db: &Database) {
+    use ferrofin_db::store::guid_to_db;
+
+    use crate::library_structure_repository::add_ancestors_in;
+
+    let item = uuid::Uuid::from_u128(0xAC01);
+    let first = uuid::Uuid::from_u128(0xAC02);
+    let second = uuid::Uuid::from_u128(0xAC03);
+    let missing = uuid::Uuid::from_u128(0xAC04);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "AncestorIds""#))
+        .await
+        .expect("clear ancestors");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "BaseItems""#))
+        .await
+        .expect("clear items");
+    for (id, kind) in [
+        (item, "Playlist"),
+        (first, "Folder"),
+        (second, "CollectionFolder"),
+    ] {
+        insert_stub_item(&mut connection, id, kind).await;
+    }
+
+    add_ancestors_in(&mut connection, item, &[first, second, missing])
+        .await
+        .expect("ancestors");
+
+    let mut read = Sql::new(
+        r#"SELECT "ParentItemId" FROM "AncestorIds" WHERE "ItemId" = ? ORDER BY "ParentItemId""#,
+    );
+    read.bind(Value::Text(guid_to_db(item)));
+    let rows = connection.fetch_all(&read).await.expect("read");
+    let ids: Vec<String> = rows
+        .iter()
+        .filter_map(|row| row.text("ParentItemId").map(str::to_owned))
+        .collect();
+    assert_eq!(ids, vec![guid_to_db(first), guid_to_db(second)]);
+}
+
+#[tokio::test]
+async fn add_ancestors_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_add_ancestors(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_add_ancestors(&test.db).await;
+    test.cleanup().await;
+}
+
+/// `set_provider_ids_in` inserts a provider id and replaces its value on a
+/// second write, keeping the other providers, on either backend.
+async fn exercise_set_provider_ids(db: &Database) {
+    use ferrofin_db::store::guid_to_db;
+
+    use crate::item_persistence_service::set_provider_ids_in;
+
+    let item = uuid::Uuid::from_u128(0xAD01);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    for table in ["BaseItemProviders", "BaseItems"] {
+        let column = if table == "BaseItems" { "Id" } else { "ItemId" };
+        let mut clear = Sql::new(format!("DELETE FROM \"{table}\" WHERE \"{column}\" = ?"));
+        clear.bind(Value::Text(guid_to_db(item)));
+        connection.execute(&clear).await.expect("clear");
+    }
+    insert_stub_item(&mut connection, item, "Movie").await;
+
+    set_provider_ids_in(
+        &mut connection,
+        item,
+        &[
+            ("Tmdb".to_owned(), "1".to_owned()),
+            ("Imdb".to_owned(), "tt1".to_owned()),
+        ],
+    )
+    .await
+    .expect("first");
+    set_provider_ids_in(
+        &mut connection,
+        item,
+        &[("Tmdb".to_owned(), "2".to_owned())],
+    )
+    .await
+    .expect("second");
+
+    let mut read = Sql::new(
+        r#"SELECT "ProviderId", "ProviderValue" FROM "BaseItemProviders"
+           WHERE "ItemId" = ? ORDER BY "ProviderId""#,
+    );
+    read.bind(Value::Text(guid_to_db(item)));
+    let rows = connection.fetch_all(&read).await.expect("read");
+    let pairs: Vec<(String, String)> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.text("ProviderId").unwrap_or_default().to_owned(),
+                row.text("ProviderValue").unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("Imdb".to_owned(), "tt1".to_owned()),
+            ("Tmdb".to_owned(), "2".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn set_provider_ids_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_set_provider_ids(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_set_provider_ids(&test.db).await;
+    test.cleanup().await;
+}
+
+/// `share_playlist_in` keeps one row per user and a re-share replaces its
+/// `CanEdit`, on either backend.
+async fn exercise_share_playlist(db: &Database) {
+    use ferrofin_db::store::guid_to_db;
+
+    use crate::item_data::share_playlist_in;
+
+    let playlist = uuid::Uuid::from_u128(0xAE01);
+    let user = uuid::Uuid::from_u128(0xAE02);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    let mut clear = Sql::new(r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?"#);
+    clear.bind(Value::Text(guid_to_db(playlist)));
+    connection.execute(&clear).await.expect("clear shares");
+    let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?"#);
+    clear.bind(Value::Text(guid_to_db(playlist)));
+    connection.execute(&clear).await.expect("clear playlist");
+    insert_stub_item(&mut connection, playlist, "Playlist").await;
+
+    share_playlist_in(&mut connection, playlist, user, false)
+        .await
+        .expect("share");
+    share_playlist_in(&mut connection, playlist, user, true)
+        .await
+        .expect("re-share");
+
+    let mut read = Sql::new(
+        r#"SELECT "CanEdit" FROM "FerrofinPlaylistShares"
+           WHERE "PlaylistId" = ? AND "UserId" = ?"#,
+    );
+    read.bind(Value::Text(guid_to_db(playlist)));
+    read.bind(Value::Text(guid_to_db(user)));
+    let rows = connection.fetch_all(&read).await.expect("read");
+    assert_eq!(rows.len(), 1, "one share row per user");
+    assert_eq!(
+        rows[0].integer("CanEdit"),
+        Some(1),
+        "the re-share replaced it"
+    );
+}
+
+#[tokio::test]
+async fn share_playlist_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_share_playlist(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_share_playlist(&test.db).await;
+    test.cleanup().await;
+}
+
+/// `stamp_playlist_in` writes the media type and the last-added date, and a
+/// `None` leaves each as it is, on either backend.
+async fn exercise_stamp_playlist(db: &Database) {
+    use ferrofin_db::store::{datetime_to_db, guid_to_db};
+
+    use crate::item_persistence_service::stamp_playlist_in;
+
+    let playlist = uuid::Uuid::from_u128(0xAF01);
+    let added = chrono::DateTime::parse_from_rfc3339("2024-01-02T03:04:05Z")
+        .expect("date")
+        .with_timezone(&chrono::Utc);
+    let stored = datetime_to_db(added);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?"#);
+    clear.bind(Value::Text(guid_to_db(playlist)));
+    connection.execute(&clear).await.expect("clear");
+    insert_stub_item(&mut connection, playlist, "Playlist").await;
+
+    stamp_playlist_in(&mut connection, playlist, Some("Video"), Some(added))
+        .await
+        .expect("stamp");
+    stamp_playlist_in(&mut connection, playlist, None, None)
+        .await
+        .expect("no-op");
+
+    let mut read =
+        Sql::new(r#"SELECT "MediaType", "DateLastMediaAdded" FROM "BaseItems" WHERE "Id" = ?"#);
+    read.bind(Value::Text(guid_to_db(playlist)));
+    let rows = connection.fetch_all(&read).await.expect("read");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text("MediaType"), Some("Video"));
+    assert_eq!(rows[0].text("DateLastMediaAdded"), Some(stored.as_str()));
+}
+
+#[tokio::test]
+async fn stamp_playlist_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_stamp_playlist(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_stamp_playlist(&test.db).await;
+    test.cleanup().await;
+}
+
+/// `rename_named_item_in` rewrites the name, the clean name and the sort name,
+/// the sort name from the stored forced sort title, on either backend.
+async fn exercise_rename_named_item(db: &Database) {
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_model::data::BaseItemKind;
+
+    use crate::item_persistence_service::rename_named_item_in;
+
+    let item = uuid::Uuid::from_u128(0xB001);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?"#);
+    clear.bind(Value::Text(guid_to_db(item)));
+    connection.execute(&clear).await.expect("clear");
+    insert_stub_item(&mut connection, item, "Playlist").await;
+    let mut forced = Sql::new(r#"UPDATE "BaseItems" SET "ForcedSortName" = ? WHERE "Id" = ?"#);
+    forced.bind(Value::Text("The Zed".to_owned()));
+    forced.bind(Value::Text(guid_to_db(item)));
+    connection.execute(&forced).await.expect("forced");
+
+    rename_named_item_in(
+        &mut connection,
+        item,
+        BaseItemKind::Playlist,
+        "The Road Trip",
+    )
+    .await
+    .expect("rename");
+
+    let mut read =
+        Sql::new(r#"SELECT "Name", "CleanName", "SortName" FROM "BaseItems" WHERE "Id" = ?"#);
+    read.bind(Value::Text(guid_to_db(item)));
+    let rows = connection.fetch_all(&read).await.expect("read");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text("Name"), Some("The Road Trip"));
+    assert_eq!(rows[0].text("CleanName"), Some("the road trip"));
+    assert_eq!(rows[0].text("SortName"), Some("zed"));
+}
+
+#[tokio::test]
+async fn rename_named_item_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_rename_named_item(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_rename_named_item(&test.db).await;
+    test.cleanup().await;
+}
+
+/// `insert_named_item_in` writes a reachable folder row with the parent chain
+/// and a NULL `DateModified`, and a path-less non-folder with a `DateModified`,
+/// on either backend.
+async fn exercise_insert_named_item(db: &Database) {
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_model::data::BaseItemKind;
+
+    use crate::item_persistence_service::insert_named_item_in;
+
+    let parent = uuid::Uuid::from_u128(0xB101);
+    let boxset = uuid::Uuid::from_u128(0xB102);
+    let movie = uuid::Uuid::from_u128(0xB103);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "BaseItems""#))
+        .await
+        .expect("clear");
+    insert_stub_item(&mut connection, parent, "Folder").await;
+
+    insert_named_item_in(
+        &mut connection,
+        boxset,
+        BaseItemKind::BoxSet,
+        "Heat 2",
+        true,
+        Some(parent),
+        true,
+    )
+    .await
+    .expect("box set");
+    insert_named_item_in(
+        &mut connection,
+        movie,
+        BaseItemKind::Movie,
+        "Heat",
+        false,
+        None,
+        false,
+    )
+    .await
+    .expect("movie");
+
+    let mut read = Sql::new(
+        r#"SELECT "Name", "SortName", "CleanName", "ParentId", "TopParentId", "IsFolder",
+                  "IsLocked", "DateModified", "DateLastSaved" FROM "BaseItems" WHERE "Id" = ?"#,
+    );
+    read.bind(Value::Text(guid_to_db(boxset)));
+    let rows = connection.fetch_all(&read).await.expect("read box set");
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.text("Name"), Some("Heat 2"));
+    assert_eq!(row.text("SortName"), Some("heat 0000000002"));
+    assert_eq!(row.text("CleanName"), Some("heat 2"));
+    assert_eq!(row.text("ParentId"), Some(guid_to_db(parent).as_str()));
+    assert_eq!(row.text("TopParentId"), Some(guid_to_db(parent).as_str()));
+    assert_eq!(row.integer("IsFolder"), Some(1));
+    assert_eq!(row.integer("IsLocked"), Some(1));
+    assert_eq!(
+        row.get("DateModified"),
+        Some(&Value::Null),
+        "a folder has none"
+    );
+    assert!(row.text("DateLastSaved").is_some());
+
+    let mut read = Sql::new(
+        r#"SELECT "ParentId", "DateModified", "DateLastSaved" FROM "BaseItems" WHERE "Id" = ?"#,
+    );
+    read.bind(Value::Text(guid_to_db(movie)));
+    let rows = connection.fetch_all(&read).await.expect("read movie");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get("ParentId"), Some(&Value::Null));
+    assert_eq!(rows[0].text("DateModified"), rows[0].text("DateLastSaved"));
+}
+
+#[tokio::test]
+async fn insert_named_item_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_insert_named_item(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_insert_named_item(&test.db).await;
+    test.cleanup().await;
+}
+
+/// `set_data_key_in` adds one key to the stored JSON and keeps the rest, and a
+/// missing item is a no-op, on either backend.
+async fn exercise_set_data_key(db: &Database) {
+    use ferrofin_db::store::guid_to_db;
+
+    use crate::item_data::set_data_key_in;
+
+    let item = uuid::Uuid::from_u128(0xB201);
+    let missing = uuid::Uuid::from_u128(0xB202);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" IN (?, ?)"#);
+    clear.bind(Value::Text(guid_to_db(item)));
+    clear.bind(Value::Text(guid_to_db(missing)));
+    connection.execute(&clear).await.expect("clear");
+    insert_stub_item(&mut connection, item, "Playlist").await;
+    let mut seed = Sql::new(r#"UPDATE "BaseItems" SET "Data" = ? WHERE "Id" = ?"#);
+    seed.bind(Value::Text(r#"{"Keep":1}"#.to_owned()));
+    seed.bind(Value::Text(guid_to_db(item)));
+    connection.execute(&seed).await.expect("seed");
+
+    set_data_key_in(&mut connection, item, "Added", serde_json::json!("value"))
+        .await
+        .expect("set key");
+    set_data_key_in(
+        &mut connection,
+        missing,
+        "Added",
+        serde_json::json!("value"),
+    )
+    .await
+    .expect("missing is a no-op");
+
+    let mut read = Sql::new(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?"#);
+    read.bind(Value::Text(guid_to_db(item)));
+    let rows = connection.fetch_all(&read).await.expect("read");
+    let data: serde_json::Value =
+        serde_json::from_str(rows[0].text("Data").unwrap_or_default()).expect("json");
+    assert_eq!(data, serde_json::json!({"Keep": 1, "Added": "value"}));
+}
+
+#[tokio::test]
+async fn set_data_key_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_set_data_key(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_set_data_key(&test.db).await;
+    test.cleanup().await;
+}
+
+/// `playlist_permissions_in` reads the owner, open access and the shares of
+/// existing users in share order, and `None` without a permission row, on
+/// either backend.
+async fn exercise_playlist_permissions(db: &Database) -> (bool, usize, Vec<String>) {
+    use ferrofin_db::store::guid_to_db;
+
+    use crate::item_data::{playlist_permissions_in, share_playlist_in};
+
+    let playlist = uuid::Uuid::from_u128(0xB301);
+    // Ascending ids, so SQLite's rowid order and PostgreSQL's user-id order agree.
+    let first = uuid::Uuid::from_u128(0xB310);
+    let second = uuid::Uuid::from_u128(0xB311);
+    let deleted = uuid::Uuid::from_u128(0xB312);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    for table in ["FerrofinPlaylistShares", "FerrofinPlaylists"] {
+        connection
+            .execute(&Sql::new(format!("DELETE FROM \"{table}\"")))
+            .await
+            .expect("clear");
+    }
+    let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?"#);
+    clear.bind(Value::Text(guid_to_db(playlist)));
+    connection.execute(&clear).await.expect("clear playlist");
+    insert_stub_item(&mut connection, playlist, "Playlist").await;
+    for user in [first, second] {
+        seed_user(&mut connection, user).await;
+    }
+    let mut owner = Sql::new(
+        r#"INSERT INTO "FerrofinPlaylists" ("PlaylistId", "OwnerUserId", "OpenAccess")
+           VALUES (?, ?, 1)"#,
+    );
+    owner.bind(Value::Text(guid_to_db(playlist)));
+    owner.bind(Value::Text(guid_to_db(first)));
+    connection.execute(&owner).await.expect("permissions");
+    for user in [first, second, deleted] {
+        share_playlist_in(&mut connection, playlist, user, user == second)
+            .await
+            .expect("share");
+    }
+
+    let permissions = playlist_permissions_in(&mut connection, playlist)
+        .await
+        .expect("permissions")
+        .expect("a row");
+    assert_eq!(permissions.owner, Some(first));
+    assert!(permissions.open_access);
+    let shares: Vec<String> = permissions
+        .shares
+        .iter()
+        .map(|share| share.user_id.to_string())
+        .collect();
+    assert_eq!(shares, vec![first.to_string(), second.to_string()]);
+    assert!(permissions.shares[1].can_edit);
+
+    let absent = uuid::Uuid::from_u128(0xB302);
+    let none = playlist_permissions_in(&mut connection, absent)
+        .await
+        .expect("absent");
+    (none.is_none(), shares.len(), shares)
+}
+
+#[tokio::test]
+async fn playlist_permissions_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let expected = exercise_playlist_permissions(&sqlite).await;
+    assert!(expected.0);
+    assert_eq!(expected.1, 2);
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let actual = exercise_playlist_permissions(&test.db).await;
+    test.cleanup().await;
+    assert_eq!(expected, actual);
+}
+
+/// `hand_playlist_to_in` makes the heir the owner, drops its share, keeps the
+/// rest editors first and re-syncs `Data`, on either backend.
+async fn exercise_hand_playlist_to(db: &Database) -> Vec<String> {
+    use ferrofin_db::store::guid_to_db;
+
+    use crate::item_data::{hand_playlist_to_in, share_playlist_in};
+
+    let playlist = uuid::Uuid::from_u128(0xB401);
+    let first = uuid::Uuid::from_u128(0xB410);
+    let heir = uuid::Uuid::from_u128(0xB411);
+    let third = uuid::Uuid::from_u128(0xB412);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    for table in ["FerrofinPlaylistShares", "FerrofinPlaylists"] {
+        connection
+            .execute(&Sql::new(format!("DELETE FROM \"{table}\"")))
+            .await
+            .expect("clear");
+    }
+    let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?"#);
+    clear.bind(Value::Text(guid_to_db(playlist)));
+    connection.execute(&clear).await.expect("clear playlist");
+    insert_stub_item(&mut connection, playlist, "Playlist").await;
+    for user in [first, heir, third] {
+        seed_user(&mut connection, user).await;
+    }
+    let playlist_type =
+        crate::item_type_lookup::stored_type_name(ferrofin_model::data::BaseItemKind::Playlist)
+            .unwrap_or_default();
+    let mut retype = Sql::new(r#"UPDATE "BaseItems" SET "Type" = ? WHERE "Id" = ?"#);
+    retype.bind(Value::Text(playlist_type.to_owned()));
+    retype.bind(Value::Text(guid_to_db(playlist)));
+    connection.execute(&retype).await.expect("playlist type");
+    let mut owner = Sql::new(
+        r#"INSERT INTO "FerrofinPlaylists" ("PlaylistId", "OwnerUserId", "OpenAccess")
+           VALUES (?, ?, 0)"#,
+    );
+    owner.bind(Value::Text(guid_to_db(playlist)));
+    owner.bind(Value::Text(guid_to_db(first)));
+    connection.execute(&owner).await.expect("permissions");
+    for (user, can_edit) in [(first, true), (heir, false), (third, true)] {
+        share_playlist_in(&mut connection, playlist, user, can_edit)
+            .await
+            .expect("share");
+    }
+
+    hand_playlist_to_in(&mut connection, playlist, heir)
+        .await
+        .expect("hand over");
+
+    let mut read =
+        Sql::new(r#"SELECT "OwnerUserId" FROM "FerrofinPlaylists" WHERE "PlaylistId" = ?"#);
+    read.bind(Value::Text(guid_to_db(playlist)));
+    let rows = connection.fetch_all(&read).await.expect("owner");
+    assert_eq!(rows[0].text("OwnerUserId"), Some(guid_to_db(heir).as_str()));
+
+    let mut read = Sql::new(
+        r#"SELECT "UserId" FROM "FerrofinPlaylistShares"
+           WHERE "PlaylistId" = ? ORDER BY "UserId""#,
+    );
+    read.bind(Value::Text(guid_to_db(playlist)));
+    let rows = connection.fetch_all(&read).await.expect("shares");
+    let shares: Vec<String> = rows
+        .iter()
+        .filter_map(|row| row.text("UserId").map(str::to_owned))
+        .collect();
+
+    let mut read = Sql::new(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?"#);
+    read.bind(Value::Text(guid_to_db(playlist)));
+    let rows = connection.fetch_all(&read).await.expect("data");
+    let data: serde_json::Value =
+        serde_json::from_str(rows[0].text("Data").unwrap_or_default()).expect("json");
+    assert_eq!(data["Shares"].as_array().map_or(0, Vec::len), 2);
+    assert_eq!(
+        data["OwnerUserId"]
+            .as_str()
+            .and_then(|owner| uuid::Uuid::parse_str(owner).ok()),
+        Some(heir)
+    );
+    shares
+}
+
+#[tokio::test]
+async fn hand_playlist_to_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let expected = exercise_hand_playlist_to(&sqlite).await;
+    assert_eq!(expected.len(), 2);
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let actual = exercise_hand_playlist_to(&test.db).await;
+    test.cleanup().await;
+    assert_eq!(expected, actual);
+}
+
+/// `folder_at` finds the oldest row stored at the path or its token spelling,
+/// by kind only, on either backend.
+async fn exercise_folder_at(db: &Database) {
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_model::data::BaseItemKind;
+
+    use crate::item_type_lookup::stored_type_name;
+    use crate::library_structure_repository::folder_at;
+
+    let oldest = uuid::Uuid::from_u128(0xB500);
+    let newer = uuid::Uuid::from_u128(0xB501);
+    let other_kind = uuid::Uuid::from_u128(0xB502);
+    let path = "/data/boxsets/Heat [boxset]";
+    let token = "%AppDataPath%/boxsets/Heat [boxset]";
+    let mut connection = db.acquire_writer().await.expect("writer");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "BaseItems""#))
+        .await
+        .expect("clear");
+    // Inserted oldest first, and with ascending ids, so rowid order and id
+    // order agree.
+    for (id, kind, stored, name) in [
+        (oldest, BaseItemKind::Folder, path, "Heat"),
+        (newer, BaseItemKind::Folder, token, "Heat token"),
+        (other_kind, BaseItemKind::BoxSet, path, "Heat box set"),
+    ] {
+        insert_stub_item(
+            &mut connection,
+            id,
+            stored_type_name(kind).unwrap_or_default(),
+        )
+        .await;
+        let mut set = Sql::new(r#"UPDATE "BaseItems" SET "Path" = ?, "Name" = ? WHERE "Id" = ?"#);
+        set.bind(Value::Text(stored.to_owned()));
+        set.bind(Value::Text(name.to_owned()));
+        set.bind(Value::Text(guid_to_db(id)));
+        connection.execute(&set).await.expect("set path");
+    }
+    drop(connection);
+
+    let found = folder_at(db, BaseItemKind::Folder, path, token)
+        .await
+        .expect("found")
+        .expect("a row");
+    assert_eq!(found.id, guid_to_db(oldest));
+    assert_eq!(found.path.as_deref(), Some(path));
+
+    let none = folder_at(db, BaseItemKind::Playlist, path, token)
+        .await
+        .expect("none");
+    assert!(none.is_none());
+}
+
+#[tokio::test]
+async fn folder_at_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_folder_at(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_folder_at(&test.db).await;
+    test.cleanup().await;
+}
+
+/// `add_parent_chain_in` records the parent and every parent above it, and
+/// skips a link whose row does not exist, on either backend.
+async fn exercise_add_parent_chain(db: &Database) {
+    use ferrofin_db::store::guid_to_db;
+
+    use crate::library_structure_repository::add_parent_chain_in;
+
+    let item = uuid::Uuid::from_u128(0xB601);
+    let parent = uuid::Uuid::from_u128(0xB602);
+    let grandparent = uuid::Uuid::from_u128(0xB603);
+    let root = uuid::Uuid::from_u128(0xB604);
+    let missing = uuid::Uuid::from_u128(0xB605);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "AncestorIds""#))
+        .await
+        .expect("clear ancestors");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "BaseItems""#))
+        .await
+        .expect("clear items");
+    for id in [item, parent, grandparent, root] {
+        insert_stub_item(&mut connection, id, "Folder").await;
+    }
+    for (child, above) in [(parent, grandparent), (grandparent, root)] {
+        let mut set = Sql::new(r#"UPDATE "BaseItems" SET "ParentId" = ? WHERE "Id" = ?"#);
+        set.bind(Value::Text(guid_to_db(above)));
+        set.bind(Value::Text(guid_to_db(child)));
+        connection.execute(&set).await.expect("parent");
+    }
+
+    add_parent_chain_in(&mut connection, item, parent)
+        .await
+        .expect("chain");
+    // A parent with no row is skipped, as its key could not be stored.
+    add_parent_chain_in(&mut connection, item, missing)
+        .await
+        .expect("missing chain");
+
+    let mut read = Sql::new(
+        r#"SELECT "ParentItemId" FROM "AncestorIds" WHERE "ItemId" = ? ORDER BY "ParentItemId""#,
+    );
+    read.bind(Value::Text(guid_to_db(item)));
+    let rows = connection.fetch_all(&read).await.expect("read");
+    let ids: Vec<String> = rows
+        .iter()
+        .filter_map(|row| row.text("ParentItemId").map(str::to_owned))
+        .collect();
+    let mut expected = vec![
+        guid_to_db(parent),
+        guid_to_db(grandparent),
+        guid_to_db(root),
+    ];
+    expected.sort();
+    assert_eq!(ids, expected);
+}
+
+#[tokio::test]
+async fn add_parent_chain_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_add_parent_chain(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_add_parent_chain(&test.db).await;
+    test.cleanup().await;
+}
+
+/// `new_box_set_folder_and_id` passes over a folder whose id a row already
+/// owns, on either backend.
+async fn exercise_new_box_set_folder(db: &Database) -> (String, String) {
+    use crate::collection_manager::new_box_set_folder_and_id;
+    use crate::item_type_lookup::IdDerivation;
+
+    let temporary = tempfile::tempdir().expect("tempdir");
+    let collections = temporary.path().join("collections");
+    let collections = collections.to_string_lossy().into_owned();
+    let mode = IdDerivation::LegacyLowercase;
+    let (path, id) = new_box_set_folder_and_id(db, &mode, &collections, "Heat")
+        .await
+        .expect("folder");
+    let mut connection = db.acquire_writer().await.expect("writer");
+    insert_stub_item(&mut connection, id, "BoxSet").await;
+    drop(connection);
+    let (second_path, second_id) = new_box_set_folder_and_id(db, &mode, &collections, "Heat")
+        .await
+        .expect("second folder");
+    assert_ne!(path, second_path, "the taken folder is passed over");
+    assert_ne!(id, second_id);
+    let name = |path: &str| {
+        std::path::Path::new(path)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    };
+    (name(&path), name(&second_path))
+}
+
+#[tokio::test]
+async fn new_box_set_folder_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let expected = exercise_new_box_set_folder(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let actual = exercise_new_box_set_folder(&test.db).await;
+    test.cleanup().await;
+    assert_eq!(expected, actual);
 }
