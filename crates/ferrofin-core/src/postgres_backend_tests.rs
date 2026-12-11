@@ -2776,3 +2776,46 @@ async fn playlist_shares_run_on_both_backends() {
     test.cleanup().await;
     assert_eq!(expected, actual);
 }
+
+/// `row_exists` sees a stored `BaseItems` row and reports nothing for an id
+/// with no row.
+async fn exercise_row_exists(db: &Database) {
+    use ferrofin_db::store::guid_to_db;
+
+    use crate::item_persistence_service::row_exists;
+
+    let present = uuid::Uuid::from_u128(0xAB01);
+    let absent = uuid::Uuid::from_u128(0xAB02);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?"#);
+    clear.bind(Value::Text(guid_to_db(present)));
+    connection.execute(&clear).await.expect("clear");
+    let mut insert = Sql::new(
+        r#"INSERT INTO "BaseItems"
+           ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+            "IsSeries", "IsVirtualItem", "Type")
+           VALUES (?, 0, 0, 0, 0, 0, 0, 0, ?)"#,
+    );
+    insert
+        .bind(Value::Text(guid_to_db(present)))
+        .bind(Value::Text("Movie".to_owned()));
+    connection.execute(&insert).await.expect("item");
+    drop(connection);
+
+    assert!(row_exists(db, present).await.expect("present"));
+    assert!(!row_exists(db, absent).await.expect("absent"));
+}
+
+#[tokio::test]
+async fn row_exists_reads_either_backend() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_row_exists(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_row_exists(&test.db).await;
+    test.cleanup().await;
+}

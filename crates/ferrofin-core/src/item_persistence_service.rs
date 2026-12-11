@@ -869,13 +869,17 @@ pub(crate) async fn container_row(
 
 /// Whether a `BaseItems` row with this id exists.
 pub(crate) async fn row_exists(db: &Database, id: Uuid) -> Result<bool, ServiceError> {
-    let found: Option<String> =
-        sqlx::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Id" = ?1"#)
-            .bind(guid_to_db(id))
-            .fetch_optional(db.pool())
-            .await
-            .map_err(db_err)?;
-    Ok(found.is_some())
+    let mut connection = db
+        .acquire()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut sql = Sql::new(r#"SELECT "Id" FROM "BaseItems" WHERE "Id" = ?1"#);
+    sql.bind(Value::Text(guid_to_db(id)));
+    let found = connection
+        .fetch_all(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    Ok(!found.is_empty())
 }
 
 /// The playlists folder as `PlaylistManager.GetPlaylistsFolder` finds it
