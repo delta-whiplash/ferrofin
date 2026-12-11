@@ -10,6 +10,7 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use ferrofin_db::{
     Database,
+    backend::DbDialect,
     dialect::{Sql, insert_or_ignore},
     executor::DbExec,
     store::{datetime_to_db, guid_to_db},
@@ -260,16 +261,34 @@ pub(crate) async fn folder_at(
     path: &str,
     token: &str,
 ) -> Result<Option<FolderRow>, ServiceError> {
-    sqlx::query_as(
+    let mut connection = db
+        .acquire()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    // The oldest row wins. SQLite orders by rowid; PostgreSQL has none, so it
+    // orders by the id, which is as stable and unique.
+    let order = match connection.dialect() {
+        DbDialect::Sqlite => "rowid",
+        DbDialect::Postgres => r#""Id""#,
+    };
+    let mut read = Sql::new(format!(
         r#"SELECT "Id", "Path", "Name" FROM "BaseItems"
-           WHERE "Path" IN (?1, ?2) AND "Type" = ?3 ORDER BY rowid LIMIT 1"#,
-    )
-    .bind(path)
-    .bind(token)
-    .bind(stored_type_name(kind).unwrap_or_default())
-    .fetch_optional(db.pool())
-    .await
-    .map_err(db_err)
+           WHERE "Path" IN (?1, ?2) AND "Type" = ?3 ORDER BY {order} LIMIT 1"#
+    ));
+    read.bind(Value::Text(path.to_owned()));
+    read.bind(Value::Text(token.to_owned()));
+    read.bind(Value::Text(
+        stored_type_name(kind).unwrap_or_default().to_owned(),
+    ));
+    let rows = connection
+        .fetch_all(&read)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    Ok(rows.first().map(|row| FolderRow {
+        id: row.text("Id").unwrap_or_default().to_owned(),
+        path: row.text("Path").map(str::to_owned),
+        name: row.text("Name").map(str::to_owned),
+    }))
 }
 
 /// The `kind` row stored under `id`.

@@ -3438,3 +3438,70 @@ async fn hand_playlist_to_runs_on_both_backends() {
     test.cleanup().await;
     assert_eq!(expected, actual);
 }
+
+/// `folder_at` finds the oldest row stored at the path or its token spelling,
+/// by kind only, on either backend.
+async fn exercise_folder_at(db: &Database) {
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_model::data::BaseItemKind;
+
+    use crate::item_type_lookup::stored_type_name;
+    use crate::library_structure_repository::folder_at;
+
+    let oldest = uuid::Uuid::from_u128(0xB500);
+    let newer = uuid::Uuid::from_u128(0xB501);
+    let other_kind = uuid::Uuid::from_u128(0xB502);
+    let path = "/data/boxsets/Heat [boxset]";
+    let token = "%AppDataPath%/boxsets/Heat [boxset]";
+    let mut connection = db.acquire_writer().await.expect("writer");
+    connection
+        .execute(&Sql::new(r#"DELETE FROM "BaseItems""#))
+        .await
+        .expect("clear");
+    // Inserted oldest first, and with ascending ids, so rowid order and id
+    // order agree.
+    for (id, kind, stored, name) in [
+        (oldest, BaseItemKind::Folder, path, "Heat"),
+        (newer, BaseItemKind::Folder, token, "Heat token"),
+        (other_kind, BaseItemKind::BoxSet, path, "Heat box set"),
+    ] {
+        insert_stub_item(
+            &mut connection,
+            id,
+            stored_type_name(kind).unwrap_or_default(),
+        )
+        .await;
+        let mut set = Sql::new(r#"UPDATE "BaseItems" SET "Path" = ?, "Name" = ? WHERE "Id" = ?"#);
+        set.bind(Value::Text(stored.to_owned()));
+        set.bind(Value::Text(name.to_owned()));
+        set.bind(Value::Text(guid_to_db(id)));
+        connection.execute(&set).await.expect("set path");
+    }
+    drop(connection);
+
+    let found = folder_at(db, BaseItemKind::Folder, path, token)
+        .await
+        .expect("found")
+        .expect("a row");
+    assert_eq!(found.id, guid_to_db(oldest));
+    assert_eq!(found.path.as_deref(), Some(path));
+
+    let none = folder_at(db, BaseItemKind::Playlist, path, token)
+        .await
+        .expect("none");
+    assert!(none.is_none());
+}
+
+#[tokio::test]
+async fn folder_at_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_folder_at(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_folder_at(&test.db).await;
+    test.cleanup().await;
+}
