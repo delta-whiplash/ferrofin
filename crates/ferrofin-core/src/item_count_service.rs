@@ -1139,34 +1139,49 @@ impl ItemCountService for FerrofinItemCountService {
         let ids: Vec<String> = members.iter().copied().map(guid_to_db).collect();
         let page = serde_json::to_string(&ids).map_err(ServiceError::backend_source)?;
 
-        let total_sql = folder_leaf_count_sql();
-        let total_q =
-            sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(total_sql)).bind(page.as_str());
+        let mut total_statement = Sql::new(folder_leaf_count_sql());
+        total_statement.bind(DbValue::Text(page.clone()));
         let mut access_filter = InternalItemsQuery::default();
         access_filter.set_user(Arc::new(user.clone()));
         let preferences = crate::query_restrictions::resolve(&self.db, &access_filter).await?;
         let access_filter = preferences.unwrap_or(access_filter);
-        let mut total_q = restrict_count_query(total_q, &access_filter, Some(r#"a."ItemId""#))?;
-        let totals = total_q
-            .build_query_as::<(String, i64)>()
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)?;
+        let total_restricted =
+            restrict_count_query_sql(total_statement, &access_filter, Some(r#"a."ItemId""#))?;
 
         // Played subset: the same branches, each leaf tested as played
         // (`folder_played_count_query`).
-        let mut played_builder = folder_played_count_query(&page, &user.id)?;
-        let mut played_q = restrict_count_query(
-            played_builder.build(),
-            &access_filter,
-            Some(r#"a."ItemId""#),
-        )?;
-        let played_rows = played_q
-            .build_query_as::<(String, i64)>()
-            .fetch_all(self.db.pool())
+        let played_statement = folder_played_count_query_sql(&page, &user.id)?;
+        let played_restricted =
+            restrict_count_query_sql(played_statement, &access_filter, Some(r#"a."ItemId""#))?;
+
+        let mut connection = self
+            .db
+            .acquire()
             .await
-            .map_err(db_err)?;
-        let played_by_parent: HashMap<String, i64> = played_rows.into_iter().collect();
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        // The count column names differ across backends: read by position.
+        let pair = |row: &ferrofin_db::executor::DbRow| -> Option<(String, i64)> {
+            match (row.at(0)?, row.at(1)?) {
+                (DbValue::Text(name), DbValue::Integer(count)) => Some((name.clone(), *count)),
+                _ => None,
+            }
+        };
+        #[allow(clippy::needless_collect)] // both reads need the connection alive
+        let totals: Vec<(String, i64)> = connection
+            .fetch_all(&total_restricted)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .filter_map(pair)
+            .collect();
+        let played_by_parent: HashMap<String, i64> = connection
+            .fetch_all(&played_restricted)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .filter_map(pair)
+            .collect();
+        drop(connection);
 
         let mut by_parent: HashMap<String, PlayedAndTotal> = HashMap::with_capacity(totals.len());
         for (parent, total) in totals {
@@ -1770,6 +1785,7 @@ fn folder_leaf_count_sql() -> String {
 /// page folders in `page` (a JSON array) that `user_id` has played, v12.4's
 /// `PlayedStateBy` (`ItemCountService.cs:619-620`), so a primary counts as
 /// played when one of its versions is ([`push_is_played_by`]).
+#[cfg(test)]
 fn folder_played_count_query(
     page: &str,
     user_id: &str,
@@ -1792,6 +1808,16 @@ fn folder_played_count_query(
 /// hold a row the aggregate does not.)
 ///
 /// The head of both whole-server statements.
+/// [`folder_played_count_query`] over a neutral [`Sql`].
+fn folder_played_count_query_sql(page: &str, user_id: &str) -> Result<Sql, ServiceError> {
+    let mut sql = Sql::new(folder_leaf_count_sql());
+    sql.bind(DbValue::Text(page.to_owned()));
+    before_group_by_sql(sql, |sink| {
+        sink.push(" AND ");
+        push_is_played_by(sink, r#"a."ItemId""#, user_id);
+    })
+}
+
 macro_rules! whole_server_roots {
     () => {
         r#"WITH roots("Id") AS (SELECT ? UNION SELECT r."Id" FROM "BaseItems" r WHERE r."ParentId" = ?)"#
