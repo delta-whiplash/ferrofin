@@ -768,21 +768,34 @@ pub(crate) async fn set_item_path_in(
 /// Stores `ids` as item `id`'s provider ids (`TrySetProviderId` for each),
 /// on a connection the caller holds.
 pub(crate) async fn set_provider_ids_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     id: Uuid,
     ids: &[(String, String)],
 ) -> Result<(), ServiceError> {
-    for (provider, value) in ids {
-        sqlx::query(
+    let id = guid_to_db(id);
+    // INSERT OR REPLACE is a delete-and-insert; here the only other column is
+    // the value, and nothing references the row, so the PostgreSQL upsert on
+    // the primary key is equivalent.
+    let text = match conn.dialect() {
+        DbDialect::Sqlite => {
             r#"INSERT OR REPLACE INTO "BaseItemProviders"
-               ("ItemId", "ProviderId", "ProviderValue") VALUES (?1, ?2, ?3)"#,
-        )
-        .bind(guid_to_db(id))
-        .bind(provider)
-        .bind(value)
-        .execute(&mut *conn)
-        .await
-        .map_err(db_err)?;
+               ("ItemId", "ProviderId", "ProviderValue") VALUES (?1, ?2, ?3)"#
+        }
+        DbDialect::Postgres => {
+            r#"INSERT INTO "BaseItemProviders"
+               ("ItemId", "ProviderId", "ProviderValue") VALUES (?1, ?2, ?3)
+               ON CONFLICT ("ItemId", "ProviderId") DO UPDATE
+               SET "ProviderValue" = excluded."ProviderValue""#
+        }
+    };
+    for (provider, value) in ids {
+        let mut sql = Sql::new(text);
+        sql.bind(Value::Text(id.clone()));
+        sql.bind(Value::Text(provider.clone()));
+        sql.bind(Value::Text(value.clone()));
+        conn.execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
     }
     Ok(())
 }

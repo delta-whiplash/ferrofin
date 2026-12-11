@@ -2894,3 +2894,76 @@ async fn add_ancestors_runs_on_both_backends() {
     exercise_add_ancestors(&test.db).await;
     test.cleanup().await;
 }
+
+/// `set_provider_ids_in` inserts a provider id and replaces its value on a
+/// second write, keeping the other providers, on either backend.
+async fn exercise_set_provider_ids(db: &Database) {
+    use ferrofin_db::store::guid_to_db;
+
+    use crate::item_persistence_service::set_provider_ids_in;
+
+    let item = uuid::Uuid::from_u128(0xAD01);
+    let mut connection = db.acquire_writer().await.expect("writer");
+    for table in ["BaseItemProviders", "BaseItems"] {
+        let column = if table == "BaseItems" { "Id" } else { "ItemId" };
+        let mut clear = Sql::new(format!("DELETE FROM \"{table}\" WHERE \"{column}\" = ?"));
+        clear.bind(Value::Text(guid_to_db(item)));
+        connection.execute(&clear).await.expect("clear");
+    }
+    insert_stub_item(&mut connection, item, "Movie").await;
+
+    set_provider_ids_in(
+        &mut connection,
+        item,
+        &[
+            ("Tmdb".to_owned(), "1".to_owned()),
+            ("Imdb".to_owned(), "tt1".to_owned()),
+        ],
+    )
+    .await
+    .expect("first");
+    set_provider_ids_in(
+        &mut connection,
+        item,
+        &[("Tmdb".to_owned(), "2".to_owned())],
+    )
+    .await
+    .expect("second");
+
+    let mut read = Sql::new(
+        r#"SELECT "ProviderId", "ProviderValue" FROM "BaseItemProviders"
+           WHERE "ItemId" = ? ORDER BY "ProviderId""#,
+    );
+    read.bind(Value::Text(guid_to_db(item)));
+    let rows = connection.fetch_all(&read).await.expect("read");
+    let pairs: Vec<(String, String)> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.text("ProviderId").unwrap_or_default().to_owned(),
+                row.text("ProviderValue").unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("Imdb".to_owned(), "tt1".to_owned()),
+            ("Tmdb".to_owned(), "2".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn set_provider_ids_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise_set_provider_ids(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise_set_provider_ids(&test.db).await;
+    test.cleanup().await;
+}
