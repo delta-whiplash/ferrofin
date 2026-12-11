@@ -87,7 +87,14 @@ impl FerrofinPlaylistManager {
         let Some(row) = self.library_manager.get_item_by_id(playlist).await? else {
             return Ok(None);
         };
-        let entries = read_entries(self.db.pool(), &guid_to_db(playlist)).await?;
+        let entries = {
+            let mut connection = self
+                .db
+                .acquire()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            read_entries(&mut connection, &guid_to_db(playlist)).await?
+        };
         let ids: Vec<Uuid> = entries
             .iter()
             .filter_map(|(child, _)| Uuid::parse_str(child).ok())

@@ -37,9 +37,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::users::UserEntity;
+use ferrofin_db::executor::DbExec;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::transfer::Value;
 use ferrofin_model::data::{BaseItemKind, MediaType};
 use ferrofin_model::dto::SortOrder;
 use ferrofin_model::entities_media::PlaylistUserPermissions;
@@ -1638,11 +1641,17 @@ impl FerrofinPlaylistManager {
                 levels.push(children(id, kind_from_type_name(&child.type_)).await?);
             }
         }
-        let linked: Vec<Uuid> = read_entries(self.db.pool(), &guid_to_db(folder))
-            .await?
-            .iter()
-            .filter_map(|(child, _)| Uuid::parse_str(child).ok())
-            .collect();
+        let linked: Vec<Uuid> = {
+            let mut connection = self
+                .db
+                .acquire()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            read_entries(&mut connection, &guid_to_db(folder)).await?
+        }
+        .iter()
+        .filter_map(|(child, _)| Uuid::parse_str(child).ok())
+        .collect();
         let rows: std::collections::HashMap<Uuid, BaseItemEntity> = self
             .items
             .retrieve_items(&linked)
@@ -2088,8 +2097,15 @@ impl PlaylistManager for FerrofinPlaylistManager {
         // The manual links in order, with no member row read. Each names an
         // existing item, as `get_playlist_items`' join requires: the foreign
         // key on `ChildId` is enforced, and every boot checks it.
-        Ok(read_entries(self.db.pool(), &guid_to_db(playlist_id))
-            .await?
+        let entries = {
+            let mut connection = self
+                .db
+                .acquire()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            read_entries(&mut connection, &guid_to_db(playlist_id)).await?
+        };
+        Ok(entries
             .into_iter()
             .filter(|(_, child_type)| *child_type == i64::from(LINKED_CHILD_MANUAL))
             .filter_map(|(child, _)| Uuid::parse_str(&child).ok())
@@ -2204,7 +2220,14 @@ impl PlaylistManager for FerrofinPlaylistManager {
         }
         let edit = self.entry_edits.lock().await;
         let pid = guid_to_db(playlist_id);
-        let mut entries = read_entries(self.db.pool(), &pid).await?;
+        let mut entries = {
+            let mut connection = self
+                .db
+                .acquire()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            read_entries(&mut connection, &pid).await?
+        };
         let at = position.map_or(entries.len(), |pos| {
             usize::try_from(pos.max(0))
                 .unwrap_or(usize::MAX)
@@ -2248,7 +2271,14 @@ impl PlaylistManager for FerrofinPlaylistManager {
             .filter_map(|e| Uuid::parse_str(e).ok())
             .map(guid_to_db)
             .collect();
-        let mut entries = read_entries(self.db.pool(), &pid).await?;
+        let mut entries = {
+            let mut connection = self
+                .db
+                .acquire()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            read_entries(&mut connection, &pid).await?
+        };
         let before = entries.len();
         entries.retain(|(child, _)| !removals.contains(child));
         if entries.len() != before {
@@ -2275,7 +2305,14 @@ impl PlaylistManager for FerrofinPlaylistManager {
         let playlist = self.require_playlist_argument(playlist_id).await?;
         let edit = self.entry_edits.lock().await;
         let pid = guid_to_db(playlist);
-        let mut entries = read_entries(self.db.pool(), &pid).await?;
+        let mut entries = {
+            let mut connection = self
+                .db
+                .acquire()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            read_entries(&mut connection, &pid).await?
+        };
 
         // C# `MoveItemAsync` compares `entry_id` as a string with each entry's
         // `ItemId.ToString("N")`, ignoring case, so only the 32-digit spelling
@@ -2410,18 +2447,22 @@ type Entry = (String, i64);
 /// A playlist's or box set's entries in stored order. A playlist's entries
 /// are positions, not a set: the same item may appear more than once (12.0's
 /// `(ParentId, SortOrder)` key); a box set lists each item once.
-async fn read_entries<'e>(
-    executor: impl sqlx::SqliteExecutor<'e>,
+async fn read_entries(
+    conn: &mut dyn DbExec,
     playlist_id: &str,
 ) -> Result<Vec<Entry>, ServiceError> {
-    sqlx::query_as(
+    let mut sql = Sql::new(
         r#"SELECT "ChildId", "ChildType" FROM "LinkedChildren"
            WHERE "ParentId" = ?1 ORDER BY "SortOrder""#,
-    )
-    .bind(playlist_id)
-    .fetch_all(executor)
-    .await
-    .map_err(db_err)
+    );
+    sql.bind(Value::Text(playlist_id.to_owned()));
+    Ok(conn
+        .fetch_all(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .iter()
+        .filter_map(|row| Some((row.text("ChildId")?.to_owned(), row.integer("ChildType")?)))
+        .collect())
 }
 
 /// Replaces a playlist's entries wholesale with `entries`, `SortOrder`
@@ -4819,9 +4860,12 @@ mod tests {
         let stored = crate::test_support::fetch_item(&db, playlist_id).await;
         assert_eq!(stored.name.as_deref(), Some("Shared"));
         assert_eq!(
-            super::read_entries(db.pool(), &ferrofin_db::store::guid_to_db(playlist_id))
-                .await
-                .expect("entries"),
+            super::read_entries(
+                &mut *db.pool().acquire().await.expect("connection"),
+                &ferrofin_db::store::guid_to_db(playlist_id)
+            )
+            .await
+            .expect("entries"),
             vec![(
                 ferrofin_db::store::guid_to_db(member),
                 i64::from(super::LINKED_CHILD_MANUAL)
@@ -5528,12 +5572,15 @@ mod tests {
     /// A container's children in stored order (ordinals are dense from 0 by
     /// construction, so order is the whole story).
     async fn rows(db: &ferrofin_db::Database, parent: Uuid) -> Vec<Uuid> {
-        super::read_entries(db.pool(), &ferrofin_db::store::guid_to_db(parent))
-            .await
-            .expect("rows")
-            .into_iter()
-            .map(|(c, _)| Uuid::parse_str(&c).expect("uuid"))
-            .collect()
+        super::read_entries(
+            &mut *db.pool().acquire().await.expect("connection"),
+            &ferrofin_db::store::guid_to_db(parent),
+        )
+        .await
+        .expect("rows")
+        .into_iter()
+        .map(|(c, _)| Uuid::parse_str(&c).expect("uuid"))
+        .collect()
     }
 
     /// `Playlist.IsVisible` under a maximum parental rating, everywhere the
