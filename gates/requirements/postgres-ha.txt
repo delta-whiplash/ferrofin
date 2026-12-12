@@ -31,7 +31,7 @@ HA-13 proof
 HA-14 proof
 HA-15 proof
 HA-16 proof
-HA-17 todo
+HA-17 proof
 HA-18 todo
 HA-19 todo
 PG-01 todo

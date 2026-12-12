@@ -32,6 +32,7 @@ pub mod normalized_usernames;
 pub mod pg_schema;
 mod placeholders;
 pub mod presentation_key;
+pub mod process_lock;
 pub mod repair_markers;
 pub mod row_cache;
 pub mod schema_compat;

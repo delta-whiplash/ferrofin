@@ -25,6 +25,18 @@ pub enum DbError {
     #[error("database error: {0}")]
     Sqlx(#[from] sqlx::Error),
 
+    /// Another process already has this SQLite database open (`HA-17`).
+    #[error(
+        "the SQLite database {path} is already open in another process ({holder}); \
+         stop it first, or run several replicas on PostgreSQL"
+    )]
+    AlreadyOpen {
+        /// The database file.
+        path: String,
+        /// Who holds it: the pid and host written by the first opener.
+        holder: String,
+    },
+
     /// A migration failed to apply.
     #[error("migration error: {0}")]
     Migrate(#[from] sqlx::migrate::MigrateError),

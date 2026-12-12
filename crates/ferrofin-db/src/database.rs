@@ -126,6 +126,10 @@ pub struct Database {
     /// One snapshot or one vacuum-and-checkpoint pass at a time
     /// ([`Database::try_maintenance_turn`]), shared by every clone.
     maintenance: Arc<tokio::sync::Mutex<()>>,
+    /// The exclusive lock on this SQLite file (`HA-17`), held for the
+    /// process's lifetime; `None` for an in-memory or PostgreSQL handle. Kept
+    /// only for its lock, never read.
+    _process_lock: Option<Arc<crate::process_lock::ProcessLock>>,
     /// The cross-request caches of policy and library rows and of whether a tuner host exists
     /// ([`crate::row_cache`]), shared by every clone.
     rows: Arc<crate::row_cache::RowCache>,
@@ -244,6 +248,12 @@ impl Database {
             .or_else(|| url.strip_prefix("sqlite:"))
             .filter(|p| !p.is_empty() && *p != ":memory:")
             .map(std::path::PathBuf::from);
+        // One process per database file (HA-17), before migrations or repairs
+        // touch it: a second server would race them with its own memory state.
+        let process_lock = match &file_path {
+            Some(path) => Some(crate::process_lock::acquire(path)?),
+            None => None,
+        };
         // Apply migrations on a dedicated throwaway connection BEFORE the
         // pools open, with foreign keys DISABLED.
         //
@@ -293,7 +303,14 @@ impl Database {
                 discard_snapshot(&snapshot);
             }
         }
-        Self::connect_with(read_options, write_options, pool_size, file_path).await
+        Self::connect_with(
+            read_options,
+            write_options,
+            pool_size,
+            file_path,
+            process_lock,
+        )
+        .await
     }
 
     /// Opens a pool against a fresh, private in-memory SQLite database.
@@ -329,6 +346,7 @@ impl Database {
             snapshotter,
             checkpointer,
             checkpoints: Arc::default(),
+            _process_lock: None,
             maintenance: Arc::default(),
             rows: Arc::new(crate::row_cache::RowCache::new()),
             invalidation: Arc::default(),
@@ -404,6 +422,7 @@ impl Database {
         write_options: SqliteConnectOptions,
         pool_size: Option<u32>,
         file_path: Option<std::path::PathBuf>,
+        process_lock: Option<Arc<crate::process_lock::ProcessLock>>,
     ) -> Result<Self> {
         let max_connections = pool_size.unwrap_or_else(default_pool_size);
         let snapshotter = SqlitePoolOptions::new()
@@ -448,6 +467,7 @@ impl Database {
             snapshotter,
             checkpointer,
             checkpoints,
+            _process_lock: process_lock,
             maintenance: Arc::default(),
             rows: Arc::new(crate::row_cache::RowCache::new()),
             invalidation: Arc::default(),
