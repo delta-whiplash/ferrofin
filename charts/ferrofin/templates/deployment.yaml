@@ -1,3 +1,4 @@
+{{- include "ferrofin.validate" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -38,6 +39,7 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       {{- if .Values.hostNetwork }}
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
@@ -72,9 +74,23 @@ spec:
               containerPort: 7359
               protocol: UDP
             {{- end }}
-          {{- with .Values.ferrofin.env }}
+          {{- if or .Values.ferrofin.env (eq (include "ferrofin.databaseType" .) "postgres") }}
           env:
+            {{- if eq (include "ferrofin.databaseType" .) "postgres" }}
+            {{- if .Values.database.postgres.existingSecret }}
+            - name: FERROFIN_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.postgres.existingSecret }}
+                  key: {{ .Values.database.postgres.key }}
+            {{- else }}
+            - name: FERROFIN_DATABASE_URL
+              value: {{ .Values.database.postgres.url | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.ferrofin.env }}
             {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- end }}
           {{- if or .Values.ferrofin.config .Values.ferrofin.envFrom }}
           envFrom:
@@ -86,6 +102,10 @@ spec:
             {{- toYaml . | nindent 12 }}
             {{- end }}
           {{- end }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep {{ .Values.preStop.sleepSeconds }}"]
           {{- with .Values.startupProbe }}
           startupProbe:
             {{- toYaml . | nindent 12 }}
@@ -107,6 +127,10 @@ spec:
             - name: config
               mountPath: {{ .Values.persistence.config.mountPath }}
             {{- end }}
+            {{- if .Values.persistence.transcode.enabled }}
+            - name: transcode
+              mountPath: {{ .Values.persistence.transcode.mountPath }}
+            {{- end }}
             {{- with .Values.volumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -119,6 +143,11 @@ spec:
         - name: config
           emptyDir: {}
         {{- end }}
+        {{- if .Values.persistence.transcode.enabled }}
+        - name: transcode
+          persistentVolumeClaim:
+            claimName: {{ .Values.persistence.transcode.existingClaim | default (printf "%s-transcode" (include "ferrofin.fullname" .)) }}
+        {{- end }}
         {{- with .Values.volumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -126,9 +155,19 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
+      {{- if .Values.affinity }}
       affinity:
-        {{- toYaml . | nindent 8 }}
+        {{- toYaml .Values.affinity | nindent 8 }}
+      {{- else if gt (int .Values.replicaCount) 1 }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "ferrofin.selectorLabels" . | nindent 20 }}
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:

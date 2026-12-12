@@ -8,30 +8,33 @@
 #   - the app config block is `ferrofin:` (not `jellyfin:`), and has no enableDLNA (Ferrofin has no DLNA).
 #   - config mounts at /data (Ferrofin's data dir), not /config.
 
-# -- Number of Ferrofin replicas. Ferrofin is single-writer (SQLite); leave at 1.
+# -- Number of Ferrofin replicas. More than 1 requires database.type: postgres
+# (the chart refuses it on SQLite, which is single-writer), and then a
+# ReadWriteMany data volume, a PodDisruptionBudget and RollingUpdate.
 replicaCount: 1
 
-# -- Deployment update strategy. RollingUpdate + maxUnavailable 0 starts the new pod
-# and waits for its readiness probe (/health/ready) before the old one is torn down,
-# so an upgrade doesn't drop playback. The cost is an overlap: the old version keeps
-# serving and writing the database for the whole of the new pod's boot, migrations and
-# one-shot repairs included. On one node SQLite's locks protect the file, not the logic:
-# rows the old version writes in that window can miss a one-shot repair for good, it can
-# answer with errors while a long transaction holds the write lock (past the 30s busy
-# timeout) or a migration changes a table it reads, and it cannot restart once the
-# database has been migrated. `type: Recreate` opts out: only one version ever touches
-# the database, and playback stops for the whole boot. See "Upgrades and the database"
-# in the chart README.
-#
-# Two pods may share the database only from ONE node. SQLite's WAL needs a shared-memory
-# index that two nodes cannot share, so a surge pod on a second node over an RWX volume
-# (NFS, CephFS) can corrupt the database. Use RWO on one node, or keep both pods on one
-# node (podAffinity or a node pin, see the README), or use Recreate. The surge pod must
-# also schedule: with RWO it has to land on the old pod's node, and any exclusive
-# resource in `resources` (e.g. nvidia.com/gpu) must have a spare unit. If that cannot
-# hold, use Recreate.
+# -- The database the server runs on.
+# `sqlite` (the default): one process; the data volume holds the database file.
+# `postgres`: the HA backend, where sessions, SyncPlay, leases, scans and
+# recordings live in shared rows, so several replicas can serve at once.
+database:
+  type: sqlite
+  postgres:
+    # -- Existing Secret carrying the PostgreSQL URL under `key`.
+    existingSecret: ""
+    # -- The Secret's key.
+    key: FERROFIN_DATABASE_URL
+    # -- The URL itself, when not using a Secret (rendered into the env ConfigMap: not for secrets).
+    url: ""
+
+# -- Deployment update strategy. The default is Recreate: only one version ever
+# touches the database, so a rolling overlap cannot let an old binary write
+# through a migration or a one-shot repair (see "Upgrades and the database" in
+# the chart README). With database.type: postgres and several replicas use
+# RollingUpdate with maxUnavailable: 0, so the new pod is ready before the old
+# one is torn down; the old pod hands its transcodes off during its drain.
 strategy:
-  type: RollingUpdate
+  type: Recreate
   rollingUpdate:
     maxSurge: 1
     maxUnavailable: 0
@@ -161,6 +164,33 @@ persistence:
     # -- StorageClass for the chart-created PVC. "" → cluster default. null → no storageClassName field.
     storageClass: ""
     annotations: {}
+  # -- Transcode cache shared by every pod (HA): ReadWriteMany, so a segment a
+  # pod writes is served by any pod. Required for several replicas.
+  transcode:
+    enabled: false
+    mountPath: /cache/transcode
+    existingClaim: ""
+    size: 100Gi
+    accessMode: ReadWriteMany
+    storageClass: ""
+    annotations: {}
+
+# -- Pod disruption budget, rendered only when enabled (HA deployments keep at
+# least one pod serving through a node drain).
+podDisruptionBudget:
+  enabled: false
+  # -- minAvailable or maxUnavailable, exactly one.
+  minAvailable: 1
+  maxUnavailable: null
+
+# -- Seconds to sleep before SIGTERM (preStop), so endpoints stop routing to the
+# pod before it starts draining.
+preStop:
+  sleepSeconds: 10
+
+# -- Grace period: must exceed preStop + shutdown timeout + the transcode
+# handoff margin. 120 s = 10 s preStop + 60 s drain + 50 s margin.
+terminationGracePeriodSeconds: 120
 
 # -- Ferrofin application configuration.
 ferrofin:

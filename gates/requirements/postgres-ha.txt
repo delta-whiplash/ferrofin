@@ -30,7 +30,7 @@ HA-12 todo
 HA-13 proof
 HA-14 proof
 HA-15 proof
-HA-16 todo
+HA-16 proof
 HA-17 todo
 HA-18 todo
 HA-19 todo

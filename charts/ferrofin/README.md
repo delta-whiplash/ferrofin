@@ -43,7 +43,7 @@ registry, set `image.repository` and `imagePullSecrets` in your values.
 | `volumes` / `volumeMounts` | `[]` | Extra media/host volumes |
 | `ferrofin.env` / `ferrofin.envFrom` / `ferrofin.args` | `[]` | Config via `FERROFIN_*` env or CLI flags |
 | `livenessProbe` / `readinessProbe` | `/health/live` / `/health/ready` | Ferrofin's health endpoints |
-| `strategy` | RollingUpdate, surge 1 / unavailable 0 | Upgrade without dropping playback, with two versions on one database until the new pod is ready; `type: Recreate` stops the old pod first (see [Upgrades and the database](#upgrades-and-the-database)) |
+| `strategy` | `Recreate` | Only one version touches the database. With `database.type: postgres` and several replicas, use `RollingUpdate` with `maxUnavailable: 0` (see [High availability](#high-availability)) |
 | `ingress.enabled` | `false` | Standard `Ingress` (most clusters expose Ferrofin this way) |
 | `httpRoute.enabled` | `false` | Gateway API `HTTPRoute` (alternative to ingress) |
 | `networkPolicy.enabled` | `false` | Pod isolation (needs a policy-enforcing CNI) |
@@ -231,3 +231,30 @@ A LAN-attached pod network is another option if the CNI delivers broadcasts and
 clients can route to the advertised HTTP address. See [deployment and verification
 instructions](../../docs/SERVER_DISCOVERY.md). Test from a separate LAN client;
 unicast access to a Service IP alone does not establish broadcast discovery.
+
+## High availability
+
+Several replicas need `database.type: postgres` (the chart refuses more than one on
+SQLite: two processes must never write one database file), a `ReadWriteMany` data
+volume, the shared transcode volume and `RollingUpdate` with `maxUnavailable: 0`:
+
+```yaml
+replicaCount: 2
+database:
+  type: postgres
+  postgres:
+    existingSecret: ferrofin-database   # holds FERROFIN_DATABASE_URL
+persistence:
+  config:
+    accessMode: ReadWriteMany
+  transcode:
+    enabled: true
+podDisruptionBudget:
+  enabled: true
+strategy:
+  type: RollingUpdate
+```
+
+`preStop.sleepSeconds` (endpoint propagation) and `terminationGracePeriodSeconds`
+(the drain plus the transcode handoff) bound a rolling update; see the design's
+section 7.5. `charts/ferrofin/tests/render.sh` checks the guards and the render.
