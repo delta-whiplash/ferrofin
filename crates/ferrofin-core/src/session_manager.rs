@@ -651,6 +651,9 @@ pub struct FerrofinSessionManager {
     /// sinks on. A bus-registered socket counts as a live controller (it drives
     /// `SupportsRemoteControl`) and is the delivery path for every push.
     bus: Option<Arc<dyn SessionMessageBus>>,
+    /// Set by [`SessionManager::begin_draining`]: no new session is admitted
+    /// while the HA drain finishes. Existing sessions are untouched.
+    draining: Arc<std::sync::atomic::AtomicBool>,
     /// The media-source manager, when wired — the owner of the open-live-stream
     /// table. `OnPlaybackStopped` closes the reported live stream through it
     /// (C# `CloseLiveStreamIfNeededAsync`); without it that close is a no-op and
@@ -715,6 +718,7 @@ impl FerrofinSessionManager {
             media_sources: None,
             music_manager: None,
             bus: None,
+            draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             session_events: tokio::sync::broadcast::channel(SESSION_EVENT_CAPACITY).0,
         }
     }
@@ -2369,6 +2373,11 @@ fn listed_session(
 
 #[async_trait]
 impl SessionManager for FerrofinSessionManager {
+    fn begin_draining(&self) {
+        self.draining
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     async fn log_session_activity(
         &self,
         app_name: &str,
@@ -3549,6 +3558,14 @@ impl FerrofinSessionManager {
         let device_name = require(request.device_name.as_deref(), "deviceName")?;
         let app_version = require(request.app_version.as_deref(), "appVersion")?;
         let remote_endpoint = request.remote_endpoint.as_deref().unwrap_or("");
+
+        // Step 2 of the HA drain: no new session is admitted while the pod
+        // winds down. Existing sessions keep their tokens and continue; only a
+        // new authentication is refused, with the `Retry-After` a client
+        // should honour.
+        if self.draining.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(ServiceError::busy("server is shutting down", 5));
+        }
 
         // Resolve the user by id, then by name, then (when enforcing) by password.
         let mut user = if let Some(id) = request.user_id {

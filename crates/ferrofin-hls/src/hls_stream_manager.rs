@@ -280,6 +280,10 @@ where
     /// (`DynamicHlsHelper`'s `ITrickplayManager.GetTrickplayResolutions`).
     /// `None` (the default, and every pre-seam test constructor) lists none.
     trickplay: Option<Arc<dyn TrickplayManager>>,
+    /// Set by [`HlsStreamManager::begin_draining`]: no new transcode starts
+    /// while the HA drain finishes (HA-11). Segments already produced are still
+    /// served, and a running job still answers its waits.
+    draining: std::sync::atomic::AtomicBool,
 }
 
 impl<P, T, C, S> HlsStreamManagerImpl<P, T, C, S>
@@ -374,7 +378,18 @@ where
             segment_locks: Arc::new(KeyedLocks::new()),
             restart_failures: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             trickplay: None,
+            draining: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Refuses to start a transcode once the drain began: an existing job keeps
+    /// running (and its produced segments keep being served) until the manager
+    /// is shut down, but no request may start or restart one.
+    fn refuse_if_draining(&self) -> Result<(), ServiceError> {
+        if self.draining.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(ServiceError::busy("server is shutting down", 5));
+        }
+        Ok(())
     }
 
     /// Whether the restart circuit breaker is open for playlist `key`: at least
@@ -685,6 +700,9 @@ where
             // `DynamicHlsController` kills the old job with `closeLiveStream:
             // false` — the restart below re-opens ffmpeg on the SAME live stream,
             // so releasing the tuner here would make it read a closed source.
+            // The drain refuses the restart before it kills the job the handoff
+            // is about to take over (HA-11).
+            self.refuse_if_draining()?;
             plan = Some(self.segment_plan(request, is_audio, segment_id).await?);
             // A superseded job is stopped already, and stays the owner of the
             // files it keeps until the job started below registers on its
@@ -714,6 +732,7 @@ where
             )));
         }
 
+        self.refuse_if_draining()?;
         let starting = self.stop_play_session_jobs(request).await?;
 
         // (Re)start the transcode from this segment and wait for it.
@@ -900,6 +919,11 @@ where
                 // init is still empty: stop it and start afresh, as a
                 // segment request does, or every retry waits on it. A
                 // superseded job is stopped already, as on the segment path.
+                // The drain refuses the restart before it kills the job the
+                // handoff is about to take over (HA-11).
+                if !delivered {
+                    self.refuse_if_draining()?;
+                }
                 if !delivered && !self.manager.is_superseded(&handle) {
                     self.kill_for_restart(&handle, &plan.playlist_path, ext, first)
                         .await?;
@@ -1274,6 +1298,9 @@ where
                         log_dir.display()
                     )));
                 }
+                // A playlist that does not exist yet needs a new job; the drain
+                // starts none (HA-11).
+                self.refuse_if_draining()?;
                 let plan = self
                     .planner
                     .plan(request, false, Some(0), PlaylistKind::Event)
@@ -1414,6 +1441,9 @@ where
         let lock = self.playlist_lock(&output);
         let _guard = lock.lock().await;
         if !tokio::fs::try_exists(&output).await.unwrap_or(false) {
+            // The file does not exist yet, so this request would start a job;
+            // the drain starts none (HA-11).
+            self.refuse_if_draining()?;
             let state = self.labelled(&plan.state, request.item_id).await;
             let start = StartFfMpegRequest {
                 program: &self.ffmpeg_path,
@@ -1474,6 +1504,11 @@ where
         self.manager
             .get_transcoding_job_by_session(play_session_id)
             .await
+    }
+
+    fn begin_draining(&self) {
+        self.draining
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     async fn shutdown(&self) {
@@ -2519,6 +2554,30 @@ mod tests {
         let served = mgr.dynamic_segment(&req(), 0, false).await.unwrap();
         assert!(served.path.ends_with("out0.ts"));
         assert_eq!(served.content_type, "video/mp2t");
+    }
+
+    /// The HA drain refuses a request that would start a transcode, but a
+    /// segment an earlier job already produced is still served (HA-11).
+    #[tokio::test]
+    async fn a_draining_manager_refuses_a_new_segment_and_serves_a_produced_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = FakeScript {
+            segment_files: vec!["out0.ts".to_owned()],
+            extra_files: vec!["out.m3u8".to_owned()],
+            exits_immediately: true,
+            ..FakeScript::default()
+        };
+        let (mgr, _) = manager_with(tmp.path(), script, "ts");
+        mgr.dynamic_segment(&req(), 0, false).await.unwrap();
+        mgr.begin_draining();
+        // Existing output keeps being served to the session already watching.
+        mgr.dynamic_segment(&req(), 0, false).await.unwrap();
+        // A segment that needs a new job is refused, not started.
+        let refused = mgr.dynamic_segment(&req(), 1, false).await;
+        assert!(
+            matches!(refused, Err(ServiceError::Busy { .. })),
+            "got {refused:?}"
+        );
     }
 
     #[tokio::test]

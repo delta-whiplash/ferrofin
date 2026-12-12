@@ -244,6 +244,15 @@ pub trait SessionManager: Send + Sync {
         self.report_session_ended(session_id).await
     }
 
+    /// Refuses new sessions from here on: an authentication for a session key
+    /// the pool does not hold yet answers `503` with `Retry-After`, while
+    /// existing sessions keep working (the HA drain's step 2,
+    /// `docs/investigations/postgres-ha-state-design.md` section 7.5).
+    ///
+    /// Defaulted to a no-op for lightweight test doubles; the concrete session
+    /// manager overrides it.
+    fn begin_draining(&self) {}
+
     /// Sends a general command to a controlled session.
     async fn send_general_command(
         &self,

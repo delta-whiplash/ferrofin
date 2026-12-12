@@ -25,7 +25,7 @@ HA-07 proof
 HA-08 todo
 HA-09 todo
 HA-10 proof
-HA-11 todo
+HA-11 proof
 HA-12 todo
 HA-13 proof
 HA-14 proof
