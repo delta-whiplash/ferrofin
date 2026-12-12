@@ -7,7 +7,7 @@
 
 /// What each Ferrofin table holds and where Jellyfin keeps the same, if
 /// anywhere, by name.
-const TABLE_NOTES: [(&str, &str); 27] = [
+const TABLE_NOTES: [(&str, &str); 30] = [
     (
         "FerrofinAdoption",
         "which Jellyfin release Ferrofin adopted the database from; nothing Jellyfin needs",
@@ -101,8 +101,20 @@ const TABLE_NOTES: [(&str, &str); 27] = [
         "the items each WASM plugin's media analysis was offered; WASM plugins do not run on Jellyfin",
     ),
     (
+        "FerrofinQuickConnectRequests",
+        "the pending and authorized Quick Connect pairing requests Ferrofin pods share (one-time exchange, database-clock expiry); Jellyfin keeps them in memory and runs a single server",
+    ),
+    (
         "FerrofinSessions",
         "the live client sessions Ferrofin pods share (who is connected, what they play); Jellyfin keeps them in memory and runs a single server",
+    ),
+    (
+        "FerrofinSyncPlayGroups",
+        "the SyncPlay groups Ferrofin pods share (state and play queue); Jellyfin keeps them in memory and runs a single server",
+    ),
+    (
+        "FerrofinSyncPlayMembers",
+        "which session belongs to which shared SyncPlay group; Jellyfin keeps this in memory and runs a single server",
     ),
     (
         "FerrofinUserDataRetentionKeys",

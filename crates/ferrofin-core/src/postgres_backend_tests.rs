@@ -4681,3 +4681,205 @@ async fn new_box_set_folder_runs_on_both_backends() {
     test.cleanup().await;
     assert_eq!(expected, actual);
 }
+
+/// The SyncPlay group rows: a group and its members round-trip, a second save
+/// bumps `RowVersion`, and saving an empty registry removes both.
+#[tokio::test]
+async fn sync_play_group_rows_round_trip_on_both_backends() {
+    async fn exercise(db: &Database) {
+        use ferrofin_db::cluster_syncplay::{self, GroupRecord, MemberRecord};
+
+        let mut connection = db.acquire_writer().await.expect("writer");
+        cluster_syncplay::save_all(&mut connection, &[])
+            .await
+            .expect("clear");
+
+        let group = GroupRecord {
+            id: uuid::Uuid::from_u128(0x5A1).to_string(),
+            name: Some("Movie night".to_owned()),
+            state: r#"{"state":"Playing"}"#.to_owned(),
+            play_queue: "[]".to_owned(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            row_version: 0,
+        };
+        let members = vec![
+            MemberRecord {
+                group_id: group.id.clone(),
+                session_id: "session-a".to_owned(),
+                user_id: Some(uuid::Uuid::from_u128(0xA).to_string()),
+                user_name: Some("alice".to_owned()),
+                joined_at_ms: 2,
+            },
+            MemberRecord {
+                group_id: group.id.clone(),
+                session_id: "session-b".to_owned(),
+                user_id: None,
+                user_name: None,
+                joined_at_ms: 3,
+            },
+        ];
+        cluster_syncplay::save_all(&mut connection, &[(group.clone(), members.clone())])
+            .await
+            .expect("save");
+
+        let groups = cluster_syncplay::groups(&mut connection)
+            .await
+            .expect("groups");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].id, group.id);
+        assert_eq!(groups[0].name.as_deref(), Some("Movie night"));
+        assert_eq!(groups[0].state, group.state);
+        assert_eq!(groups[0].row_version, 0);
+        assert_eq!(
+            cluster_syncplay::members(&mut connection)
+                .await
+                .expect("members"),
+            members
+        );
+
+        cluster_syncplay::save_all(&mut connection, &[(group.clone(), members.clone())])
+            .await
+            .expect("save again");
+        let groups = cluster_syncplay::groups(&mut connection)
+            .await
+            .expect("groups");
+        assert_eq!(groups[0].row_version, 1, "a second save bumps RowVersion");
+
+        cluster_syncplay::save_all(&mut connection, &[])
+            .await
+            .expect("remove");
+        assert_eq!(
+            cluster_syncplay::groups(&mut connection)
+                .await
+                .expect("groups"),
+            Vec::new()
+        );
+        assert_eq!(
+            cluster_syncplay::members(&mut connection)
+                .await
+                .expect("members"),
+            Vec::new()
+        );
+    }
+
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise(&test.db).await;
+    test.cleanup().await;
+}
+
+/// Quick Connect rows: authorization is once, the secret claim is once, and
+/// an expired row disappears.
+#[tokio::test]
+async fn quick_connect_rows_claim_once_on_both_backends() {
+    async fn exercise(db: &Database) {
+        use ferrofin_db::cluster_quick_connect::{self, RequestRecord};
+
+        let mut connection = db.acquire_writer().await.expect("writer");
+        connection
+            .execute(&Sql::new(r#"DELETE FROM "FerrofinQuickConnectRequests""#))
+            .await
+            .expect("clear");
+
+        let request = RequestRecord {
+            code: "123456".to_owned(),
+            secret: "SECRET".to_owned(),
+            device_id: Some("device".to_owned()),
+            device_name: Some("Living room".to_owned()),
+            client: Some("Web".to_owned()),
+            application_version: Some("1.0".to_owned()),
+            remote_ip: Some("10.0.0.1".to_owned()),
+            ..RequestRecord::default()
+        };
+        cluster_quick_connect::insert(&mut connection, &request, 600_000)
+            .await
+            .expect("insert");
+        let read = cluster_quick_connect::by_secret(&mut connection, "SECRET")
+            .await
+            .expect("read")
+            .expect("the request");
+        assert_eq!(read.code, "123456");
+        assert_eq!(read.authenticated, 0);
+        assert_eq!(
+            cluster_quick_connect::pending_for_ip(&mut connection, Some("10.0.0.1"))
+                .await
+                .expect("count"),
+            1
+        );
+
+        let claimed = cluster_quick_connect::claim_authorization(&mut connection, "123456")
+            .await
+            .expect("authorize")
+            .expect("the first authorization wins");
+        assert_eq!(claimed.code, "123456");
+        assert!(
+            cluster_quick_connect::claim_authorization(&mut connection, "123456")
+                .await
+                .expect("authorize again")
+                .is_none(),
+            "a second authorization loses"
+        );
+        cluster_quick_connect::finish_authorization(
+            &mut connection,
+            "123456",
+            "user-1",
+            r#"{"token":"t"}"#,
+        )
+        .await
+        .expect("finish");
+
+        let first = cluster_quick_connect::claim(&mut connection, "SECRET")
+            .await
+            .expect("claim")
+            .expect("the first claim wins");
+        assert_eq!(first.user_id.as_deref(), Some("user-1"));
+        assert_eq!(first.result.as_deref(), Some(r#"{"token":"t"}"#));
+        assert!(
+            cluster_quick_connect::claim(&mut connection, "SECRET")
+                .await
+                .expect("claim again")
+                .is_none(),
+            "the secret is one-time"
+        );
+
+        // A request inserted with a negative TTL is already expired.
+        cluster_quick_connect::insert(
+            &mut connection,
+            &RequestRecord {
+                code: "999999".to_owned(),
+                secret: "OLD".to_owned(),
+                ..RequestRecord::default()
+            },
+            -1,
+        )
+        .await
+        .expect("insert expired");
+        cluster_quick_connect::expire(&mut connection)
+            .await
+            .expect("expire");
+        assert!(
+            cluster_quick_connect::by_secret(&mut connection, "OLD")
+                .await
+                .expect("read")
+                .is_none()
+        );
+    }
+
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise(&test.db).await;
+    test.cleanup().await;
+}

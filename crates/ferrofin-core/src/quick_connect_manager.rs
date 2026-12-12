@@ -32,8 +32,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use ferrofin_common::cryptography::constant_time_eq;
+use ferrofin_db::{Database, cluster_quick_connect};
 use ferrofin_model::quick_connect::QuickConnectResult;
 use uuid::Uuid;
 
@@ -125,6 +126,9 @@ pub struct FerrofinQuickConnect {
     authorized_secrets: Mutex<HashMap<String, AuthorizedSecret>>,
     /// Unauthorized requests one remote IP may hold at once.
     pending_per_ip: usize,
+    /// When the server runs PostgreSQL, the shared request rows (HA-04);
+    /// `None` keeps the maps as the only truth (SQLite, unit tests).
+    cluster: Option<Database>,
 }
 
 impl std::fmt::Debug for FerrofinQuickConnect {
@@ -163,7 +167,18 @@ impl FerrofinQuickConnect {
             } else {
                 pending_per_ip
             },
+            cluster: None,
         }
+    }
+
+    /// Shares the requests through `db`'s rows (PostgreSQL): initiate, poll,
+    /// authorize and the one-time claim all run against
+    /// `FerrofinQuickConnectRequests`, with expiry on the database clock.
+    /// Without this the maps are the only truth, as on SQLite.
+    #[must_use]
+    pub fn with_cluster(mut self, db: Database) -> Self {
+        self.cluster = Some(db);
+        self
     }
 
     /// Errors unless Quick Connect is enabled in configuration (C#
@@ -219,6 +234,237 @@ impl FerrofinQuickConnect {
             secrets.retain(|_, s| s.authorized_at >= cutoff);
         }
     }
+
+    /// The shared-row backend, when the server runs PostgreSQL.
+    fn cluster_db(&self) -> Option<&Database> {
+        self.cluster.as_ref()
+    }
+
+    /// The wire DTO of one row.
+    fn result_from_record(record: &cluster_quick_connect::RequestRecord) -> QuickConnectResult {
+        let created =
+            DateTime::from_timestamp_millis(record.created_at_ms).unwrap_or_else(Utc::now);
+        let expires =
+            DateTime::from_timestamp_millis(record.expires_at_ms).unwrap_or_else(Utc::now);
+        QuickConnectResult {
+            authenticated: record.authenticated != 0,
+            secret: record.secret.clone().into(),
+            code: record.code.clone(),
+            device_id: record.device_id.clone().unwrap_or_default(),
+            device_name: record.device_name.clone().unwrap_or_default(),
+            app_name: record.client.clone().unwrap_or_default(),
+            app_version: record.application_version.clone().unwrap_or_default(),
+            // As the in-memory path pushes DateAdded one minute out on
+            // authorization, the row's DateAdded is its expiry once authorized.
+            date_added: if record.authenticated != 0 {
+                expires
+            } else {
+                created
+            },
+        }
+    }
+
+    /// [`QuickConnect::try_connect`] against the shared rows.
+    async fn try_connect_rows(
+        &self,
+        db: &Database,
+        remote_ip: Option<String>,
+        device_id: String,
+        device: String,
+        client: String,
+        version: String,
+    ) -> Result<QuickConnectResult, ServiceError> {
+        let mut transaction = db
+            .begin()
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        cluster_quick_connect::expire(&mut transaction)
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        let held = cluster_quick_connect::pending_for_ip(&mut transaction, remote_ip.as_deref())
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        let limit = i64::try_from(self.pending_per_ip).unwrap_or(i64::MAX);
+        if held >= limit {
+            cluster_quick_connect::drop_oldest_for_ip(
+                &mut transaction,
+                remote_ip.as_deref(),
+                held - limit + 1,
+            )
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        }
+        let taken: std::collections::HashSet<String> =
+            cluster_quick_connect::codes(&mut transaction)
+                .await
+                .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?
+                .into_iter()
+                .collect();
+        if taken.len() >= CODE_SPACE {
+            return Err(ServiceError::backend("every quick connect code is in use"));
+        }
+        let code = loop {
+            let drawn = Self::generate_code();
+            if !taken.contains(&drawn) {
+                break drawn;
+            }
+        };
+        let secret = Self::generate_secret();
+        let record = cluster_quick_connect::RequestRecord {
+            code: code.clone(),
+            secret: secret.clone(),
+            device_id: Some(device_id.clone()),
+            device_name: Some(device.clone()),
+            client: Some(client.clone()),
+            application_version: Some(version.clone()),
+            remote_ip,
+            ..cluster_quick_connect::RequestRecord::default()
+        };
+        cluster_quick_connect::insert(
+            &mut transaction,
+            &record,
+            REQUEST_TIMEOUT_MINUTES * 60 * 1000,
+        )
+        .await
+        .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        transaction
+            .commit()
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        Ok(QuickConnectResult {
+            authenticated: false,
+            secret: secret.into(),
+            code,
+            device_id,
+            device_name: device,
+            app_name: client,
+            app_version: version,
+            date_added: Utc::now(),
+        })
+    }
+
+    /// [`QuickConnect::check_request_status`] against the shared rows.
+    async fn check_request_status_rows(
+        &self,
+        db: &Database,
+        secret: &str,
+    ) -> Result<QuickConnectResult, ServiceError> {
+        let mut connection = db
+            .acquire()
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        cluster_quick_connect::expire(&mut connection)
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        let record = cluster_quick_connect::by_secret(&mut connection, secret)
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?
+            .ok_or_else(|| {
+                ServiceError::not_found("unable to find request with provided secret")
+            })?;
+        Ok(Self::result_from_record(&record))
+    }
+
+    /// [`QuickConnect::authorize_request`] against the shared rows.
+    async fn authorize_request_rows(
+        &self,
+        db: &Database,
+        user_id: Uuid,
+        code: &str,
+    ) -> Result<bool, ServiceError> {
+        let mut transaction = db
+            .begin()
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        cluster_quick_connect::expire(&mut transaction)
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        let record = cluster_quick_connect::by_code(&mut transaction, code)
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?
+            .ok_or_else(|| ServiceError::not_found("unable to find request"))?;
+        if record.authenticated != 0 {
+            return Err(ServiceError::invalid_input("request is already authorized"));
+        }
+        // The update is the guard: the winner of two concurrent authorizations
+        // is decided by the database, before any await on session creation.
+        let Some(claimed) = cluster_quick_connect::claim_authorization(&mut transaction, code)
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?
+        else {
+            return Err(ServiceError::invalid_input("request is already authorized"));
+        };
+        let result = match self
+            .session_manager
+            .authenticate_direct(&AuthenticationRequest {
+                user_id: Some(user_id),
+                device_id: claimed.device_id.clone(),
+                device_name: claimed.device_name.clone(),
+                app: claimed.client.clone(),
+                app_version: claimed.application_version.clone(),
+                ..AuthenticationRequest::default()
+            })
+            .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                // The claim must not outlive a failed authorization, or a
+                // transient error would burn the code for good.
+                cluster_quick_connect::revert_authorization(&mut transaction, code)
+                    .await
+                    .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+                transaction
+                    .commit()
+                    .await
+                    .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+                return Err(err);
+            }
+        };
+        let stored = serde_json::to_string(&result)
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        cluster_quick_connect::finish_authorization(
+            &mut transaction,
+            code,
+            &user_id.to_string(),
+            &stored,
+        )
+        .await
+        .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        transaction
+            .commit()
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        Ok(true)
+    }
+
+    /// [`QuickConnect::get_authorized_request`] against the shared rows: the
+    /// claim is the one-time use.
+    async fn get_authorized_request_rows(
+        &self,
+        db: &Database,
+        secret: &str,
+    ) -> Result<AuthenticationResultData, ServiceError> {
+        let mut transaction = db
+            .begin()
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        cluster_quick_connect::expire(&mut transaction)
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        let record = cluster_quick_connect::claim(&mut transaction, secret)
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?
+            .ok_or_else(|| ServiceError::not_found("unable to find request"))?;
+        transaction
+            .commit()
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        let stored = record
+            .result
+            .ok_or_else(|| ServiceError::not_found("unable to find request"))?;
+        serde_json::from_str(&stored)
+            .map_err(|err| ServiceError::backend(format!("quick connect result: {err}")))
+    }
 }
 
 #[async_trait]
@@ -254,9 +500,13 @@ impl QuickConnect for FerrofinQuickConnect {
             .ok_or_else(|| ServiceError::invalid_input("client version is required"))?;
 
         self.assert_active().await?;
-        self.expire_stale();
-
         let remote_ip = authorization_info.remote_endpoint.clone();
+        if let Some(db) = self.cluster_db() {
+            return self
+                .try_connect_rows(db, remote_ip, device_id, device, client, version)
+                .await;
+        }
+        self.expire_stale();
         let mut requests = self
             .current_requests
             .lock()
@@ -287,6 +537,9 @@ impl QuickConnect for FerrofinQuickConnect {
 
     async fn check_request_status(&self, secret: &str) -> Result<QuickConnectResult, ServiceError> {
         self.assert_active().await?;
+        if let Some(db) = self.cluster_db() {
+            return self.check_request_status_rows(db, secret).await;
+        }
         self.expire_stale();
 
         let requests = self
@@ -306,6 +559,9 @@ impl QuickConnect for FerrofinQuickConnect {
 
     async fn authorize_request(&self, user_id: Uuid, code: &str) -> Result<bool, ServiceError> {
         self.assert_active().await?;
+        if let Some(db) = self.cluster_db() {
+            return self.authorize_request_rows(db, user_id, code).await;
+        }
         self.expire_stale();
 
         // Snapshot the pending request AND claim it in the same critical
@@ -387,6 +643,9 @@ impl QuickConnect for FerrofinQuickConnect {
         secret: &str,
     ) -> Result<AuthenticationResultData, ServiceError> {
         self.assert_active().await?;
+        if let Some(db) = self.cluster_db() {
+            return self.get_authorized_request_rows(db, secret).await;
+        }
         self.expire_stale();
 
         let secrets = self
@@ -1025,5 +1284,231 @@ mod tests {
         }
         assert!(!is_pending(&mgr, &sent[0]).await);
         assert!(is_pending(&mgr, &sent[1]).await);
+    }
+
+    // ── HA-04: the pairing dance across pods ──────────────────────────────
+
+    /// The environment variable that turns this test binary into a pod.
+    const POD_MODE: &str = "FERROFIN_HA_POD";
+
+    /// The name the harness gives this test, for spawning a pod process.
+    fn test_name() -> String {
+        let module = module_path!();
+        format!(
+            "{}::ha_04_quick_connect_crosses_pods",
+            module.split_once("::").map_or(module, |(_, rest)| rest)
+        )
+    }
+
+    /// A manager over the shared rows.
+    fn cluster_manager(db: &ferrofin_db::Database) -> FerrofinQuickConnect {
+        FerrofinQuickConnect::new(
+            Arc::new(FixedConfig { enabled: true }),
+            Arc::new(FakeSessionManager::default()),
+        )
+        .with_cluster(db.clone())
+    }
+
+    /// Spawns this test binary as one pod process.
+    fn spawn_pod(
+        test: &crate::postgres_backend_tests::PostgresTest,
+        mode: &str,
+        extra: &[(&str, String)],
+    ) -> std::process::Child {
+        let mut command =
+            std::process::Command::new(std::env::current_exe().expect("the test binary"));
+        command
+            .arg("--exact")
+            .arg(test_name())
+            .arg("--nocapture")
+            .env(POD_MODE, mode)
+            .env("FERROFIN_HA_URL", &test.url)
+            .env("FERROFIN_HA_SCHEMA", &test.schema);
+        for (key, value) in extra {
+            command.env(key, value);
+        }
+        command.spawn().expect("spawn a pod process")
+    }
+
+    /// What a pod process does, then exits.
+    async fn run_pod(mode: &str) {
+        let url = std::env::var("FERROFIN_HA_URL").expect("pod url");
+        let schema = std::env::var("FERROFIN_HA_SCHEMA").expect("pod schema");
+        let db = ferrofin_db::Database::connect_postgres_in_schema(&url, &schema)
+            .await
+            .expect("pod database");
+        let pod = cluster_manager(&db);
+        match mode {
+            // A device on pod A starts pairing.
+            "initiate" => {
+                let result = pod
+                    .try_connect(&AuthorizationInfo {
+                        device_id: Some("ha-device".to_owned()),
+                        device: Some("HA pod".to_owned()),
+                        client: Some("Web".to_owned()),
+                        version: Some("1.0".to_owned()),
+                        remote_endpoint: Some("10.9.9.9".to_owned()),
+                        ..AuthorizationInfo::default()
+                    })
+                    .await
+                    .expect("initiate");
+                println!("CODE={} SECRET={}", result.code, result.secret.expose());
+            }
+            // A signed-in user on pod B authorizes the code.
+            "authorize" => {
+                let code = std::env::var("FERROFIN_HA_CODE").expect("pod code");
+                let user = std::env::var("FERROFIN_HA_USER").expect("pod user");
+                let user = Uuid::parse_str(&user).expect("user uuid");
+                pod.authorize_request(user, &code).await.expect("authorize");
+            }
+            // A device claims the secret; 0 when it got a result, 1 otherwise.
+            "claim" => {
+                let secret = std::env::var("FERROFIN_HA_SECRET").expect("pod secret");
+                match pod.get_authorized_request(&secret).await {
+                    Ok(result) => {
+                        println!(
+                            "TOKEN={} USER={}",
+                            result.access_token.expose(),
+                            result.session.user_id
+                        );
+                    }
+                    Err(_) => std::process::exit(1),
+                }
+            }
+            other => panic!("unknown pod mode {other}"),
+        }
+    }
+
+    /// `HA-04`: a request initiated on one pod is authorized on another, its
+    /// secret exchanges once, an expired one cannot, and the minted session is
+    /// the authorizing user's.
+    #[allow(clippy::too_many_lines)] // one linear scenario: initiate, authorize, claim twice, expire
+    #[tokio::test]
+    async fn ha_04_quick_connect_crosses_pods() {
+        use ferrofin_db::dialect::{Sql, now_ms};
+
+        if let Ok(mode) = std::env::var(POD_MODE) {
+            run_pod(&mode).await;
+            return;
+        }
+        let Some(test) = crate::postgres_backend_tests::PostgresTest::new().await else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        let db = &test.db;
+        let user = Uuid::new_v4();
+
+        // Pod A initiates; wait for the row it wrote.
+        assert!(
+            spawn_pod(&test, "initiate", &[])
+                .wait()
+                .expect("initiate pod")
+                .success()
+        );
+        let (code, secret) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                let mut connection = db.acquire().await.expect("acquire");
+                let rows = connection
+                    .fetch_all(&Sql::new(
+                        r#"SELECT "Code", "Secret" FROM "FerrofinQuickConnectRequests"
+                            WHERE "RemoteIp" = '10.9.9.9'"#,
+                    ))
+                    .await
+                    .expect("read the pod's request");
+                drop(connection);
+                if let Some(row) = rows.first() {
+                    return (
+                        row.text("Code").expect("code").to_owned(),
+                        row.text("Secret").expect("secret").to_owned(),
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the initiate pod wrote its request");
+
+        // Pod B authorizes it.
+        assert!(
+            spawn_pod(
+                &test,
+                "authorize",
+                &[
+                    ("FERROFIN_HA_CODE", code.clone()),
+                    ("FERROFIN_HA_USER", user.to_string()),
+                ],
+            )
+            .wait()
+            .expect("authorize pod")
+            .success()
+        );
+
+        // Pod A claims: the first exchange wins, the second gets nothing.
+        assert!(
+            spawn_pod(&test, "claim", &[("FERROFIN_HA_SECRET", secret.clone())])
+                .wait()
+                .expect("claim pod")
+                .success(),
+            "the first claim of the secret succeeds"
+        );
+        assert!(
+            !spawn_pod(&test, "claim", &[("FERROFIN_HA_SECRET", secret.clone())])
+                .wait()
+                .expect("claim pod")
+                .success(),
+            "the secret is one-time"
+        );
+
+        // The minted result belongs to the user who authorized it.
+        let mut connection = db.acquire().await.expect("acquire");
+        let mut read = Sql::new(
+            r#"SELECT "Result", "UserId" FROM "FerrofinQuickConnectRequests"
+                WHERE "Code" = ?"#,
+        );
+        read.bind(ferrofin_db::transfer::Value::Text(code.clone()));
+        let rows = connection.fetch_all(&read).await.expect("read the result");
+        let row = rows.first().expect("the row");
+        let stored: AuthenticationResultData =
+            serde_json::from_str(row.text("Result").expect("result")).expect("result json");
+        assert_eq!(stored.session.user_id, user, "scoped to the authorizer");
+        let expected_user = user.to_string();
+        assert_eq!(row.text("UserId"), Some(expected_user.as_str()));
+
+        // An authorized request past its expiry cannot be claimed, even though
+        // the secret was never used.
+        let pod = cluster_manager(db);
+        let fresh = pod
+            .try_connect(&AuthorizationInfo {
+                device_id: Some("ha-device-2".to_owned()),
+                device: Some("HA pod".to_owned()),
+                client: Some("Web".to_owned()),
+                version: Some("1.0".to_owned()),
+                remote_endpoint: Some("10.9.9.10".to_owned()),
+                ..AuthorizationInfo::default()
+            })
+            .await
+            .expect("initiate");
+        pod.authorize_request(user, &fresh.code)
+            .await
+            .expect("authorize");
+        let mut connection = db.acquire_writer().await.expect("acquire");
+        connection
+            .execute(&Sql::new(format!(
+                r#"UPDATE "FerrofinQuickConnectRequests"
+                      SET "ExpiresAtMs" = {} - 1 WHERE "Code" = '{}'"#,
+                now_ms(connection.dialect()),
+                fresh.code
+            )))
+            .await
+            .expect("expire");
+        drop(connection);
+        assert!(
+            pod.get_authorized_request(fresh.secret.expose())
+                .await
+                .is_err(),
+            "an expired authorized request cannot be claimed"
+        );
+
+        test.cleanup().await;
     }
 }
