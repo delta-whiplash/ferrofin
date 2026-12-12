@@ -2180,6 +2180,13 @@ pub async fn build_app_state(
     // full Library/Maintenance task set is registered below once its backing
     // managers exist, and the scheduler starts after registration.
     let task_manager = FerrofinTaskManager::new();
+    // On PostgreSQL one run of a task is exclusive across pods through its
+    // `task:<key>` lease (HA-05); SQLite stays single-process.
+    let task_manager = if db.is_sqlite() {
+        task_manager
+    } else {
+        task_manager.with_cluster(db.clone())
+    };
     task_manager.set_trigger_store(config.config_dir.join("task_triggers.json"));
     // A task with no override there takes an adopted Jellyfin's saved
     // `{ConfigurationDirectoryPath}/ScheduledTasks/{id}.js` (read only).

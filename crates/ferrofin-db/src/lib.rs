@@ -12,7 +12,10 @@
 pub mod art;
 pub mod backend;
 pub mod cluster;
+pub mod cluster_leases;
+pub mod cluster_livetv;
 pub mod cluster_quick_connect;
+pub mod cluster_scan_requests;
 pub mod cluster_sessions;
 pub mod cluster_syncplay;
 pub mod database;

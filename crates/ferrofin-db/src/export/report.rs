@@ -7,7 +7,7 @@
 
 /// What each Ferrofin table holds and where Jellyfin keeps the same, if
 /// anywhere, by name.
-const TABLE_NOTES: [(&str, &str); 30] = [
+const TABLE_NOTES: [(&str, &str); 34] = [
     (
         "FerrofinAdoption",
         "which Jellyfin release Ferrofin adopted the database from; nothing Jellyfin needs",
@@ -27,6 +27,10 @@ const TABLE_NOTES: [(&str, &str); 30] = [
     (
         "FerrofinInstances",
         "the Ferrofin pods currently in the cluster and their roles; Jellyfin runs a single server and has none",
+    ),
+    (
+        "FerrofinLeases",
+        "which Ferrofin pod runs a scheduled task or sweep, with a fencing token; Jellyfin runs a single server and needs none",
     ),
     (
         "FerrofinExternalIdentities",
@@ -105,6 +109,14 @@ const TABLE_NOTES: [(&str, &str); 30] = [
         "the pending and authorized Quick Connect pairing requests Ferrofin pods share (one-time exchange, database-clock expiry); Jellyfin keeps them in memory and runs a single server",
     ),
     (
+        "FerrofinRecordingOwners",
+        "which Ferrofin pod captures each Live TV recording, with its fence and expiry; Jellyfin keeps this in memory and runs a single server",
+    ),
+    (
+        "FerrofinScanRequests",
+        "the shared library-scan queue Ferrofin pods claim from; Jellyfin keeps it in memory and runs a single server",
+    ),
+    (
         "FerrofinSessions",
         "the live client sessions Ferrofin pods share (who is connected, what they play); Jellyfin keeps them in memory and runs a single server",
     ),
@@ -115,6 +127,10 @@ const TABLE_NOTES: [(&str, &str); 30] = [
     (
         "FerrofinSyncPlayMembers",
         "which session belongs to which shared SyncPlay group; Jellyfin keeps this in memory and runs a single server",
+    ),
+    (
+        "FerrofinTunerLeases",
+        "which Ferrofin recording holds each Live TV tuner; Jellyfin keeps this in memory and runs a single server",
     ),
     (
         "FerrofinUserDataRetentionKeys",

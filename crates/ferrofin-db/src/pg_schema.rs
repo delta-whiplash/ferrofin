@@ -150,10 +150,18 @@ fn normalize_default(raw: &str) -> String {
 /// `((x))` compare equal.
 #[must_use]
 pub fn normalize_definition(sql: &str) -> String {
-    sql.chars()
+    let normalized: String = sql
+        .chars()
         .filter(|c| !c.is_whitespace() && *c != '"' && *c != '(' && *c != ')')
         .flat_map(char::to_lowercase)
-        .collect()
+        .collect();
+    // PostgreSQL renders `x IN (a, b)` as `x = ANY (ARRAY[a, b])` (with type
+    // casts); SQLite keeps the `IN` form. Both mean the same predicate, so
+    // compare them in the `IN` form.
+    normalized
+        .replace("=anyarray[", "in")
+        .replace("::text", "")
+        .replace(['[', ']'], "")
 }
 
 /// Splits `(keys) [WHERE pred]` into the parenthesised key list and the rest.
