@@ -13,6 +13,7 @@ use ferrofin_db::Database;
 use ferrofin_db::cluster_livetv;
 use ferrofin_db::cluster_scan_requests::{self, ScanRequestRecord};
 use ferrofin_traits::error::ServiceError;
+use ferrofin_traits::stubs::RecordingOwnership;
 
 use crate::ha_leases::instance_id;
 
@@ -96,6 +97,59 @@ impl ClaimWorker {
         cluster_scan_requests::claim(&mut connection, &self.owner, ttl_ms)
             .await
             .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))
+    }
+
+    /// Claims one specific pending scan for this pod, bumping its fence and
+    /// attempt; `None` when another worker claimed it first. The runtime
+    /// enqueues the request it is about to run and claims that row
+    /// ([`claim_scan`](Self::claim_scan) takes the oldest pending one).
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn claim_scan_row(
+        &self,
+        id: i64,
+        ttl_ms: i64,
+    ) -> Result<Option<ScanRequestRecord>, ServiceError> {
+        let mut connection = self.connect().await?;
+        cluster_scan_requests::claim_by_id(&mut connection, id, &self.owner, ttl_ms)
+            .await
+            .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))
+    }
+
+    /// The active (pending or running) row for `request_key`, if any.
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn active_scan(
+        &self,
+        request_key: &str,
+    ) -> Result<Option<ScanRequestRecord>, ServiceError> {
+        let mut connection = self.connect().await?;
+        cluster_scan_requests::active(&mut connection, request_key)
+            .await
+            .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))
+    }
+
+    /// Pushes a claimed scan's expiry out; `false` means the claim was lost.
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn heartbeat_scan(
+        &self,
+        claim: &ScanRequestRecord,
+        ttl_ms: i64,
+    ) -> Result<bool, ServiceError> {
+        let mut connection = self.connect().await?;
+        cluster_scan_requests::heartbeat(
+            &mut connection,
+            claim.id,
+            &self.owner,
+            claim.fencing_token,
+            ttl_ms,
+        )
+        .await
+        .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))
     }
 
     /// Ends a claimed scan; `false` means the claim was lost and the outcome
@@ -185,6 +239,85 @@ impl ClaimWorker {
             .acquire()
             .await
             .map_err(|err| ServiceError::backend(format!("claim database: {err}")))
+    }
+}
+
+#[async_trait::async_trait]
+impl RecordingOwnership for ClaimWorker {
+    async fn claim_recording(
+        &self,
+        recording_id: &str,
+        channel_id: Option<&str>,
+        ttl_ms: i64,
+    ) -> Result<Option<i64>, ServiceError> {
+        Self::claim_recording(self, recording_id, channel_id, ttl_ms).await
+    }
+
+    async fn heartbeat_recording(
+        &self,
+        recording_id: &str,
+        token: i64,
+        state: &str,
+        ttl_ms: i64,
+    ) -> Result<bool, ServiceError> {
+        let mut connection = self.connect().await?;
+        cluster_livetv::heartbeat_recording(
+            &mut connection,
+            recording_id,
+            &self.owner,
+            token,
+            state,
+            ttl_ms,
+        )
+        .await
+        .map_err(|err| ServiceError::backend(format!("live tv ownership: {err}")))
+    }
+
+    async fn release_recording(
+        &self,
+        recording_id: &str,
+        token: i64,
+    ) -> Result<bool, ServiceError> {
+        let mut connection = self.connect().await?;
+        cluster_livetv::release_recording(&mut connection, recording_id, &self.owner, token)
+            .await
+            .map_err(|err| ServiceError::backend(format!("live tv ownership: {err}")))
+    }
+
+    async fn claim_tuner(
+        &self,
+        tuner_key: &str,
+        recording_id: &str,
+        ttl_ms: i64,
+    ) -> Result<Option<i64>, ServiceError> {
+        Self::claim_tuner(self, tuner_key, recording_id, ttl_ms).await
+    }
+
+    async fn heartbeat_tuner(
+        &self,
+        tuner_key: &str,
+        recording_id: &str,
+        token: i64,
+        ttl_ms: i64,
+    ) -> Result<bool, ServiceError> {
+        let mut connection = self.connect().await?;
+        cluster_livetv::heartbeat_tuner(
+            &mut connection,
+            tuner_key,
+            recording_id,
+            &self.owner,
+            token,
+            ttl_ms,
+        )
+        .await
+        .map_err(|err| ServiceError::backend(format!("live tv ownership: {err}")))
+    }
+
+    async fn release_tuner(&self, tuner_key: &str, token: i64) -> Result<bool, ServiceError> {
+        let mut connection = self.connect().await?;
+        cluster_livetv::release_tuner(&mut connection, tuner_key, &self.owner, token)
+            .await
+            .map_err(|err| ServiceError::backend(format!("live tv ownership: {err}")))
     }
 }
 
@@ -379,12 +512,11 @@ mod tests {
         );
 
         // The tuner is exclusive too, and one recording holds one tuner.
-        assert!(
-            a.claim_tuner("tuner-1", "recording-1", DEFAULT_TTL_MS)
-                .await
-                .expect("claim")
-                .is_some()
-        );
+        let first_tuner = a
+            .claim_tuner("tuner-1", "recording-1", DEFAULT_TTL_MS)
+            .await
+            .expect("claim")
+            .expect("pod A takes the tuner");
         assert!(
             b.claim_tuner("tuner-1", "recording-2", DEFAULT_TTL_MS)
                 .await
@@ -444,6 +576,20 @@ mod tests {
                 .expect("claim")
                 .is_some(),
             "the survivor takes the tuner"
+        );
+        let mut connection = db.acquire().await.expect("acquire");
+        assert!(
+            !cluster_livetv::heartbeat_tuner(
+                &mut connection,
+                "tuner-1",
+                "recording-1",
+                "ha-07-a",
+                first_tuner,
+                DEFAULT_TTL_MS,
+            )
+            .await
+            .expect("heartbeat"),
+            "the zombie cannot heartbeat its tuner"
         );
         test.cleanup().await;
     }

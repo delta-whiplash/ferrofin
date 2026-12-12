@@ -165,6 +165,37 @@ pub async fn claim(
     rows.first().map(ScanRequestRecord::from_row).transpose()
 }
 
+/// Claims one specific pending request for `owner` for `ttl_ms`, bumping its
+/// fence and attempt; `None` when another worker claimed it first (or it is no
+/// longer pending).
+///
+/// The runtime enqueues the request it is about to run and claims that row:
+/// [`claim`] takes the oldest pending one, which may be another pod's.
+///
+/// # Errors
+/// A database error.
+pub async fn claim_by_id(
+    exec: &mut impl DbExec,
+    id: i64,
+    owner: &str,
+    ttl_ms: i64,
+) -> Result<Option<ScanRequestRecord>, ExecError> {
+    let now = now_ms(exec.dialect());
+    let mut sql = Sql::new(format!(
+        r#"UPDATE "FerrofinScanRequests"
+              SET "Status" = 'running', "ClaimedBy" = ?, "ClaimedAtMs" = {now},
+                  "FencingToken" = "FencingToken" + 1, "Attempt" = "Attempt" + 1,
+                  "HeartbeatAtMs" = {now}, "ExpiresAtMs" = {now} + ?
+            WHERE "Id" = ? AND "Status" = 'pending'
+           RETURNING {COLUMNS}"#
+    ));
+    sql.bind(Value::Text(owner.to_owned()));
+    sql.bind(Value::Integer(ttl_ms));
+    sql.bind(Value::Integer(id));
+    let rows = exec.fetch_all(&sql).await?;
+    rows.first().map(ScanRequestRecord::from_row).transpose()
+}
+
 /// Pushes a running claim's expiry out; `false` means the claim was lost.
 ///
 /// # Errors

@@ -247,6 +247,33 @@ pub async fn claim_tuner(
     Ok(rows.first().and_then(|row| row.integer("FencingToken")))
 }
 
+/// Pushes a tuner lease's expiry out; `false` means it was lost.
+///
+/// # Errors
+/// A database error.
+pub async fn heartbeat_tuner(
+    exec: &mut impl DbExec,
+    tuner_key: &str,
+    recording_id: &str,
+    owner: &str,
+    token: i64,
+    ttl_ms: i64,
+) -> Result<bool, ExecError> {
+    let now = now_ms(exec.dialect());
+    let mut sql = Sql::new(format!(
+        r#"UPDATE "FerrofinTunerLeases"
+              SET "ExpiresAtMs" = {now} + ?
+            WHERE "TunerKey" = ? AND "RecordingId" = ? AND "OwnerInstanceId" = ?
+              AND "FencingToken" = ? AND "ExpiresAtMs" > {now}"#
+    ));
+    sql.bind(Value::Integer(ttl_ms));
+    sql.bind(Value::Text(tuner_key.to_owned()));
+    sql.bind(Value::Text(recording_id.to_owned()));
+    sql.bind(Value::Text(owner.to_owned()));
+    sql.bind(Value::Integer(token));
+    Ok(exec.execute(&sql).await? == 1)
+}
+
 /// Releases a tuner lease if `(owner, token)` still holds it.
 ///
 /// # Errors
