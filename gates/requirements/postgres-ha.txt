@@ -24,10 +24,10 @@ HA-06 proof
 HA-07 proof
 HA-08 todo
 HA-09 todo
-HA-10 todo
+HA-10 proof
 HA-11 todo
 HA-12 todo
-HA-13 todo
+HA-13 proof
 HA-14 proof
 HA-15 proof
 HA-16 todo

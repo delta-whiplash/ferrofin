@@ -122,6 +122,11 @@ impl HeldLease {
         }
     }
 
+    /// Starts renewing in the background; a failed renew marks the lease lost.
+    pub fn start_renewal(&mut self) {
+        self.start_renewal_with(|| {});
+    }
+
     /// The fencing token this holder was given.
     #[must_use]
     pub fn token(&self) -> i64 {
@@ -151,8 +156,10 @@ impl HeldLease {
             .map_err(|err| ServiceError::backend(format!("lease {}: {err}", self.name)))
     }
 
-    /// Starts renewing in the background; a failed renew marks the lease lost.
-    pub fn start_renewal(&mut self) {
+    /// Starts renewing in the background; a failed renew marks the lease lost
+    /// and runs `on_lost` (a long run cancels its work there, at the next
+    /// cancellation check).
+    pub fn start_renewal_with(&mut self, on_lost: impl FnOnce() + Send + 'static) {
         if self.renewal.is_some() {
             return;
         }
@@ -182,6 +189,7 @@ impl HeldLease {
                     Ok(false) => {
                         tracing::warn!(lease = %name, token, "lease lost; stopping its work");
                         lost.store(true, Ordering::Release);
+                        on_lost();
                         return;
                     }
                     Err(err) => {

@@ -601,6 +601,27 @@ CREATE TABLE "FerrofinSyncPlayMembers" (
     PRIMARY KEY ("GroupId", "SessionId")
 );
 
+CREATE TABLE "FerrofinTranscodeJobs" (
+    "ArgsHash" text,
+    "CompletedSegment" bigint NOT NULL DEFAULT -1,
+    "DeviceId" text,
+    "Error" text,
+    "FencingToken" bigint NOT NULL DEFAULT 0,
+    "HeartbeatAtMs" bigint NOT NULL,
+    "LastSegmentAtMs" bigint,
+    "LeaseExpiresAtMs" bigint NOT NULL,
+    "OutputId" text NOT NULL,
+    "OwnerInstanceId" text,
+    "PlaySessionId" text,
+    "PlaylistPath" text NOT NULL,
+    "StagingDir" text NOT NULL,
+    "StartedAtMs" bigint NOT NULL,
+    "State" text NOT NULL,
+    "SupersededBy" text,
+    "UserId" text,
+    PRIMARY KEY ("OutputId")
+);
+
 CREATE TABLE "FerrofinTunerLeases" (
     "ExpiresAtMs" bigint NOT NULL,
     "FencingToken" bigint NOT NULL DEFAULT 0,
@@ -1014,6 +1035,12 @@ CREATE UNIQUE INDEX "FerrofinIX_Sessions_SessionKey" ON "FerrofinSessions" ("Ses
 CREATE INDEX "FerrofinIX_Sessions_UserId" ON "FerrofinSessions" ("UserId");
 
 CREATE UNIQUE INDEX "FerrofinIX_SyncPlayMembers_SessionId" ON "FerrofinSyncPlayMembers" ("SessionId");
+
+CREATE INDEX "FerrofinIX_TranscodeJobs_LeaseExpiresAt" ON "FerrofinTranscodeJobs" ("LeaseExpiresAtMs");
+
+CREATE INDEX "FerrofinIX_TranscodeJobs_Owner" ON "FerrofinTranscodeJobs" ("OwnerInstanceId");
+
+CREATE INDEX "FerrofinIX_TranscodeJobs_PlaySession" ON "FerrofinTranscodeJobs" ("PlaySessionId");
 
 CREATE INDEX "FerrofinIX_TunerLeases_ExpiresAt" ON "FerrofinTunerLeases" ("ExpiresAtMs");
 

@@ -142,7 +142,12 @@ fn normalize_default(raw: &str) -> String {
         Some(at) => &raw[..at],
         None => raw,
     };
-    raw.trim_matches(|c| c == '(' || c == ')').trim().to_owned()
+    let raw = raw.trim_matches(|c| c == '(' || c == ')').trim();
+    // PostgreSQL quotes a negative numeric literal ('-1' vs SQLite's -1).
+    match raw.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
+        Some(inner) if inner.parse::<i64>().is_ok() => inner.to_owned(),
+        _ => raw.to_owned(),
+    }
 }
 
 /// Normalises a definition for comparison: lowercase, no whitespace, no

@@ -1262,7 +1262,9 @@ impl FerrofinTaskManager {
                         .await
                         {
                             Ok(Some(mut lease)) => {
-                                lease.start_renewal();
+                                // A lost lease cancels the run at its next check.
+                                let cancel = progress.cancel_token().clone();
+                                lease.start_renewal_with(move || cancel.cancel());
                                 Some(lease)
                             }
                             Ok(None) => {

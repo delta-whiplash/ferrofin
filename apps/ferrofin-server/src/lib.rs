@@ -255,6 +255,7 @@ async fn announce_shutdown(
     lifecycle: Arc<state::FerrofinLifecycleController>,
     signals: Signals,
     discovery: Option<tokio::task::AbortHandle>,
+    close_sockets: bool,
 ) {
     use ferrofin_model::session::SessionMessageType;
     let reason = shutdown_signal(shutdown_rx, &signals).await;
@@ -272,7 +273,9 @@ async fn announce_shutdown(
         SessionMessageType::ServerShuttingDown
     };
     let _ = sessions.send_message_to_all_sessions(message, "").await;
-    ferrofin_api::handlers::websocket::close_all_sockets();
+    if close_sockets {
+        ferrofin_api::handlers::websocket::close_all_sockets();
+    }
 }
 
 /// Whether the stop that drained this lifetime restarts the host: an API
@@ -813,6 +816,9 @@ async fn serve_once(
     // beside it, gone now that this one takes over; this lifetime's stay
     // until the next.
     ferrofin_core::named_configuration_files::remove_links(&config.config_dir, &named_links);
+    // The listeners are about to answer the lifetime's router: the role is
+    // Serving from here (readiness refuses anything else, HA-10).
+    wired.lifecycle.set_serving();
     serving.serve(https_listeners, &app);
     // `ready` is this lifetime's own, so this is its only `set`.
     let _ = ready.set(app);
@@ -824,6 +830,10 @@ async fn serve_once(
         "ferrofin-server ready"
     );
 
+    // On PostgreSQL (HA) the sockets stay open for the whole drain, so SyncPlay
+    // and remote control keep working; they are closed only after it (design
+    // section 7.5, step 6). On SQLite the drain keeps its old behaviour.
+    let ha_mode = !db.is_sqlite();
     let serve_result = serving
         .drain(
             announce_shutdown(
@@ -832,10 +842,14 @@ async fn serve_once(
                 Arc::clone(&wired.lifecycle),
                 signals.clone(),
                 discovery_abort,
+                !ha_mode,
             ),
             config.shutdown_timeout_secs,
         )
         .await;
+    if ha_mode {
+        ferrofin_api::handlers::websocket::close_all_sockets();
+    }
 
     // Tear the host down (Jellyfin: `using CoreAppHost` per iteration): stop
     // every background task, then close the pools so nothing from this lifetime

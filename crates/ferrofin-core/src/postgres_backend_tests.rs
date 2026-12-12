@@ -4883,3 +4883,132 @@ async fn quick_connect_rows_claim_once_on_both_backends() {
     exercise(&test.db).await;
     test.cleanup().await;
 }
+
+/// The transcode-ownership rows: one owner, fenced heartbeat and handoff,
+/// takeover after expiry, and a stale owner refused.
+#[allow(clippy::too_many_lines)] // one linear scenario: claim, fence, handoff, takeover
+#[tokio::test]
+async fn transcode_jobs_fence_and_handoff_on_both_backends() {
+    #[allow(clippy::too_many_lines)] // the scenario above, once per backend
+    async fn exercise(db: &Database) {
+        use ferrofin_db::cluster_transcodes::{self, TranscodeJob};
+
+        let mut connection = db.acquire_writer().await.expect("writer");
+        connection
+            .execute(&Sql::new(r#"DELETE FROM "FerrofinTranscodeJobs""#))
+            .await
+            .expect("clear");
+        let job = TranscodeJob {
+            output_id: "out-1".to_owned(),
+            play_session_id: Some("play-1".to_owned()),
+            staging_dir: "/staging/a".to_owned(),
+            playlist_path: "/hls/a.m3u8".to_owned(),
+            ..TranscodeJob::default()
+        };
+        let claimed = TranscodeJob {
+            owner_instance_id: Some("pod-a".to_owned()),
+            ..job.clone()
+        };
+        let first = cluster_transcodes::acquire(&mut connection, &claimed, 60_000)
+            .await
+            .expect("acquire")
+            .expect("pod A wins");
+        assert_eq!(first, 1);
+        assert!(
+            cluster_transcodes::acquire(
+                &mut connection,
+                &TranscodeJob {
+                    owner_instance_id: Some("pod-b".to_owned()),
+                    ..job.clone()
+                },
+                60_000
+            )
+            .await
+            .expect("acquire")
+            .is_none(),
+            "a live owner keeps the job"
+        );
+
+        // The segment marker is a fenced write: the owner's lands, another's does not.
+        assert!(
+            cluster_transcodes::heartbeat(
+                &mut connection,
+                "out-1",
+                "pod-a",
+                first,
+                Some(3),
+                60_000
+            )
+            .await
+            .expect("heartbeat")
+        );
+        assert!(
+            !cluster_transcodes::heartbeat(
+                &mut connection,
+                "out-1",
+                "pod-b",
+                first,
+                Some(4),
+                60_000
+            )
+            .await
+            .expect("wrong owner")
+        );
+
+        // Handoff commits the cursor before the lease is released.
+        assert!(
+            cluster_transcodes::handoff(&mut connection, "out-1", "pod-a", first, 3, 60_000)
+                .await
+                .expect("handoff")
+        );
+        let row = cluster_transcodes::by_id(&mut connection, "out-1")
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(row.state, "handoff");
+        assert_eq!(row.completed_segment, 3);
+        assert!(
+            cluster_transcodes::release(&mut connection, "out-1", "pod-a", first)
+                .await
+                .expect("release")
+        );
+
+        // The successor takes over with a higher fence and keeps the cursor.
+        let second = cluster_transcodes::acquire(
+            &mut connection,
+            &TranscodeJob {
+                owner_instance_id: Some("pod-b".to_owned()),
+                ..job.clone()
+            },
+            60_000,
+        )
+        .await
+        .expect("acquire")
+        .expect("pod B resumes");
+        assert!(second > first, "the fence grew");
+        assert!(
+            !cluster_transcodes::heartbeat(&mut connection, "out-1", "pod-a", first, None, 60_000)
+                .await
+                .expect("stale")
+        );
+        let row = cluster_transcodes::by_id(&mut connection, "out-1")
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(
+            row.completed_segment, 3,
+            "the successor resumes at the cursor"
+        );
+    }
+
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    exercise(&sqlite).await;
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    exercise(&test.db).await;
+    test.cleanup().await;
+}
