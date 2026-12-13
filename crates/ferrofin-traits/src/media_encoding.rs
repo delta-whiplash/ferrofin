@@ -736,6 +736,15 @@ pub trait TranscodeOwnership: Send + Sync {
         process_id: i64,
     ) -> Result<bool, ServiceError>;
 
+    /// Gives `output_id`'s row back without ending the output: the owner is
+    /// cleared, the lease zeroed and the next request acquires at once. Used
+    /// when a start cannot proceed under the fence it got. `false` means the
+    /// fence was lost.
+    ///
+    /// # Errors
+    /// A database error.
+    async fn abandon(&self, output_id: &str, token: i64) -> Result<bool, ServiceError>;
+
     /// Ends `output_id`'s generation (`failed` selects the state) and releases
     /// the lease, keeping the row's cursor for a successor. `false` means the
     /// fence was lost.

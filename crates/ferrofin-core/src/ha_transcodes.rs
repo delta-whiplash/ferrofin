@@ -100,46 +100,105 @@ fn generation_fence(row: &TranscodeJob) -> Option<i64> {
     TranscodeGeneration::fence_from_name(name)
 }
 
-/// Removes orphaned generation staging under `root`.
+/// What one fence-aware cleanup pass did (DT-08).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SweepSummary {
+    /// Old generation directories removed from live outputs.
+    pub generations_pruned: usize,
+    /// Output trees removed whole (terminal rows past retention, or no row).
+    pub outputs_reaped: usize,
+    /// Generation directories inside those trees.
+    pub generations_reaped: usize,
+    /// Terminal rows deleted after their tree went.
+    pub rows_deleted: u64,
+    /// Stale `.tmp` files removed.
+    pub temp_files_removed: usize,
+}
+
+/// Takes the `sweep:transcodes` lease and runs the fence-aware transcode
+/// cleanup (DT-08, design section 8.5): `None` when another pod holds the
+/// sweep. The lease is the HA design's cross-pod lock, so two pods never reap
+/// the same generation.
 ///
-/// A row's current generation is never removed, nor is anything at or above its
-/// fence: only a terminal row past [`GENERATION_RETENTION_MS`] loses its whole
-/// output directory, and a live row only its older generations. An output
-/// directory no row names is removed once it has not changed for the retention.
-/// With the database unreachable nothing is removed. Returns how many
-/// directories went.
-pub async fn reap_generations(db: &Database, root: &Path, retention_ms: i64) -> usize {
-    let Ok(mut connection) = db.acquire_writer().await else {
-        return 0;
+/// # Errors
+/// A database error: with the database unreachable nothing is deleted.
+pub async fn sweep_transcodes(
+    db: &Database,
+    root: &Path,
+    retention_ms: i64,
+) -> Result<Option<SweepSummary>, ServiceError> {
+    let Some(_lease) = crate::ha_leases::HeldLease::acquire(
+        db,
+        "sweep:transcodes",
+        &crate::ha_leases::instance_id(),
+    )
+    .await?
+    else {
+        return Ok(None);
     };
-    let now = match connection
+    sweep_generations(db, root, retention_ms).await.map(Some)
+}
+
+/// The cleanup itself, for a caller that already holds `sweep:transcodes`.
+///
+/// Fence-aware, as the design requires: a row's current generation is never
+/// removed, nor is anything at or above its fence. A live row only loses its
+/// older generations (their published segments are in the served directory,
+/// which the transcode-file retention owns, so no client loses a segment it
+/// can still be served); a terminal row past `retention_ms` loses its whole
+/// output directory and then its row; `.tmp` files older than the job lease
+/// are swept in every generation. An output directory no row names is removed
+/// once it has not changed for the retention. Returns what went.
+///
+/// # Errors
+/// A database error: with the database unreachable nothing is deleted.
+pub async fn sweep_generations(
+    db: &Database,
+    root: &Path,
+    retention_ms: i64,
+) -> Result<SweepSummary, ServiceError> {
+    let mut connection = db
+        .acquire_writer()
+        .await
+        .map_err(|err| ServiceError::backend(format!("transcode sweep: {err}")))?;
+    let now = connection
         .fetch_all(&ferrofin_db::dialect::Sql::new(format!(
             r#"SELECT {} AS "Now""#,
             ferrofin_db::dialect::now_ms(connection.dialect())
         )))
         .await
-    {
-        Ok(rows) => rows.first().and_then(|row| row.integer("Now")).unwrap_or(0),
-        Err(_) => return 0,
-    };
-    let Ok(rows) = cluster_transcodes::all(&mut connection).await else {
-        return 0;
-    };
-    let mut removed = 0;
+        .map_err(|err| ServiceError::backend(format!("transcode sweep: {err}")))?
+        .first()
+        .and_then(|row| row.integer("Now"))
+        .unwrap_or(0);
+    let rows = cluster_transcodes::all(&mut connection)
+        .await
+        .map_err(|err| ServiceError::backend(format!("transcode sweep: {err}")))?;
+
+    let mut summary = SweepSummary::default();
     let mut named = std::collections::HashSet::new();
     for row in &rows {
         named.insert(row.output_id.clone());
-        let Some(fence) = generation_fence(row) else {
-            continue;
-        };
         let terminal = matches!(row.state.as_str(), "finished" | "failed")
             && row.owner_instance_id.is_none()
             && row.lease_expires_at_ms <= now;
         if terminal && now.saturating_sub(row.heartbeat_at_ms) > retention_ms {
-            removed += remove_output(root, &row.output_id);
-        } else {
-            removed += prune_generations(root, &row.output_id, fence);
+            if let Some(generations) = remove_output(root, &row.output_id) {
+                summary.outputs_reaped += 1;
+                summary.generations_reaped += generations;
+                if cluster_transcodes::delete_terminal(&mut connection, &row.output_id)
+                    .await
+                    .map_err(|err| ServiceError::backend(format!("transcode sweep: {err}")))?
+                {
+                    summary.rows_deleted += 1;
+                }
+            }
+            continue;
         }
+        let keep = generation_fence(row).unwrap_or(0);
+        summary.generations_pruned += prune_generations(root, &row.output_id, keep);
+        summary.temp_files_removed +=
+            remove_stale_temp_files(&root.join(&row.output_id), now, TRANSCODE_TEMP_RETENTION_MS);
     }
     // Directories no row names any more (a row deleted by a rollback or a
     // version that did not know them): age alone decides.
@@ -164,17 +223,74 @@ pub async fn reap_generations(db: &Database, root: &Path, retention_ms: i64) -> 
                 .metadata()
                 .and_then(|metadata| metadata.modified())
                 .is_ok_and(|modified| modified < cutoff);
-            if untouched {
-                removed += remove_output(root, name);
+            if untouched && let Some(generations) = remove_output(root, name) {
+                summary.outputs_reaped += 1;
+                summary.generations_reaped += generations;
             }
+        }
+    }
+    Ok(summary)
+}
+
+/// How long a `.tmp` file may sit in a generation before the sweep removes it:
+/// a live ffmpeg renames its temp file within a segment's encode, so one this
+/// old belongs to a dead generation (the lease TTL plus a segment's slack).
+pub const TRANSCODE_TEMP_RETENTION_MS: i64 = 60_000;
+
+/// Removes `.tmp` files under `dir` (one generation level deep) last modified
+/// more than `age_ms` before `now_ms` (the database clock). Returns how many.
+fn remove_stale_temp_files(dir: &Path, now_ms: i64, age_ms: i64) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let cutoff = std::time::SystemTime::UNIX_EPOCH
+        + std::time::Duration::from_millis(
+            u64::try_from(now_ms.saturating_sub(age_ms)).unwrap_or(0),
+        );
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            removed += remove_stale_temp_files_in(&path, cutoff);
+        } else if kind.is_file() && is_stale_temp(&path, cutoff) {
+            removed += 1;
         }
     }
     removed
 }
 
-/// Removes one output's whole generation tree, returning how many directories
-/// went (0 when it is already gone or cannot be removed).
-fn remove_output(root: &Path, output_id: &str) -> usize {
+/// [`remove_stale_temp_files`] for one directory, without descending again.
+fn remove_stale_temp_files_in(dir: &Path, cutoff: std::time::SystemTime) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_file())
+                && is_stale_temp(&entry.path(), cutoff)
+        })
+        .filter(|entry| std::fs::remove_file(entry.path()).is_ok())
+        .count()
+}
+
+/// Whether `path` is a `.tmp` file last modified before `cutoff`.
+fn is_stale_temp(path: &Path, cutoff: std::time::SystemTime) -> bool {
+    path.extension().is_some_and(|ext| ext == "tmp")
+        && path
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| modified < cutoff)
+}
+
+/// Removes one output's whole generation tree, returning how many generation
+/// directories went, or `None` when it could not be removed (the row must then
+/// stay, so the next sweep retries). A directory that is already gone is
+/// `Some(0)`.
+fn remove_output(root: &Path, output_id: &str) -> Option<usize> {
     let dir = root.join(output_id);
     let gens = std::fs::read_dir(&dir).map_or(0, |entries| {
         entries
@@ -183,11 +299,11 @@ fn remove_output(root: &Path, output_id: &str) -> usize {
             .count()
     });
     match std::fs::remove_dir_all(&dir) {
-        Ok(()) => gens,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Ok(()) => Some(gens),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(0),
         Err(error) => {
             tracing::warn!(path = %dir.display(), %error, "could not reap an expired transcode generation");
-            0
+            None
         }
     }
 }
@@ -340,6 +456,13 @@ impl TranscodeOwnership for TranscodeJobOwnership {
         .map_err(|err| ServiceError::backend(format!("transcode started: {err}")))
     }
 
+    async fn abandon(&self, output_id: &str, token: i64) -> Result<bool, ServiceError> {
+        let mut connection = self.connect().await?;
+        cluster_transcodes::abandon(&mut connection, output_id, &self.owner, token)
+            .await
+            .map_err(|err| ServiceError::backend(format!("transcode abandon: {err}")))
+    }
+
     async fn finish(
         &self,
         output_id: &str,
@@ -455,6 +578,10 @@ mod tests {
             .expect("claim")
             .expect("B takes the released row");
         assert!(second.fence > first.fence, "the fence only grows");
+        assert_eq!(
+            second.run_start_segment, 5,
+            "a takeover resumes at the committed segment + 1 (D4)"
+        );
         assert_ne!(second.staging_dir, first.staging_dir);
         assert!(
             !std::path::Path::new(&first.staging_dir).exists(),
@@ -479,6 +606,65 @@ mod tests {
             .expect("row");
         assert_eq!(row.owner_instance_id.as_deref(), Some("pod-b"));
         assert_eq!(row.completed_segment, 4, "the cursor survives the handover");
+        assert_eq!(row.attempt, 1, "one takeover was counted");
+    }
+
+    /// A drained row is acquired at once, and its successor starts at the
+    /// handoff boundary + 1, not at the cursor it inherited.
+    async fn exercise_handoff_resume(db: Database) {
+        let share = tempfile::tempdir().expect("temp dir");
+        let root = share.path().to_string_lossy().into_owned();
+        let a = TranscodeJobOwnership::with_owner(db.clone(), "pod-a");
+        let b = TranscodeJobOwnership::with_owner(db.clone(), "pod-b");
+        let first = a
+            .claim(&job("out-h", &root), 60_000)
+            .await
+            .expect("claim")
+            .expect("A owns it");
+        assert!(
+            a.heartbeat("out-h", first.fence, Some(7), 60_000)
+                .await
+                .expect("heartbeat")
+        );
+        let mut connection = db.acquire_writer().await.expect("writer");
+        assert!(
+            cluster_transcodes::handoff(&mut connection, "out-h", "pod-a", first.fence, 7, 60_000)
+                .await
+                .expect("handoff")
+        );
+        assert!(
+            cluster_transcodes::release(&mut connection, "out-h", "pod-a", first.fence)
+                .await
+                .expect("release")
+        );
+        drop(connection);
+
+        let second = b
+            .claim(&job("out-h", &root), 60_000)
+            .await
+            .expect("claim")
+            .expect("a drained row is acquired at once");
+        assert_eq!(second.completed_segment, 7);
+        assert_eq!(
+            second.run_start_segment, 8,
+            "the successor starts at HandoffSegment + 1"
+        );
+        assert!(second.fence > first.fence);
+    }
+
+    #[tokio::test]
+    async fn handoff_resumes_at_the_boundary() {
+        exercise_handoff_resume(test_db().await).await;
+    }
+
+    #[tokio::test]
+    async fn handoff_resumes_at_the_boundary_on_postgres() {
+        let Some(test) = crate::postgres_backend_tests::PostgresTest::new().await else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        exercise_handoff_resume(test.db.clone()).await;
+        test.cleanup().await;
     }
 
     #[tokio::test]
@@ -519,7 +705,7 @@ mod tests {
 
     /// The retention sweep reaps a terminal row's staging and prunes only the
     /// older generations of a live one, reading the fence from the rows.
-    async fn exercise_reap(db: Database) {
+    async fn exercise_sweep(db: Database) {
         use ferrofin_db::dialect::Sql;
         use ferrofin_db::transfer::Value;
 
@@ -547,6 +733,18 @@ mod tests {
         std::fs::create_dir_all(&live.staging_dir).expect("staging");
         let stale = root.join("out-live").join("gen-0000000000");
         std::fs::create_dir_all(&stale).expect("stale generation");
+        // A `.tmp` a dead ffmpeg left (old) beside one a live one is writing
+        // (fresh): only the old one goes.
+        let stale_tmp = std::path::Path::new(&live.staging_dir).join("seg9.ts.tmp");
+        std::fs::write(&stale_tmp, b"half").expect("stale tmp");
+        std::fs::File::options()
+            .write(true)
+            .open(&stale_tmp)
+            .expect("open")
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .expect("age it");
+        let live_tmp = std::path::Path::new(&live.staging_dir).join("seg10.ts.tmp");
+        std::fs::write(&live_tmp, b"half").expect("fresh tmp");
 
         let mut connection = db.acquire_writer().await.expect("writer");
         let mut backdate = Sql::new(
@@ -556,8 +754,13 @@ mod tests {
         connection.execute(&backdate).await.expect("backdate");
         drop(connection);
 
-        let removed = super::reap_generations(&db, root, super::GENERATION_RETENTION_MS).await;
-        assert_eq!(removed, 2, "one terminal generation and one stale one");
+        let swept = super::sweep_generations(&db, root, super::GENERATION_RETENTION_MS)
+            .await
+            .expect("sweep");
+        assert_eq!(swept.outputs_reaped, 1, "the terminal output");
+        assert_eq!(swept.rows_deleted, 1, "its row goes after its tree");
+        assert_eq!(swept.generations_pruned, 1, "the live output's old one");
+        assert_eq!(swept.temp_files_removed, 1, "only the dead ffmpeg's .tmp");
         assert!(
             !root.join("out-done").exists(),
             "a terminal row past retention is reaped"
@@ -567,20 +770,30 @@ mod tests {
             "the live owner's staging is untouched"
         );
         assert!(!stale.exists(), "its older generation is pruned");
+        assert!(!stale_tmp.exists(), "the stale .tmp is removed");
+        assert!(live_tmp.exists(), "the live .tmp is not");
+        let mut connection = db.acquire_writer().await.expect("writer");
+        assert!(
+            cluster_transcodes::by_id(&mut connection, "out-done")
+                .await
+                .expect("read")
+                .is_none(),
+            "the terminal row is deleted"
+        );
     }
 
     #[tokio::test]
-    async fn reap_removes_terminal_staging_and_keeps_the_live_generation() {
-        exercise_reap(test_db().await).await;
+    async fn sweep_removes_terminal_staging_and_keeps_the_live_generation() {
+        exercise_sweep(test_db().await).await;
     }
 
     #[tokio::test]
-    async fn reap_removes_terminal_staging_and_keeps_the_live_generation_on_postgres() {
+    async fn sweep_removes_terminal_staging_and_keeps_the_live_generation_on_postgres() {
         let Some(test) = crate::postgres_backend_tests::PostgresTest::new().await else {
             eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
             return;
         };
-        exercise_reap(test.db.clone()).await;
+        exercise_sweep(test.db.clone()).await;
         test.cleanup().await;
     }
 }

@@ -519,6 +519,22 @@ pub async fn reap_expired(exec: &mut impl DbExec) -> Result<u64, ExecError> {
     .await
 }
 
+/// Deletes a terminal row whose staging is gone. Only the retention sweep
+/// calls it, after removing the output's directory: a row whose files could
+/// not be removed stays so the next sweep retries. Returns whether it went.
+///
+/// # Errors
+/// A database error.
+pub async fn delete_terminal(exec: &mut impl DbExec, output_id: &str) -> Result<bool, ExecError> {
+    let mut sql = Sql::new(
+        r#"DELETE FROM "FerrofinTranscodeJobs"
+            WHERE "OutputId" = ? AND "State" IN ('finished', 'failed')
+              AND "OwnerInstanceId" IS NULL"#,
+    );
+    sql.bind(Value::Text(output_id.to_owned()));
+    Ok(exec.execute(&sql).await? == 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{RetryDecision, TranscodeJob, retry_decision};

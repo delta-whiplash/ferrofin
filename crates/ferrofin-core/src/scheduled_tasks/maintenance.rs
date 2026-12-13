@@ -404,10 +404,10 @@ impl ScheduledTask for DeleteLogFileTask {
 /// "Clean Transcode Directory" — deletes transcode files more than one day
 /// old. Port of `DeleteTranscodeFileTask`.
 ///
-/// With a database it also reaps the generation staging directories the
-/// ownership table no longer needs ([`crate::ha_transcodes::reap_generations`]):
-/// the daily sweep is where orphaned per-generation directories would otherwise
-/// accumulate forever.
+/// With a database it also runs the fence-aware generation sweep the
+/// ownership table needs ([`crate::ha_transcodes::sweep_transcodes`], under the
+/// `sweep:transcodes` lease): the daily pass is where orphaned per-generation
+/// directories would otherwise accumulate forever.
 pub struct DeleteTranscodeFileTask {
     paths: Arc<dyn ServerApplicationPaths>,
     sessions: Arc<dyn SessionManager>,
@@ -482,14 +482,26 @@ impl ScheduledTask for DeleteTranscodeFileTask {
         .await?;
         tracing::info!(deleted, "cleaned transcode directory");
         if let Some(db) = &self.db {
-            let reaped = crate::ha_transcodes::reap_generations(
+            match crate::ha_transcodes::sweep_transcodes(
                 db,
                 &dir,
                 crate::ha_transcodes::GENERATION_RETENTION_MS,
             )
-            .await;
-            if reaped > 0 {
-                tracing::info!(reaped, "removed expired transcode generation staging");
+            .await
+            {
+                Ok(Some(swept)) if swept != crate::ha_transcodes::SweepSummary::default() => {
+                    tracing::info!(
+                        pruned = swept.generations_pruned,
+                        reaped = swept.outputs_reaped,
+                        rows = swept.rows_deleted,
+                        temp_files = swept.temp_files_removed,
+                        "swept transcode generations"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "transcode generation sweep failed; retrying on the next run");
+                }
             }
         }
         Ok(())

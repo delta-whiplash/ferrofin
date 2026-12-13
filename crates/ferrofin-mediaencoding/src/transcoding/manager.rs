@@ -1544,6 +1544,40 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                 }
             }
         }
+        // A takeover resumes at the row's `RunStartSegment`. If this start was
+        // planned below it (the client resumed from an earlier offset, or
+        // another pod took the output over between the plan and this claim),
+        // starting would rewrite segment numbers a previous generation already
+        // published (D4). Give the row back and let the retry re-plan at the
+        // new floor: the read path serves the old segments from the share.
+        if let Some(claimed) = &generation {
+            let planned = hls_start_number(&arguments);
+            if state.transcoding_type == TranscodingJobType::Hls
+                && claimed.run_start_segment > i64::from(planned)
+            {
+                self.ownership_jobs
+                    .lock()
+                    .expect("ownership lock poisoned")
+                    .remove(&ownership_key(&handle.path));
+                if let Some(ownership) = ownership.as_ref()
+                    && let Some(output_id) = output_id.as_deref()
+                {
+                    let abandoned = ownership.abandon(output_id, claimed.fence).await;
+                    if !matches!(abandoned, Ok(true)) {
+                        tracing::warn!(
+                            output_id,
+                            fence = claimed.fence,
+                            "could not give the row back after a start below its resume point; its lease expiry recovers it"
+                        );
+                    }
+                }
+                return Err(StartFfmpegError::Failed(format!(
+                    "transcode generation resumed at segment {} but this start was planned at \
+                     {planned}; retrying from the committed segment",
+                    claimed.run_start_segment
+                )));
+            }
+        }
         if attach {
             // Another pod owns this output and is writing it into the shared
             // transcode directory: wait for its first output and serve it,
@@ -3970,6 +4004,15 @@ mod start_ffmpeg_tests {
                 .unwrap()
                 .push((output_id.to_owned(), token, process_id));
             Ok(!self.lose_fence.load(std::sync::atomic::Ordering::SeqCst))
+        }
+
+        async fn abandon(
+            &self,
+            output_id: &str,
+            _token: i64,
+        ) -> Result<bool, ferrofin_traits::error::ServiceError> {
+            self.rows.lock().unwrap().remove(output_id);
+            Ok(true)
         }
 
         async fn finish(
