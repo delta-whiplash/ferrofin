@@ -141,6 +141,10 @@ impl TranscodeChild for TokioTranscodeChild {
         self.exit_code.try_lock().ok().and_then(|c| *c)
     }
 
+    fn pid(&self) -> Option<u32> {
+        self.child.try_lock().ok().and_then(|child| child.id())
+    }
+
     async fn wait(&self) -> i32 {
         // Poll/reap without holding the child mutex across a wait: teardown
         // must be able to resume and stop a process while another task awaits it.

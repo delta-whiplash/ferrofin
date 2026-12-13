@@ -63,6 +63,9 @@ struct JobOwnership {
     playlist_path: PathBuf,
     /// The shared output directory the generation publishes into.
     served_dir: PathBuf,
+    /// The first segment this generation writes (a takeover resumes after the
+    /// previous generation's last commit).
+    run_start_segment: i64,
     /// The highest segment number committed under [`Self::token`] (and so the
     /// only one a reader may serve from the staging directory).
     completed_segment: Option<i64>,
@@ -1524,6 +1527,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                                 served_dir: output_path
                                     .parent()
                                     .map_or_else(PathBuf::new, Path::to_path_buf),
+                                run_start_segment: claimed.run_start_segment,
                                 completed_segment: (claimed.completed_segment >= 0)
                                     .then_some(claimed.completed_segment),
                                 last_heartbeat: Instant::now(),
@@ -1672,6 +1676,37 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                 )
             },
         );
+
+        // 6b. The spawn is a durable fact about the generation (DT-07): record
+        // the pid under the fence, so a successor reading the row knows this
+        // generation was started and never retries it in place. A row that is
+        // already lost is left to the heartbeat's self-fencing below.
+        if ownership.is_some() {
+            let pid = self
+                .with_running(&handle, |running| running.child.pid())
+                .flatten();
+            let record = self
+                .ownership_jobs
+                .lock()
+                .expect("ownership lock poisoned")
+                .get(&ownership_key(&handle.path))
+                .map(|record| (record.output_id.clone(), record.token));
+            if let (Some(pid), Some((output_id, token))) = (pid, record) {
+                let started = self
+                    .ownership
+                    .as_ref()
+                    .expect("checked above")
+                    .started(&output_id, token, i64::from(pid))
+                    .await;
+                if matches!(started, Ok(false) | Err(_)) {
+                    tracing::warn!(
+                        output_id = %output_id,
+                        pid,
+                        "could not record the spawned process under the fence; the heartbeat will self-fence"
+                    );
+                }
+            }
+        }
 
         // 7. Wait until the target file exists OR the process exits, bounded.
         // The generation writes the target under its own directory.
@@ -2718,6 +2753,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                     fence: record.token,
                     staging_dir: record.staging_dir.to_string_lossy().into_owned(),
                     playlist_path: record.playlist_path.to_string_lossy().into_owned(),
+                    run_start_segment: record.run_start_segment,
                     completed_segment: record.completed_segment.unwrap_or(-1),
                 });
             }
@@ -3852,6 +3888,7 @@ mod start_ffmpeg_tests {
         >,
         claims: Mutex<Vec<String>>,
         heartbeats: Mutex<Vec<(String, i64, Option<i64>)>>,
+        started: Mutex<Vec<(String, i64, i64)>>,
         finished: Mutex<Vec<(String, i64, bool)>>,
         lose_fence: std::sync::atomic::AtomicBool,
     }
@@ -3891,6 +3928,7 @@ mod start_ffmpeg_tests {
                     .to_string_lossy()
                     .into_owned(),
                 staging_dir: staging.to_string_lossy().into_owned(),
+                run_start_segment: 0,
                 completed_segment: -1,
             };
             rows.insert(job.output_id.to_owned(), generation.clone());
@@ -3918,6 +3956,19 @@ mod start_ffmpeg_tests {
                 .lock()
                 .unwrap()
                 .push((output_id.to_owned(), token, completed_segment));
+            Ok(!self.lose_fence.load(std::sync::atomic::Ordering::SeqCst))
+        }
+
+        async fn started(
+            &self,
+            output_id: &str,
+            token: i64,
+            process_id: i64,
+        ) -> Result<bool, ferrofin_traits::error::ServiceError> {
+            self.started
+                .lock()
+                .unwrap()
+                .push((output_id.to_owned(), token, process_id));
             Ok(!self.lose_fence.load(std::sync::atomic::Ordering::SeqCst))
         }
 

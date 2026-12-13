@@ -4933,10 +4933,11 @@ async fn transcode_jobs_fence_and_handoff_on_both_backends() {
             owner_instance_id: Some("pod-a".to_owned()),
             ..job.clone()
         };
-        let (first, _) = cluster_transcodes::acquire(&mut connection, &claimed, 60_000)
+        let first = cluster_transcodes::acquire(&mut connection, &claimed, 60_000)
             .await
             .expect("acquire")
-            .expect("pod A wins");
+            .expect("pod A wins")
+            .fence;
         assert_eq!(first, 1);
         assert!(
             cluster_transcodes::acquire(
@@ -4998,7 +4999,7 @@ async fn transcode_jobs_fence_and_handoff_on_both_backends() {
         );
 
         // The successor takes over with a higher fence and keeps the cursor.
-        let (second, _) = cluster_transcodes::acquire(
+        let second = cluster_transcodes::acquire(
             &mut connection,
             &TranscodeJob {
                 owner_instance_id: Some("pod-b".to_owned()),
@@ -5008,7 +5009,8 @@ async fn transcode_jobs_fence_and_handoff_on_both_backends() {
         )
         .await
         .expect("acquire")
-        .expect("pod B resumes");
+        .expect("pod B resumes")
+        .fence;
         assert!(second > first, "the fence grew");
         assert!(
             !cluster_transcodes::heartbeat(&mut connection, "out-1", "pod-a", first, None, 60_000)

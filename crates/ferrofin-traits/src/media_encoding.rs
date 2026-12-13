@@ -557,6 +557,9 @@ pub struct TranscodeGeneration {
     pub staging_dir: String,
     /// The playlist this generation writes.
     pub playlist_path: String,
+    /// The first segment this generation writes: a takeover resumes after the
+    /// previous generation's last committed segment (D4).
+    pub run_start_segment: i64,
     /// The last segment committed under the fence (`-1` = none).
     pub completed_segment: i64,
 }
@@ -718,6 +721,19 @@ pub trait TranscodeOwnership: Send + Sync {
         token: i64,
         completed_segment: Option<i64>,
         ttl_ms: i64,
+    ) -> Result<bool, ServiceError>;
+
+    /// Records the spawned ffmpeg's pid and marks the generation `running`:
+    /// the durable evidence that this generation started, which DT-07's retry
+    /// rule reads. `false` means the fence was lost.
+    ///
+    /// # Errors
+    /// A database error.
+    async fn started(
+        &self,
+        output_id: &str,
+        token: i64,
+        process_id: i64,
     ) -> Result<bool, ServiceError>;
 
     /// Ends `output_id`'s generation (`failed` selects the state) and releases

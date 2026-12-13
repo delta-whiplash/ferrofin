@@ -45,6 +45,7 @@ fn generation_of(row: &TranscodeJob) -> Option<TranscodeGeneration> {
         fence: row.fencing_token,
         staging_dir: row.staging_dir.clone(),
         playlist_path: row.playlist_path.clone(),
+        run_start_segment: row.run_start_segment,
         completed_segment: row.completed_segment,
     })
 }
@@ -244,7 +245,7 @@ impl TranscodeOwnership for TranscodeJobOwnership {
         let acquired = cluster_transcodes::acquire(&mut connection, &row, ttl_ms)
             .await
             .map_err(|err| ServiceError::backend(format!("transcode ownership: {err}")))?;
-        let Some((fence, completed_segment)) = acquired else {
+        let Some(acquired) = acquired else {
             // The upsert matched nothing: another owner's lease is valid, or
             // this process already owns the row (a re-entrant request under the
             // same fence, never a second generation).
@@ -255,6 +256,7 @@ impl TranscodeOwnership for TranscodeJobOwnership {
                 .filter(|row| row.owner_instance_id.as_deref() == Some(self.owner.as_str()))
                 .and_then(|row| generation_of(&row)));
         };
+        let fence = acquired.fence;
         // The fence is only known now, so the generation is named after it: the
         // directory is the fence, and a stale owner can never retarget it.
         let root = Path::new(job.staging_dir);
@@ -286,7 +288,8 @@ impl TranscodeOwnership for TranscodeJobOwnership {
             fence,
             staging_dir: staging,
             playlist_path: playlist,
-            completed_segment,
+            run_start_segment: acquired.run_start_segment,
+            completed_segment: acquired.completed_segment,
         }))
     }
 
@@ -316,6 +319,25 @@ impl TranscodeOwnership for TranscodeJobOwnership {
         )
         .await
         .map_err(|err| ServiceError::backend(format!("transcode heartbeat: {err}")))
+    }
+
+    async fn started(
+        &self,
+        output_id: &str,
+        token: i64,
+        process_id: i64,
+    ) -> Result<bool, ServiceError> {
+        let mut connection = self.connect().await?;
+        cluster_transcodes::started(
+            &mut connection,
+            output_id,
+            &self.owner,
+            token,
+            process_id,
+            cluster_transcodes::JOB_TTL_MS,
+        )
+        .await
+        .map_err(|err| ServiceError::backend(format!("transcode started: {err}")))
     }
 
     async fn finish(

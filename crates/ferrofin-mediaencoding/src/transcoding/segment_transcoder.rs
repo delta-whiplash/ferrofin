@@ -65,6 +65,12 @@ pub trait TranscodeChild: Send + Sync {
     /// `TranscodingJob.ExitCode`.
     fn exit_code(&self) -> Option<i32>;
 
+    /// The operating-system pid, for the ownership row's diagnostics column.
+    /// Children without one (the fake) return `None`.
+    fn pid(&self) -> Option<u32> {
+        None
+    }
+
     /// Awaits process exit, returning the exit code. Drives the
     /// `OnFfMpegProcessExited` equivalent (flips `has_exited`, records the code).
     async fn wait(&self) -> i32;

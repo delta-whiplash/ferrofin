@@ -606,10 +606,12 @@ CREATE TABLE "FerrofinSyncPlayMembers" (
 
 CREATE TABLE "FerrofinTranscodeJobs" (
     "ArgsHash" text,
+    "Attempt" bigint NOT NULL DEFAULT 0,
     "CompletedSegment" bigint NOT NULL DEFAULT -1,
     "DeviceId" text,
     "Error" text,
     "FencingToken" bigint NOT NULL DEFAULT 0,
+    "HandoffSegment" bigint,
     "HeartbeatAtMs" bigint NOT NULL,
     "LastSegmentAtMs" bigint,
     "LeaseExpiresAtMs" bigint NOT NULL,
@@ -617,6 +619,8 @@ CREATE TABLE "FerrofinTranscodeJobs" (
     "OwnerInstanceId" text,
     "PlaySessionId" text,
     "PlaylistPath" text NOT NULL,
+    "ProcessId" bigint,
+    "RunStartSegment" bigint NOT NULL DEFAULT 0,
     "StagingDir" text NOT NULL,
     "StartedAtMs" bigint NOT NULL,
     "State" text NOT NULL,

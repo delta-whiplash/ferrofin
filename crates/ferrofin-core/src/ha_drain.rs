@@ -174,7 +174,7 @@ mod tests {
     /// Claims `output_id` for `owner`, heartbeating `segment` segments done.
     async fn own(db: &Database, output_id: &str, owner: &str, segment: i64) -> i64 {
         let mut connection = db.acquire_writer().await.expect("writer");
-        let (token, _) = cluster_transcodes::acquire(
+        let token = cluster_transcodes::acquire(
             &mut connection,
             &TranscodeJob {
                 output_id: output_id.to_owned(),
@@ -187,7 +187,8 @@ mod tests {
         )
         .await
         .expect("acquire")
-        .expect("unowned row is acquirable");
+        .expect("unowned row is acquirable")
+        .fence;
         assert!(
             cluster_transcodes::heartbeat(
                 &mut connection,
@@ -237,7 +238,7 @@ mod tests {
         assert_eq!(row.completed_segment, 5);
         assert_eq!(row.owner_instance_id, None);
 
-        let (second, _) = cluster_transcodes::acquire(
+        let second = cluster_transcodes::acquire(
             &mut connection,
             &TranscodeJob {
                 output_id: "drain-1".to_owned(),
@@ -248,7 +249,8 @@ mod tests {
         )
         .await
         .expect("acquire")
-        .expect("pod B takes over at once");
+        .expect("pod B takes over at once")
+        .fence;
         assert!(second > token, "the fence only grows");
         assert!(
             !cluster_transcodes::heartbeat(
@@ -390,7 +392,7 @@ mod tests {
                 .expect("SIGTERM handler");
         let mut connection = db.acquire_writer().await.expect("writer");
         for (output_id, segment) in JOBS {
-            let (token, _) = cluster_transcodes::acquire(
+            let token = cluster_transcodes::acquire(
                 &mut connection,
                 &TranscodeJob {
                     output_id: output_id.to_owned(),
@@ -403,7 +405,8 @@ mod tests {
             )
             .await
             .expect("acquire")
-            .expect("pod A owns the job");
+            .expect("pod A owns the job")
+            .fence;
             assert!(
                 cluster_transcodes::heartbeat(
                     &mut connection,
@@ -508,7 +511,7 @@ mod tests {
                 .expect("read")
                 .expect("row");
             assert_eq!(row.completed_segment, segment);
-            let (token, _) = cluster_transcodes::acquire(
+            let token = cluster_transcodes::acquire(
                 &mut connection,
                 &TranscodeJob {
                     output_id: output_id.to_owned(),
@@ -521,7 +524,8 @@ mod tests {
             )
             .await
             .expect("acquire")
-            .expect("pod B takes the job over");
+            .expect("pod B takes the job over")
+            .fence;
             assert!(token > row.fencing_token, "the fence only grows");
             let row = cluster_transcodes::by_id(&mut connection, output_id)
                 .await

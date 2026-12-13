@@ -2627,6 +2627,14 @@ mod tests {
             ) -> Result<bool, ServiceError> {
                 Ok(true)
             }
+            async fn started(
+                &self,
+                _output_id: &str,
+                _token: i64,
+                _process_id: i64,
+            ) -> Result<bool, ServiceError> {
+                Ok(true)
+            }
             async fn finish(
                 &self,
                 _output_id: &str,
@@ -2661,6 +2669,7 @@ mod tests {
                     fence: 2,
                     staging_dir: generation.to_string_lossy().into_owned(),
                     playlist_path: generation.join("out.m3u8").to_string_lossy().into_owned(),
+                    run_start_segment: 0,
                     completed_segment: 0,
                 },
             )]),
