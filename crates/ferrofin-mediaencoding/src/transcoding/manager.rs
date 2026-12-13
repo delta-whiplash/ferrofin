@@ -3677,13 +3677,25 @@ mod start_ffmpeg_tests {
             .await
             .expect("start");
 
-        // Serving a segment is a completed-segment commit: its heartbeat is
-        // due at once, and this one answers "fence lost".
+        // Serving a segment is a completed-segment commit: the first heartbeat
+        // succeeds and records it.
         drop(m.segment_progress(&handle.path, 0, 0).expect("observes"));
+        m.update_transcoding_jobs().await;
+        assert!(
+            ownership
+                .heartbeats
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(output, _, completed)| output == "out" && *completed == Some(0)),
+            "the completed segment was committed under the fence"
+        );
+
         ownership
             .lose_fence
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        // A newer served segment forces the commit now, not after the interval.
+        // A newer served segment forces the next commit now, not after the
+        // interval, and this one answers "fence lost".
         drop(m.segment_progress(&handle.path, 0, 1).expect("observes"));
         m.update_transcoding_jobs().await;
 
