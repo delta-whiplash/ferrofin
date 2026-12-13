@@ -3925,6 +3925,8 @@ mod start_ffmpeg_tests {
         started: Mutex<Vec<(String, i64, i64)>>,
         finished: Mutex<Vec<(String, i64, bool)>>,
         lose_fence: std::sync::atomic::AtomicBool,
+        /// The RunStartSegment a claimed generation reports.
+        run_start: i64,
     }
 
     #[async_trait::async_trait]
@@ -3962,7 +3964,7 @@ mod start_ffmpeg_tests {
                     .to_string_lossy()
                     .into_owned(),
                 staging_dir: staging.to_string_lossy().into_owned(),
-                run_start_segment: 0,
+                run_start_segment: self.run_start,
                 completed_segment: -1,
             };
             rows.insert(job.output_id.to_owned(), generation.clone());
@@ -4029,6 +4031,43 @@ mod start_ffmpeg_tests {
             self.rows.lock().unwrap().remove(output_id);
             Ok(true)
         }
+    }
+
+    /// A start planned below the row's resume point gives the row back instead
+    /// of encoding over segment numbers an earlier generation published (D4).
+    #[tokio::test]
+    async fn a_start_below_the_rows_resume_point_gives_the_row_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let playlist = tmp.path().join("session").join("out.m3u8");
+        let fake = FakeSegmentTranscoder::new(FakeScript::default());
+        let ownership = Arc::new(FakeOwnership {
+            run_start: 5,
+            ..FakeOwnership::default()
+        });
+        let mgr = manager().with_ownership(Arc::clone(&ownership) as _);
+        let st = state(&playlist, Some(&playlist));
+        let args = vec![
+            "-start_number".to_owned(),
+            "2".to_owned(),
+            "-hls_segment_filename".to_owned(),
+            "out%d.ts".to_owned(),
+        ];
+        let error = mgr
+            .start_ffmpeg(&fake, ffmpeg_req(&st, &playlist, args))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("resumed at segment 5"),
+            "{error}"
+        );
+        assert!(
+            ownership.rows.lock().unwrap().is_empty(),
+            "the row was given back for the retry"
+        );
+        assert!(
+            fake.requests.lock().unwrap().is_empty(),
+            "no ffmpeg was spawned"
+        );
     }
 
     /// Two identical requests on a shared ownership table produce one row and

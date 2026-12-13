@@ -511,9 +511,11 @@ where
         plan: &TranscodePlan,
         floor: i64,
     ) -> (i32, i64) {
-        let Some(ticks) = request.start_time_ticks.filter(|&ticks| ticks > 0) else {
+        let ticks = request.start_time_ticks.filter(|&ticks| ticks > 0);
+        // A non-resuming client on a first generation needs no playlist.
+        if ticks.is_none() && floor <= 0 {
             return (0, 0);
-        };
+        }
         match self
             .generator
             .segment_lengths(&main_playlist_request(request, plan))
@@ -521,7 +523,10 @@ where
         {
             Ok(segments) => {
                 let starts = segment_start_ticks(&segments);
-                let (index, start) = segment_containing(&starts, ticks);
+                let (index, start) = match ticks {
+                    Some(ticks) => segment_containing(&starts, ticks),
+                    None => (0, 0),
+                };
                 if floor > i64::from(index) {
                     let index = i32::try_from(floor).unwrap_or(index);
                     let start = usize::try_from(index)
@@ -2712,71 +2717,69 @@ mod tests {
         assert!(plans.lock().unwrap().is_empty(), "planned a reload");
     }
 
+    /// The ownership row a read test names: one generation per output, no claims,
+    /// and a fence that accepts every write.
+    struct FakeOwnership(
+        std::sync::Mutex<
+            std::collections::HashMap<String, ferrofin_traits::media_encoding::TranscodeGeneration>,
+        >,
+    );
+    #[async_trait]
+    impl ferrofin_traits::media_encoding::TranscodeOwnership for FakeOwnership {
+        fn owner(&self) -> &'static str {
+            "pod-a"
+        }
+        async fn claim(
+            &self,
+            _job: &ferrofin_traits::media_encoding::TranscodeJobDescriptor<'_>,
+            _ttl_ms: i64,
+        ) -> Result<Option<ferrofin_traits::media_encoding::TranscodeGeneration>, ServiceError>
+        {
+            Ok(None)
+        }
+        async fn current(
+            &self,
+            output_id: &str,
+        ) -> Result<Option<ferrofin_traits::media_encoding::TranscodeGeneration>, ServiceError>
+        {
+            Ok(self.0.lock().unwrap().get(output_id).cloned())
+        }
+        async fn heartbeat(
+            &self,
+            _output_id: &str,
+            _token: i64,
+            _completed_segment: Option<i64>,
+            _ttl_ms: i64,
+        ) -> Result<bool, ServiceError> {
+            Ok(true)
+        }
+        async fn started(
+            &self,
+            _output_id: &str,
+            _token: i64,
+            _process_id: i64,
+        ) -> Result<bool, ServiceError> {
+            Ok(true)
+        }
+        async fn abandon(&self, _output_id: &str, _token: i64) -> Result<bool, ServiceError> {
+            Ok(true)
+        }
+        async fn finish(
+            &self,
+            _output_id: &str,
+            _token: i64,
+            _failed: bool,
+            _error: Option<&str>,
+        ) -> Result<bool, ServiceError> {
+            Ok(true)
+        }
+    }
+
     /// A reader resolves the generation the ownership row names: the event
     /// playlist and the fMP4 init never come from a stale owner's copies at the
     /// planned single-process paths.
     #[tokio::test]
-    #[allow(clippy::too_many_lines)] // one fake ownership impl plus the scenario
     async fn reads_resolve_the_owned_generation_not_the_planned_path() {
-        struct FakeOwnership(
-            std::sync::Mutex<
-                std::collections::HashMap<
-                    String,
-                    ferrofin_traits::media_encoding::TranscodeGeneration,
-                >,
-            >,
-        );
-        #[async_trait]
-        impl ferrofin_traits::media_encoding::TranscodeOwnership for FakeOwnership {
-            fn owner(&self) -> &'static str {
-                "pod-a"
-            }
-            async fn claim(
-                &self,
-                _job: &ferrofin_traits::media_encoding::TranscodeJobDescriptor<'_>,
-                _ttl_ms: i64,
-            ) -> Result<Option<ferrofin_traits::media_encoding::TranscodeGeneration>, ServiceError>
-            {
-                Ok(None)
-            }
-            async fn current(
-                &self,
-                output_id: &str,
-            ) -> Result<Option<ferrofin_traits::media_encoding::TranscodeGeneration>, ServiceError>
-            {
-                Ok(self.0.lock().unwrap().get(output_id).cloned())
-            }
-            async fn heartbeat(
-                &self,
-                _output_id: &str,
-                _token: i64,
-                _completed_segment: Option<i64>,
-                _ttl_ms: i64,
-            ) -> Result<bool, ServiceError> {
-                Ok(true)
-            }
-            async fn started(
-                &self,
-                _output_id: &str,
-                _token: i64,
-                _process_id: i64,
-            ) -> Result<bool, ServiceError> {
-                Ok(true)
-            }
-            async fn abandon(&self, _output_id: &str, _token: i64) -> Result<bool, ServiceError> {
-                Ok(true)
-            }
-            async fn finish(
-                &self,
-                _output_id: &str,
-                _token: i64,
-                _failed: bool,
-                _error: Option<&str>,
-            ) -> Result<bool, ServiceError> {
-                Ok(true)
-            }
-        }
-
         let tmp = tempfile::tempdir().unwrap();
         let generation = tmp.path().join("out").join("gen-0000000002");
         std::fs::create_dir_all(&generation).unwrap();
@@ -2891,6 +2894,89 @@ mod tests {
             live_playlist_text(text, Path::new("/c/out.m3u8"), "ts", None),
             text
         );
+    }
+
+    /// A takeover generation is never started below its `RunStartSegment`: an
+    /// old segment that is not on the share is a 404, never a restart that
+    /// renumbers over numbers an earlier generation published (D4).
+    #[tokio::test]
+    async fn a_takeover_generation_starts_no_job_below_its_run_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let generation = tmp.path().join("out").join("gen-0000000002");
+        std::fs::create_dir_all(&generation).unwrap();
+        std::fs::write(
+            generation.join("out.m3u8"),
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nhls/out/out10.ts\n",
+        )
+        .unwrap();
+        let ownership = Arc::new(FakeOwnership(std::sync::Mutex::new(
+            std::collections::HashMap::from([(
+                "out".to_owned(),
+                ferrofin_traits::media_encoding::TranscodeGeneration {
+                    fence: 2,
+                    staging_dir: generation.to_string_lossy().into_owned(),
+                    playlist_path: generation.join("out.m3u8").to_string_lossy().into_owned(),
+                    run_start_segment: 10,
+                    completed_segment: 10,
+                },
+            )]),
+        )));
+        let manager = Arc::new(
+            TranscodeManagerImpl::new(NoopSessionReporter)
+                .with_ownership(Arc::clone(&ownership) as _),
+        );
+        let paths = Arc::new(FakePaths {
+            transcode: tmp.path().to_string_lossy().into_owned(),
+        });
+        let mgr = HlsStreamManagerImpl::new(
+            FakePlanner {
+                dir: tmp.path().to_path_buf(),
+                segment_container: "ts".to_owned(),
+                requests: Arc::new(Mutex::new(Vec::new())),
+                remux: false,
+                runtime_ticks: Arc::new(Mutex::new(Vec::new())),
+                labels: std::sync::atomic::AtomicUsize::new(0),
+                label_gate: tokio::sync::Mutex::new(()),
+            },
+            FakeSegmentTranscoder::new(FakeScript::default()),
+            manager,
+            generator(),
+            paths,
+            TEST_FFMPEG_PATH,
+        );
+        let error = mgr.dynamic_segment(&req(), 9, false).await.unwrap_err();
+        assert!(
+            matches!(error, ServiceError::NotFound(_)),
+            "a segment below the generation is stale, got: {error:?}"
+        );
+    }
+
+    /// A resume offset below a takeover generation's floor plans at the floor
+    /// (its playlist time), so the fMP4 init matches the segments the
+    /// successor will write - never at a segment number it cannot produce.
+    #[tokio::test]
+    async fn a_resume_below_a_takeover_floor_plans_at_the_floor() {
+        // 30 s of playlist, 6 s segments: the offset is in segment 5.
+        let tmp = tempfile::tempdir().unwrap();
+        let (mgr, _) = manager_with(tmp.path(), FakeScript::default(), "mp4");
+        let request = HlsStreamRequest {
+            segment_container: Some("mp4".to_owned()),
+            start_time_ticks: Some(30 * 10_000_000),
+            ..req()
+        };
+        let plan = mgr.segment_plan(&request, false, 0).await.unwrap();
+        assert_eq!(mgr.resume_segment(&request, &plan, 0).await.0, 5);
+        let (index, start) = mgr.resume_segment(&request, &plan, 8).await;
+        assert_eq!(index, 8, "moved up to the generation's first segment");
+        assert_eq!(start, 8 * 6 * 10_000_000, "at that segment's playlist time");
+        // A client with no resume offset still starts at the floor.
+        let no_offset = req();
+        let plan = mgr.segment_plan(&no_offset, false, 0).await.unwrap();
+        assert_eq!(
+            mgr.resume_segment(&no_offset, &plan, 8).await,
+            (8, 8 * 6 * 10_000_000)
+        );
+        assert_eq!(mgr.resume_segment(&no_offset, &plan, 0).await, (0, 0));
     }
 
     #[tokio::test]
