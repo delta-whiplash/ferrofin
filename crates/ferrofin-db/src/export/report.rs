@@ -26,7 +26,7 @@ const TABLE_NOTES: [(&str, &str); 35] = [
     ),
     (
         "FerrofinInstances",
-        "the Ferrofin pods currently in the cluster and their roles; Jellyfin runs a single server and has none",
+        "the Ferrofin pods currently in the cluster, their roles and their transcode capabilities; Jellyfin runs a single server and has none",
     ),
     (
         "FerrofinLeases",

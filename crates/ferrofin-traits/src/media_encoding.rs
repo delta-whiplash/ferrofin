@@ -582,6 +582,89 @@ impl TranscodeGeneration {
     }
 }
 
+/// What one node can transcode with, as `FerrofinInstances` records it.
+///
+/// Probed once at boot from the running ffmpeg ([`CapabilityProbe`]) and stored
+/// as JSON in the instance row, so placement on any pod sees the same set. The
+/// lists are bounded by ffmpeg's own encoder and hwaccel names, never by
+/// request data.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct TranscodeCapabilities {
+    /// The ffmpeg encoder names the node has (`libx264`, `h264_qsv`, …).
+    pub encoders: Vec<String>,
+    /// The `-hwaccels` names it has (`qsv`, `vaapi`, `cuda`, …).
+    pub hwaccels: Vec<String>,
+    /// How many transcodes it runs at once.
+    pub max_jobs: u32,
+    /// How many of those may use a hardware encoder (`0` = no separate cap).
+    pub max_hw_jobs: u32,
+}
+
+impl TranscodeCapabilities {
+    /// Whether the node carries `encoder`, ignoring ASCII case as ffmpeg's
+    /// capability lists do.
+    #[must_use]
+    pub fn supports_encoder(&self, encoder: &str) -> bool {
+        self.encoders
+            .iter()
+            .any(|own| own.eq_ignore_ascii_case(encoder))
+    }
+}
+
+/// What a node can transcode with, injectable so CI without a GPU can test
+/// placement with scripted sets (`docs/investigations/postgres-transcode-design.md`,
+/// section 6.1, DT-10).
+///
+/// The real implementation reads the probed ffmpeg; tests return a fake.
+pub trait CapabilityProbe: Send + Sync {
+    /// The capabilities of the node this probe runs on. Pure data: no ffmpeg
+    /// runs here.
+    fn probe(&self) -> TranscodeCapabilities;
+}
+
+/// One node as placement sees it: what it can run and how loaded it is.
+///
+/// The load counts come from the transcode jobs table, never from a pod's
+/// self-report: a pod is stale about itself exactly when it is dying
+/// (`docs/investigations/postgres-transcode-design.md`, section 6.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeCapacity {
+    /// `FerrofinInstances.Id`.
+    pub instance_id: String,
+    /// `starting`, `serving` or `draining`.
+    pub role: String,
+    /// Whether its presence row has not expired. A hint for placement only:
+    /// the job lease is what decides who may publish.
+    pub presence_valid: bool,
+    /// What it can transcode with.
+    pub capabilities: TranscodeCapabilities,
+    /// Jobs it owns that hold a slot.
+    pub active_jobs: u32,
+    /// Hardware-encoding jobs among them.
+    pub active_hw_jobs: u32,
+}
+
+/// What one transcode needs from a node, for placement (DT-04).
+#[derive(Debug, Clone, Copy)]
+pub struct TranscodeNeed<'a> {
+    /// The requested output video codec (`h264`, `hevc`, …), or `copy`/`None`
+    /// when the video is not re-encoded.
+    pub output_codec: Option<&'a str>,
+    /// Whether the job re-encodes any stream (a copy/remux holds no slot and
+    /// needs no encoder).
+    pub encodes: bool,
+    /// The accelerator the server is configured for.
+    pub hw_type: ferrofin_model::entities::HardwareAccelerationType,
+    /// The media's video type, as the encoder matrix takes it.
+    pub video_type: Option<ferrofin_model::entities::VideoType>,
+    /// Whether hardware encoding is enabled at all.
+    pub enable_hardware_encoding: bool,
+    /// The pod that already owns a live stream (Live TV), if any: a hard
+    /// affinity.
+    pub live_stream_owner: Option<&'a str>,
+}
+
 /// Cross-pod transcode ownership: one owner per output, fenced writes.
 ///
 /// The row, lease, fence and handoff live in `ferrofin-db`

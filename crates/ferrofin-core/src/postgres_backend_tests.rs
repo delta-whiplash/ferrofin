@@ -3013,6 +3013,23 @@ async fn exercise_presence(db: &Database) {
         .expect("live");
     assert_eq!(live.len(), 2);
     let started = live[0].started_at_ms;
+    assert_eq!(
+        live[0].capabilities, "{}",
+        "an unreported pod keeps the column default"
+    );
+    assert_eq!(live[0].max_jobs, 1);
+    assert_eq!(live[0].max_hw_jobs, 0);
+
+    // Capabilities are written once and a heartbeat leaves them alone.
+    cluster::set_instance_capabilities(
+        &mut connection,
+        "pod-a",
+        r#"{"encoders":["h264_qsv"],"hwaccels":["qsv"],"max_jobs":2,"max_hw_jobs":1}"#,
+        2,
+        1,
+    )
+    .await
+    .expect("capabilities");
     cluster::heartbeat_instance(&mut connection, "pod-a", "serving", 30_000)
         .await
         .expect("heartbeat");
@@ -3023,6 +3040,13 @@ async fn exercise_presence(db: &Database) {
     assert_eq!(
         live[0].started_at_ms, started,
         "a heartbeat keeps the start"
+    );
+    assert_eq!(live[0].max_jobs, 2);
+    assert_eq!(live[0].max_hw_jobs, 1);
+    assert!(
+        live[0].capabilities.contains("h264_qsv"),
+        "placement reads the probe's set: {}",
+        live[0].capabilities
     );
 
     let now = ferrofin_db::dialect::now_ms(connection.dialect());

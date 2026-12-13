@@ -256,9 +256,12 @@ CREATE TABLE "FerrofinExternalIdentities" (
 );
 
 CREATE TABLE "FerrofinInstances" (
+    "Capabilities" text NOT NULL DEFAULT '{}',
     "ExpiresAtMs" bigint NOT NULL,
     "HeartbeatAtMs" bigint NOT NULL,
     "Id" text NOT NULL,
+    "MaxHwJobs" bigint NOT NULL DEFAULT 0,
+    "MaxJobs" bigint NOT NULL DEFAULT 1,
     "PodName" text,
     "Role" text NOT NULL,
     "StartedAtMs" bigint NOT NULL,

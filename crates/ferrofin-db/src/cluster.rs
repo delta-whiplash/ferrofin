@@ -57,6 +57,14 @@ pub struct InstanceRow {
     pub heartbeat_at_ms: i64,
     /// When it is presumed gone, in database milliseconds.
     pub expires_at_ms: i64,
+    /// What it can transcode with, as JSON
+    /// (`ferrofin_traits::media_encoding::TranscodeCapabilities`). Written once
+    /// at boot; `'{}'` for a pod that never reported any.
+    pub capabilities: String,
+    /// How many transcodes it runs at once.
+    pub max_jobs: i64,
+    /// How many of those may use a hardware encoder (`0` = no separate cap).
+    pub max_hw_jobs: i64,
 }
 
 /// A value a query needs but the backend did not return.
@@ -109,6 +117,9 @@ impl InstanceRow {
             started_at_ms: required_integer(row, "StartedAtMs")?,
             heartbeat_at_ms: required_integer(row, "HeartbeatAtMs")?,
             expires_at_ms: required_integer(row, "ExpiresAtMs")?,
+            capabilities: required_text(row, "Capabilities")?,
+            max_jobs: required_integer(row, "MaxJobs")?,
+            max_hw_jobs: required_integer(row, "MaxHwJobs")?,
         })
     }
 }
@@ -117,8 +128,8 @@ impl InstanceRow {
 const BUS_COLUMNS: &str = r#""Id", "Topic", "Key", "Payload", "CreatedAtMs", "ExpiresAtMs""#;
 
 /// The instance projection.
-const INSTANCE_COLUMNS: &str =
-    r#""Id", "PodName", "Version", "Role", "StartedAtMs", "HeartbeatAtMs", "ExpiresAtMs""#;
+const INSTANCE_COLUMNS: &str = r#""Id", "PodName", "Version", "Role", "StartedAtMs",
+    "HeartbeatAtMs", "ExpiresAtMs", "Capabilities", "MaxJobs", "MaxHwJobs""#;
 
 /// Writes one bus message and returns its id.
 ///
@@ -309,6 +320,31 @@ pub async fn register_instance(
     sql.bind(Value::Integer(ttl_ms));
     exec.execute(&sql).await?;
     Ok(())
+}
+
+/// Records what one pod can transcode with and its slot caps. Written once at
+/// boot; a heartbeat does not touch it. Zero rows means its presence row is
+/// gone.
+///
+/// # Errors
+/// A database error.
+pub async fn set_instance_capabilities(
+    exec: &mut impl DbExec,
+    id: &str,
+    capabilities: &str,
+    max_jobs: i64,
+    max_hw_jobs: i64,
+) -> Result<u64, ExecError> {
+    let mut sql = Sql::new(
+        r#"UPDATE "FerrofinInstances"
+              SET "Capabilities" = ?, "MaxJobs" = ?, "MaxHwJobs" = ?
+            WHERE "Id" = ?"#,
+    );
+    sql.bind(Value::Text(capabilities.to_owned()));
+    sql.bind(Value::Integer(max_jobs));
+    sql.bind(Value::Integer(max_hw_jobs));
+    sql.bind(Value::Text(id.to_owned()));
+    exec.execute(&sql).await
 }
 
 /// Refreshes one pod's heartbeat and role. Zero rows means its presence row is

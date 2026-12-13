@@ -74,6 +74,10 @@ pub struct InstanceRegistry {
     identity: InstanceIdentity,
     role: RwLock<InstanceRole>,
     ttl_ms: i64,
+    /// What this pod can transcode with and its slot caps, as the row stores
+    /// them (`Capabilities` is the JSON form of the traits'
+    /// `TranscodeCapabilities`). `None` leaves the column defaults.
+    capabilities: Option<(String, i64, i64)>,
 }
 
 impl InstanceRegistry {
@@ -85,6 +89,7 @@ impl InstanceRegistry {
             identity,
             role: RwLock::new(InstanceRole::Starting),
             ttl_ms: i64::try_from(DEFAULT_TTL.as_millis()).unwrap_or(i64::MAX),
+            capabilities: None,
         }
     }
 
@@ -92,6 +97,21 @@ impl InstanceRegistry {
     #[must_use]
     pub fn with_ttl(mut self, ttl: Duration) -> Self {
         self.ttl_ms = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
+        self
+    }
+
+    /// Records what this pod can transcode with and its slot caps: the JSON
+    /// form of the media-encoding traits' `TranscodeCapabilities`, the maximum
+    /// concurrent transcodes, and the hardware subset (`0` = no separate cap).
+    /// Written once, by [`Self::register`], and never changed by a heartbeat.
+    #[must_use]
+    pub fn with_capabilities(
+        mut self,
+        capabilities: String,
+        max_jobs: i64,
+        max_hw_jobs: i64,
+    ) -> Self {
+        self.capabilities = Some((capabilities, max_jobs, max_hw_jobs));
         self
     }
 
@@ -140,6 +160,16 @@ impl InstanceRegistry {
             self.ttl_ms,
         )
         .await?;
+        if let Some((capabilities, max_jobs, max_hw_jobs)) = &self.capabilities {
+            ferrofin_db::cluster::set_instance_capabilities(
+                &mut connection,
+                &self.identity.id,
+                capabilities,
+                *max_jobs,
+                *max_hw_jobs,
+            )
+            .await?;
+        }
         Ok(())
     }
 
@@ -294,6 +324,35 @@ mod tests {
             .with_ttl(Duration::from_millis(1))
             .ttl_ms,
             1
+        );
+    }
+
+    /// The capabilities are written once by `register` and a heartbeat keeps
+    /// them: they are what placement reads, and they never change mid-run.
+    #[tokio::test]
+    async fn capabilities_are_recorded_once_and_survive_heartbeats() {
+        let db = migrated().await;
+        let registry = InstanceRegistry::new(
+            db,
+            InstanceIdentity {
+                id: "pod-a".to_owned(),
+                pod_name: None,
+                version: "0.4.1".to_owned(),
+            },
+        )
+        .with_capabilities(r#"{"encoders":["h264_qsv","hevc_qsv"],"hwaccels":["qsv"],"max_jobs":3,"max_hw_jobs":1}"#.to_owned(), 3, 1);
+        registry.register().await.expect("register");
+        registry.set_role(InstanceRole::Serving);
+        registry.heartbeat().await.expect("heartbeat");
+
+        let live = registry.live().await.expect("live");
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].max_jobs, 3);
+        assert_eq!(live[0].max_hw_jobs, 1);
+        assert!(
+            live[0].capabilities.contains("hevc_qsv"),
+            "the probe's set is the row's: {}",
+            live[0].capabilities
         );
     }
 
