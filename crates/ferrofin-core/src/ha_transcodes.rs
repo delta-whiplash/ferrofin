@@ -113,7 +113,7 @@ pub async fn reap_generations(db: &Database, root: &Path, retention_ms: i64) -> 
     };
     let now = match connection
         .fetch_all(&ferrofin_db::dialect::Sql::new(format!(
-            r#"SELECT CAST({} AS INTEGER) AS "Now""#,
+            r#"SELECT {} AS "Now""#,
             ferrofin_db::dialect::now_ms(connection.dialect())
         )))
         .await
@@ -497,12 +497,10 @@ mod tests {
 
     /// The retention sweep reaps a terminal row's staging and prunes only the
     /// older generations of a live one, reading the fence from the rows.
-    #[tokio::test]
-    async fn reap_removes_terminal_staging_and_keeps_the_live_generation() {
+    async fn exercise_reap(db: Database) {
         use ferrofin_db::dialect::Sql;
         use ferrofin_db::transfer::Value;
 
-        let db = test_db().await;
         let share = tempfile::tempdir().expect("temp dir");
         let root = share.path();
         let owner = TranscodeJobOwnership::with_owner(db.clone(), "pod-a");
@@ -547,5 +545,20 @@ mod tests {
             "the live owner's staging is untouched"
         );
         assert!(!stale.exists(), "its older generation is pruned");
+    }
+
+    #[tokio::test]
+    async fn reap_removes_terminal_staging_and_keeps_the_live_generation() {
+        exercise_reap(test_db().await).await;
+    }
+
+    #[tokio::test]
+    async fn reap_removes_terminal_staging_and_keeps_the_live_generation_on_postgres() {
+        let Some(test) = crate::postgres_backend_tests::PostgresTest::new().await else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        exercise_reap(test.db.clone()).await;
+        test.cleanup().await;
     }
 }
