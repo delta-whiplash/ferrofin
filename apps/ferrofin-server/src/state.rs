@@ -3456,6 +3456,14 @@ pub async fn build_app_state(
                 analyze_duration: config.ffmpeg_analyze_duration,
                 probe_size: config.ffmpeg_probe_size,
             },
+            // One owner per transcode output across pods, fenced, is HA
+            // behaviour a SQLite file cannot have: the single process keeps
+            // its in-memory registry there.
+            ownership: (!db.is_sqlite()).then(|| {
+                std::sync::Arc::new(
+                    ferrofin_core::ha_transcodes::TranscodeJobOwnership::new((*db).clone()),
+                ) as std::sync::Arc<dyn ferrofin_traits::media_encoding::TranscodeOwnership>
+            }),
         },
     );
     let state = state

@@ -1509,6 +1509,9 @@ where
     fn begin_draining(&self) {
         self.draining
             .store(true, std::sync::atomic::Ordering::Release);
+        // The transcode manager stops renewing its ownership rows: the drain
+        // commits their resume cursor and releases their leases.
+        self.manager.begin_draining();
     }
 
     async fn shutdown(&self) {

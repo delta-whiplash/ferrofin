@@ -516,6 +516,90 @@ pub trait TranscodeManager: Send + Sync {
 /// Compile-time assertion that [`TranscodeManager`] is object-safe.
 fn _assert_object_safe_transcode_manager(_: &dyn TranscodeManager) {}
 
+/// The identity of one transcode job in the cluster's ownership table
+/// (`FerrofinTranscodeJobs`), keyed by the deterministic planner output id.
+///
+/// Built by the transcode manager from the output path it was asked to write
+/// (`apps/ferrofin-server/src/planner.rs` names the playlist
+/// `{output_id}.m3u8`), so a second identical request names the same row.
+#[derive(Debug, Clone, Copy)]
+pub struct TranscodeJobDescriptor<'a> {
+    /// The deterministic planner output id (the playlist's file stem).
+    pub output_id: &'a str,
+    /// The playback session the job serves.
+    pub play_session_id: Option<&'a str>,
+    /// The device it plays on.
+    pub device_id: Option<&'a str>,
+    /// The user it plays for, as the stored GUID string.
+    pub user_id: Option<&'a str>,
+    /// The directory this generation writes into.
+    pub staging_dir: &'a str,
+    /// The playlist/output path the generation publishes.
+    pub playlist_path: &'a str,
+    /// A hash of the ffmpeg arguments, recording what was asked for.
+    pub args_hash: Option<&'a str>,
+}
+
+/// Cross-pod transcode ownership: one owner per output, fenced writes.
+///
+/// The row, lease, fence and handoff live in `ferrofin-db`
+/// (`cluster_transcodes`) and this is the runtime the transcode manager drives
+/// (`docs/investigations/postgres-ha-state-design.md`, section 4.10). The
+/// manager claims before starting ffmpeg, heartbeats while it runs (committing
+/// the last completed segment), stops the process when a heartbeat finds the
+/// fence lost, and releases on teardown. A second identical request attaches
+/// to the existing owner instead of starting a second ffmpeg.
+///
+/// On SQLite (and in unit tests) no implementation is installed and the
+/// manager keeps its single-process behaviour.
+#[async_trait]
+pub trait TranscodeOwnership: Send + Sync {
+    /// This pod's instance id, the row's `OwnerInstanceId`.
+    fn owner(&self) -> &str;
+
+    /// Claims `job` for [`Self::owner`] for `ttl_ms`, returning the fence
+    /// token, or `None` when another pod holds an unexpired lease (attach).
+    ///
+    /// # Errors
+    /// A database error.
+    async fn claim(
+        &self,
+        job: &TranscodeJobDescriptor<'_>,
+        ttl_ms: i64,
+    ) -> Result<Option<i64>, ServiceError>;
+
+    /// Renews `output_id`'s lease as `token`'s holder, recording
+    /// `completed_segment` when the caller has one. `false` means the fence
+    /// was lost and the caller must stop writing.
+    ///
+    /// # Errors
+    /// A database error.
+    async fn heartbeat(
+        &self,
+        output_id: &str,
+        token: i64,
+        completed_segment: Option<i64>,
+        ttl_ms: i64,
+    ) -> Result<bool, ServiceError>;
+
+    /// Ends `output_id`'s generation (`failed` selects the state) and releases
+    /// the lease, keeping the row's cursor for a successor. `false` means the
+    /// fence was lost.
+    ///
+    /// # Errors
+    /// A database error.
+    async fn finish(
+        &self,
+        output_id: &str,
+        token: i64,
+        failed: bool,
+        error: Option<&str>,
+    ) -> Result<bool, ServiceError>;
+}
+
+/// Compile-time assertion that [`TranscodeOwnership`] is object-safe.
+fn _assert_object_safe_transcode_ownership(_: &dyn TranscodeOwnership) {}
+
 /// Extracts and converts subtitle tracks via ffmpeg.
 ///
 /// Port of `ISubtitleEncoder`. The domain `BaseItem` receiver of `GetSubtitles`

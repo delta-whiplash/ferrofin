@@ -41,7 +41,7 @@ use ferrofin_traits::filesystem::OpenedFile;
 use ferrofin_traits::library::MediaSourceManager;
 use ferrofin_traits::media_encoding::SubtitleEncoder;
 use ferrofin_traits::media_encoding::{
-    AttachmentExtractor, HlsStreamManager, MediaEncoder, MediaInfoRequest,
+    AttachmentExtractor, HlsStreamManager, MediaEncoder, MediaInfoRequest, TranscodeOwnership,
 };
 use ferrofin_traits::persistence::KeyframeRepository;
 use ferrofin_traits::system::PathManager;
@@ -80,6 +80,10 @@ pub struct MediaEncodingExtras {
     /// The `-analyzeduration` / `-probesize` transcode inputs read with; see
     /// [`crate::config::Config::ffmpeg_probe_size`].
     pub input_analysis: InputAnalysis,
+    /// The cluster's transcode ownership table. `Some` only when the process
+    /// shares a database with other pods (PostgreSQL); on SQLite the
+    /// single-process registry is the whole truth.
+    pub ownership: Option<Arc<dyn TranscodeOwnership>>,
 }
 
 /// The playlist generator's encoding options: the live configuration, as
@@ -383,11 +387,16 @@ pub fn build_media_encoding(
     if cleared > 0 {
         tracing::info!(deleted = cleared, "cleared the transcode cache");
     }
-    let manager = Arc::new(
-        TranscodeManagerImpl::new(reporter)
-            .with_encoding_configuration(config)
-            .with_transcode_limits(extras.transcode_limits),
-    );
+    let transcode_manager = TranscodeManagerImpl::new(reporter)
+        .with_encoding_configuration(config)
+        .with_transcode_limits(extras.transcode_limits);
+    // With a shared database, a job claims its output's row before ffmpeg
+    // starts; the single-process registry stays the truth on SQLite.
+    let transcode_manager = match extras.ownership {
+        Some(ownership) => transcode_manager.with_ownership(ownership),
+        None => transcode_manager,
+    };
+    let manager = Arc::new(transcode_manager);
     // The idle reaper kills any transcode whose consumers vanished without a
     // stop report (a disconnected cast receiver, a killed browser tab): no
     // active segment request and no session ping within the job's ping timeout
@@ -1389,6 +1398,7 @@ mod tests {
                 keyframes: None,
                 transcode_limits: TranscodeLimits::default(),
                 input_analysis: InputAnalysis::default(),
+                ownership: None,
             },
         );
     }
@@ -1436,6 +1446,7 @@ mod tests {
                 keyframes: None,
                 transcode_limits: TranscodeLimits::default(),
                 input_analysis: InputAnalysis::default(),
+                ownership: None,
             },
         );
         assert!(!job.join("0123abcd0.mp4").exists());
@@ -1761,6 +1772,7 @@ mod tests {
                 keyframes: None,
                 transcode_limits: TranscodeLimits::default(),
                 input_analysis: InputAnalysis::default(),
+                ownership: None,
             },
         );
 
