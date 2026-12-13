@@ -605,15 +605,17 @@ where
         self.owned_playlist(canonical).await.0
     }
 
-    /// The resume floor of `canonical`'s current generation: no job may start
-    /// below it, because a takeover resumes at the previous generation's last
-    /// committed segment + 1 and segment numbers are never rewritten (D4).
-    /// `0` when no row names a generation.
-    async fn resume_floor(&self, canonical: &Path) -> i64 {
+    /// The resume cursor of `canonical`'s current generation: `(RunStartSegment,
+    /// CompletedSegment)`, `(0, -1)` when no row names one. A job may never
+    /// start below `RunStartSegment` (a takeover resumes there), nor rewrite a
+    /// segment number at or below `CompletedSegment` (D4).
+    async fn generation_cursor(&self, canonical: &Path) -> (i64, i64) {
         self.manager
             .transcode_generation(canonical)
             .await
-            .map_or(0, |generation| generation.run_start_segment)
+            .map_or((0, -1), |generation| {
+                (generation.run_start_segment, generation.completed_segment)
+            })
     }
 
     /// The plan of a transcode starting at segment `segment_id`.
@@ -706,12 +708,13 @@ where
         let mut plan = None;
 
         // A generation never writes below where it started (a takeover resumes
-        // after the previous generation's last commit, D4), so a request for an
-        // older segment that is not on the share is stale, not a restart: 404,
-        // never a new ffmpeg re-numbering into segments a client may still
-        // fetch from an earlier generation.
-        let floor = self.resume_floor(&playlist_path).await;
-        if i64::from(segment_id) < floor {
+        // after the previous generation's last commit, D4), nor rewrites a
+        // number it already committed: a request for an older segment that is
+        // not on the share is stale, not a restart, so it is a 404 - never a
+        // new ffmpeg re-numbering into segments a client may still fetch from
+        // an earlier generation.
+        let (run_start, completed) = self.generation_cursor(&playlist_path).await;
+        if i64::from(segment_id) < run_start.max(completed + 1) {
             return Err(ServiceError::not_found("transcode segment not found"));
         }
 
@@ -884,9 +887,9 @@ where
             .plan(request, is_audio, Some(0), PlaylistKind::Vod)
             .await?;
         let ext = segment_file_extension(&plan.segment_container);
-        // The init is never published to the shared directory (a successor writes
-        // its own: the moov edit list encodes the start offset), so it is read
-        // from the generation the row names.
+        // The init belongs to the generation's first segment, not to its last
+        // commit: it encodes the start offset of the segments the generation's
+        // playlist lists from the beginning.
         let (served_playlist, generation) = self.owned_playlist(&plan.playlist_path).await;
         let floor = generation.map_or(0, |generation| generation.run_start_segment);
         let mut init_path = init_segment_file(&served_playlist, ext);
