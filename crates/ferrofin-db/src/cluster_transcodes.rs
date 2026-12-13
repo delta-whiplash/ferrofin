@@ -106,8 +106,9 @@ fn bind_optional_text(sql: &mut Sql, value: Option<&str>) {
     }
 }
 
-/// Claims `job.output_id` for `job.owner_instance_id`, returning the new fence,
-/// or `None` when another owner's unexpired lease holds it.
+/// Claims `job.output_id` for `job.owner_instance_id`, returning the new fence
+/// and the resume cursor it inherits, or `None` when another owner's unexpired
+/// lease holds it.
 ///
 /// # Errors
 /// A database error.
@@ -115,7 +116,7 @@ pub async fn acquire(
     exec: &mut impl DbExec,
     job: &TranscodeJob,
     ttl_ms: i64,
-) -> Result<Option<i64>, ExecError> {
+) -> Result<Option<(i64, i64)>, ExecError> {
     let now = now_ms(exec.dialect());
     let mut sql = Sql::new(format!(
         r#"INSERT INTO "FerrofinTranscodeJobs"
@@ -137,7 +138,7 @@ pub async fn acquire(
                "Error"           = NULL
             WHERE "FerrofinTranscodeJobs"."OwnerInstanceId" IS NULL
                OR "FerrofinTranscodeJobs"."LeaseExpiresAtMs" <= {now}
-           RETURNING "FencingToken""#
+           RETURNING "FencingToken", "CompletedSegment""#
     ));
     sql.bind(Value::Text(job.output_id.clone()));
     bind_optional_text(&mut sql, job.play_session_id.as_deref());
@@ -149,7 +150,39 @@ pub async fn acquire(
     sql.bind(Value::Text(job.playlist_path.clone()));
     bind_optional_text(&mut sql, job.args_hash.as_deref());
     let rows = exec.fetch_all(&sql).await?;
-    Ok(rows.first().and_then(|row| row.integer("FencingToken")))
+    Ok(rows.first().and_then(|row| {
+        Some((
+            row.integer("FencingToken")?,
+            row.integer("CompletedSegment")?,
+        ))
+    }))
+}
+
+/// Names `token`'s generation for `output_id`: its staging directory and the
+/// playlist it publishes. Fenced, so a stale owner cannot retarget a successor's
+/// generation. `false` means the fence was lost.
+///
+/// # Errors
+/// A database error.
+pub async fn set_generation(
+    exec: &mut impl DbExec,
+    output_id: &str,
+    owner: &str,
+    token: i64,
+    staging_dir: &str,
+    playlist_path: &str,
+) -> Result<bool, ExecError> {
+    let mut sql = Sql::new(
+        r#"UPDATE "FerrofinTranscodeJobs"
+              SET "StagingDir" = ?, "PlaylistPath" = ?
+            WHERE "OutputId" = ? AND "OwnerInstanceId" = ? AND "FencingToken" = ?"#,
+    );
+    sql.bind(Value::Text(staging_dir.to_owned()));
+    sql.bind(Value::Text(playlist_path.to_owned()));
+    sql.bind(Value::Text(output_id.to_owned()));
+    sql.bind(Value::Text(owner.to_owned()));
+    sql.bind(Value::Integer(token));
+    Ok(exec.execute(&sql).await? == 1)
 }
 
 /// Renews the lease and records the last published segment; `false` means the

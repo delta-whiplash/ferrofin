@@ -532,12 +532,54 @@ pub struct TranscodeJobDescriptor<'a> {
     pub device_id: Option<&'a str>,
     /// The user it plays for, as the stored GUID string.
     pub user_id: Option<&'a str>,
-    /// The directory this generation writes into.
+    /// The transcode root the output's directory tree lives under
+    /// (`{transcode_root}/{output_id}/gen-{fence}`).
     pub staging_dir: &'a str,
-    /// The playlist/output path the generation publishes.
+    /// The playlist/output path a single process would publish.
     pub playlist_path: &'a str,
     /// A hash of the ffmpeg arguments, recording what was asked for.
     pub args_hash: Option<&'a str>,
+}
+
+/// One generation of a transcode output: the fence that owns it and where it
+/// writes.
+///
+/// Every acquisition gets its own directory, `{transcode_root}/{output_id}/
+/// gen-{fence:010}`, so a stale owner's writes can never land where the current
+/// generation is read from (`docs/investigations/postgres-transcode-design.md`,
+/// section 5.2). The fence is zero-padded, so a lexical sort of the directory
+/// names is numeric.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscodeGeneration {
+    /// The fence that owns this generation.
+    pub fence: i64,
+    /// The generation's staging directory on the share.
+    pub staging_dir: String,
+    /// The playlist this generation writes.
+    pub playlist_path: String,
+    /// The last segment committed under the fence (`-1` = none).
+    pub completed_segment: i64,
+}
+
+impl TranscodeGeneration {
+    /// The name of `fence`'s directory: `gen-` and the fence zero-padded to ten
+    /// digits, so a lexical sort is numeric.
+    #[must_use]
+    pub fn directory_name(fence: i64) -> String {
+        format!("gen-{fence:010}")
+    }
+
+    /// `fence`'s staging directory: `{root}/{output_id}/gen-{fence:010}`.
+    #[must_use]
+    pub fn directory(root: &std::path::Path, output_id: &str, fence: i64) -> std::path::PathBuf {
+        root.join(output_id).join(Self::directory_name(fence))
+    }
+
+    /// The fence a `gen-*` directory name names, or `None` for any other name.
+    #[must_use]
+    pub fn fence_from_name(name: &str) -> Option<i64> {
+        name.strip_prefix("gen-")?.parse().ok()
+    }
 }
 
 /// Cross-pod transcode ownership: one owner per output, fenced writes.
@@ -557,8 +599,13 @@ pub trait TranscodeOwnership: Send + Sync {
     /// This pod's instance id, the row's `OwnerInstanceId`.
     fn owner(&self) -> &str;
 
-    /// Claims `job` for [`Self::owner`] for `ttl_ms`, returning the fence
-    /// token, or `None` when another pod holds an unexpired lease (attach).
+    /// Claims `job` for [`Self::owner`] for `ttl_ms`, returning the generation
+    /// this process owns, or `None` when another pod holds an unexpired lease
+    /// (attach).
+    ///
+    /// A successful claim fences a new generation (or re-enters this process's
+    /// own), names its staging directory, and prunes older generations of the
+    /// output.
     ///
     /// # Errors
     /// A database error.
@@ -566,7 +613,15 @@ pub trait TranscodeOwnership: Send + Sync {
         &self,
         job: &TranscodeJobDescriptor<'_>,
         ttl_ms: i64,
-    ) -> Result<Option<i64>, ServiceError>;
+    ) -> Result<Option<TranscodeGeneration>, ServiceError>;
+
+    /// The generation currently named by `output_id`'s row, for a reader that
+    /// serves its playlist, init or segments. `None` when no row exists (or the
+    /// cluster table is not in use).
+    ///
+    /// # Errors
+    /// A database error.
+    async fn current(&self, output_id: &str) -> Result<Option<TranscodeGeneration>, ServiceError>;
 
     /// Renews `output_id`'s lease as `token`'s holder, recording
     /// `completed_segment` when the caller has one. `false` means the fence

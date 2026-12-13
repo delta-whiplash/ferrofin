@@ -1475,7 +1475,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                 args_hash: Some(&args_hash),
             };
             match ownership.claim(&descriptor, TRANSCODE_LEASE_TTL_MS).await {
-                Ok(Some(token)) => {
+                Ok(Some(generation)) => {
                     self.ownership_jobs
                         .lock()
                         .expect("ownership lock poisoned")
@@ -1483,7 +1483,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                             ownership_key(&handle.path),
                             JobOwnership {
                                 output_id: output_id.clone(),
-                                token,
+                                token: generation.fence,
                                 completed_segment: None,
                                 last_heartbeat: Instant::now(),
                                 lost: false,
@@ -3576,14 +3576,44 @@ mod start_ffmpeg_tests {
             &self,
             job: &ferrofin_traits::media_encoding::TranscodeJobDescriptor<'_>,
             _ttl_ms: i64,
-        ) -> Result<Option<i64>, ferrofin_traits::error::ServiceError> {
+        ) -> Result<
+            Option<ferrofin_traits::media_encoding::TranscodeGeneration>,
+            ferrofin_traits::error::ServiceError,
+        > {
             self.claims.lock().unwrap().push(job.output_id.to_owned());
             let mut rows = self.rows.lock().unwrap();
             if rows.contains_key(job.output_id) {
                 return Ok(None);
             }
             rows.insert(job.output_id.to_owned(), 1);
-            Ok(Some(1))
+            let staging = ferrofin_traits::media_encoding::TranscodeGeneration::directory(
+                std::path::Path::new(job.staging_dir),
+                job.output_id,
+                1,
+            );
+            Ok(Some(ferrofin_traits::media_encoding::TranscodeGeneration {
+                fence: 1,
+                playlist_path: staging
+                    .join(
+                        std::path::Path::new(job.playlist_path)
+                            .file_name()
+                            .unwrap_or_default(),
+                    )
+                    .to_string_lossy()
+                    .into_owned(),
+                staging_dir: staging.to_string_lossy().into_owned(),
+                completed_segment: -1,
+            }))
+        }
+
+        async fn current(
+            &self,
+            _output_id: &str,
+        ) -> Result<
+            Option<ferrofin_traits::media_encoding::TranscodeGeneration>,
+            ferrofin_traits::error::ServiceError,
+        > {
+            Ok(None)
         }
 
         async fn heartbeat(
