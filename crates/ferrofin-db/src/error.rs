@@ -25,6 +25,15 @@ pub enum DbError {
     #[error("database error: {0}")]
     Sqlx(#[from] sqlx::Error),
 
+    /// A database URL names a backend Ferrofin does not have.
+    #[error(
+        "unsupported database URL scheme `{scheme}`: use sqlite://, sqlite:, postgres:// or postgresql://"
+    )]
+    UnsupportedDatabaseUrl {
+        /// The scheme the URL starts with, e.g. `mysql`.
+        scheme: String,
+    },
+
     /// Another process already has this SQLite database open (`HA-17`).
     #[error(
         "the SQLite database {path} is already open in another process ({holder}); \

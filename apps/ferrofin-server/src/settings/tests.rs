@@ -180,6 +180,7 @@ pub(super) fn sample(spec: &SettingSpec) -> String {
         "wasm_private_http_allow" => "\"*\"".to_owned(),
         "ffmpeg_analyze_duration" => "\"8M\"".to_owned(),
         "ffmpeg_probe_size" => "\"32M\"".to_owned(),
+        "database_url" => "\"sqlite:///sample.db\"".to_owned(),
         _ => match spec.kind {
             // The value that is not the default, so setting it changes something.
             SettingKind::Bool => (spec.default != "true").to_string(),
@@ -406,6 +407,7 @@ const TABS: &[(Group, &[&str])] = &[
         Group::System,
         &[
             "data_dir",
+            "database_url",
             "config_dir",
             "cache_dir",
             "web_dir",
@@ -978,6 +980,7 @@ fn read_only_settings_carry_their_note_whatever_sets_them() {
     let report = report(&load(data.cli(), &env), &env);
     let notes = [
         ("data_dir", SET_AT_STARTUP),
+        ("database_url", SET_AT_STARTUP),
         ("config_dir", SET_AT_STARTUP),
         ("cache_dir", SET_AT_STARTUP),
         ("web_dir", SET_AT_STARTUP),

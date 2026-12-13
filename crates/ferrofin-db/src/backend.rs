@@ -71,6 +71,25 @@ impl DatabaseBackend {
             Self::Postgres => "postgres",
         }
     }
+
+    /// The backend a connection URL names: `sqlite:` (a file or `:memory:`) is
+    /// SQLite, `postgres://` and `postgresql://` are PostgreSQL.
+    ///
+    /// # Errors
+    /// [`DbError::UnsupportedDatabaseUrl`] for any other scheme. The error
+    /// names the scheme only, never the URL, which may carry a password.
+    pub fn from_url(url: &str) -> crate::Result<Self> {
+        let trimmed = url.trim();
+        if trimmed.starts_with("sqlite:") {
+            Ok(Self::Sqlite)
+        } else if trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://") {
+            Ok(Self::Postgres)
+        } else {
+            Err(crate::DbError::UnsupportedDatabaseUrl {
+                scheme: trimmed.split(':').next().unwrap_or_default().to_owned(),
+            })
+        }
+    }
 }
 
 impl fmt::Display for DatabaseBackend {
@@ -141,6 +160,39 @@ mod tests {
         assert_eq!(DatabaseBackend::Sqlite.as_str(), "sqlite");
         assert_eq!(DatabaseBackend::Postgres.as_str(), "postgres");
         assert_eq!(DatabaseBackend::Postgres.to_string(), "postgres");
+    }
+
+    /// `PG-01`: every accepted URL form, and the typed refusal of another.
+    #[test]
+    fn backend_from_url_names_the_backend() {
+        for url in [
+            "sqlite:///srv/ferrofin.db",
+            "sqlite:ferrofin.db",
+            "sqlite::memory:",
+        ] {
+            assert_eq!(
+                DatabaseBackend::from_url(url).unwrap(),
+                DatabaseBackend::Sqlite
+            );
+        }
+        for url in [
+            "postgres://u:p@127.0.0.1:5432/d",
+            "postgresql://u@h/d",
+            "  postgres://u@h/d  ",
+        ] {
+            assert_eq!(
+                DatabaseBackend::from_url(url).unwrap(),
+                DatabaseBackend::Postgres
+            );
+        }
+        let err = DatabaseBackend::from_url("mysql://u:secret@h/d").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "unsupported database URL scheme `mysql`: use sqlite://, sqlite:, postgres:// or \
+             postgresql://"
+        );
+        // The refusal never repeats the URL, which may carry a password.
+        assert!(!err.to_string().contains("secret"));
     }
 
     #[test]

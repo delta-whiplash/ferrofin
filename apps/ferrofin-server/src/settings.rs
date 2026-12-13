@@ -1468,6 +1468,21 @@ pub static SETTINGS: &[SettingSpec] = &[
         ..ROW
     },
     SettingSpec {
+        key: "database_url",
+        env: Some("FERROFIN_DATABASE_URL"),
+        flag: Some("--database-url"),
+        label: "Database",
+        group: Group::System,
+        kind: SettingKind::Text,
+        access: SettingAccess::ReadOnly(SET_AT_STARTUP),
+        applies: Applies::ProcessRestart,
+        default: "SQLite at {data_dir}/ferrofin.db",
+        description: "Connection URL: sqlite:///path/to.db, or \
+                      postgres://user:password@host:5432/database.",
+        running: |c| json!(c.database_url),
+        ..ROW
+    },
+    SettingSpec {
         key: "config_dir",
         env: Some("FERROFIN_CONFIG_DIR"),
         label: "Configuration directory",
@@ -1688,6 +1703,7 @@ impl Env for NoVariables {
 fn flag_set(cli: &Cli, key: &str) -> bool {
     match key {
         "data_dir" => cli.data_dir.is_some(),
+        "database_url" => cli.database_url.is_some(),
         "bind_addr" => cli.bind_addr.is_some(),
         "port" => cli.port.is_some(),
         "published_url" => cli.published_url.is_some(),

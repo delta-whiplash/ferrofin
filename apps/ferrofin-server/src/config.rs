@@ -92,6 +92,12 @@ pub struct Cli {
     #[arg(long = "data-dir", value_name = "DIR", global = true)]
     pub data_dir: Option<PathBuf>,
 
+    /// Database to use, as a connection URL: `sqlite:///path/to.db` (the
+    /// default, under the data directory) or `postgres://user:pass@host/db`
+    /// (overrides `FERROFIN_DATABASE_URL`).
+    #[arg(long = "database-url", value_name = "URL")]
+    pub database_url: Option<String>,
+
     /// Address to bind the HTTP listener to (overrides `FERROFIN_BIND_ADDR`).
     #[arg(long = "bind", value_name = "ADDR")]
     pub bind_addr: Option<String>,
@@ -156,6 +162,7 @@ const KEYS_NOT_NAMED_BY_STEM: &[(&str, &str)] = &[
 #[serde(default)]
 struct FileConfig {
     data_dir: Option<PathBuf>,
+    database_url: Option<String>,
     config_dir: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
     web_dir: Option<PathBuf>,
@@ -632,6 +639,14 @@ pub struct Config {
     /// Administrator password seeded on a fresh install. Empty forces a
     /// password change on first login.
     pub admin_password: String,
+
+    /// The database to use, as a connection URL, when the operator set one:
+    /// `--database-url` / `FERROFIN_DATABASE_URL` / `database_url` in
+    /// `config.toml` (in that precedence). `None` keeps SQLite at
+    /// [`database_path`](Self::database_path). `postgres://` and
+    /// `postgresql://` select PostgreSQL, `sqlite:` SQLite; any other scheme
+    /// is refused at load.
+    pub database_url: Option<String>,
 
     /// SQLite connection-pool size override. `None` = `auto` (the sizing
     /// formula in `ferrofin_db`). Resolved `FERROFIN_DB_POOL` env > `db_pool` in
@@ -1273,6 +1288,13 @@ impl Config {
 
         let db_pool = resolve_db_pool(env, file.db_pool)?;
         let db_statement_cache = resolve_statement_cache(env, file.db_statement_cache)?;
+        let database_url = cli
+            .database_url
+            .or_else(|| env.var("FERROFIN_DATABASE_URL"))
+            .or(file.database_url)
+            .filter(|url| !url.trim().is_empty())
+            .map(|url| validate_database_url(&url))
+            .transpose()?;
         let item_values_write_chunk = resolve_clamped(
             env,
             "FERROFIN_ITEM_VALUES_WRITE_CHUNK",
@@ -1364,6 +1386,7 @@ impl Config {
             log_format,
             admin_user,
             admin_password,
+            database_url,
             db_pool,
             db_statement_cache,
             item_values_write_chunk,
@@ -1732,8 +1755,9 @@ impl Config {
     /// unapplied until the process restarts.
     ///
     /// Held for the process's life: the data, configuration and cache
-    /// directories (the database, configuration and caches never move under a
-    /// running process), the log filter and format (`init_tracing` installs
+    /// directories and the database URL (the database, configuration and
+    /// caches never move under a running process), the log filter and format
+    /// (`init_tracing` installs
     /// them once), and
     /// the scan-duration histogram buckets (the metrics pipeline installs them
     /// once; kept even before metrics were first enabled, so the setting
@@ -1752,6 +1776,12 @@ impl Config {
             &mut kept,
         );
         keep_running(&mut next.cache_dir, &self.cache_dir, "cache_dir", &mut kept);
+        keep_running(
+            &mut next.database_url,
+            &self.database_url,
+            "database_url",
+            &mut kept,
+        );
         keep_running(&mut next.log_level, &self.log_level, "log_level", &mut kept);
         keep_running(
             &mut next.log_format,
@@ -1776,11 +1806,15 @@ impl Config {
         (next, kept)
     }
 
-    /// The `sqlite:` connection URL for [`Config::database_path`], suitable for
-    /// `ferrofin_db::Database::connect`.
+    /// The connection URL the server opens: [`Self::database_url`] when the
+    /// operator set one (`--database-url` / `FERROFIN_DATABASE_URL` /
+    /// `config.toml`), else the `sqlite:` URL for [`Config::database_path`],
+    /// suitable for `ferrofin_db::Database::connect`.
     #[must_use]
     pub fn database_url(&self) -> String {
-        format!("sqlite://{}", self.database_path().display())
+        self.database_url
+            .clone()
+            .unwrap_or_else(|| format!("sqlite://{}", self.database_path().display()))
     }
 
     /// A minimal [`Config`] for tests: all directories under `root`, empty
@@ -1855,6 +1889,7 @@ impl Config {
             log_format: LogFormat::Json,
             admin_user: "admin".to_owned(),
             admin_password: String::new(),
+            database_url: None,
             db_pool: None,
             db_statement_cache: None,
             item_values_write_chunk:
@@ -2209,6 +2244,17 @@ fn parse_bucket_list(raw: &str) -> Vec<f64> {
     raw.split(',')
         .map(|entry| entry.trim().parse().unwrap_or(f64::NAN))
         .collect()
+}
+
+/// Resolves the database URL override, highest precedence first:
+/// `--database-url`, `FERROFIN_DATABASE_URL`, `database_url` in `config.toml`;
+/// `None` keeps SQLite under the data directory. Then checks the scheme (see
+/// [`ferrofin_db::backend::DatabaseBackend::from_url`]).
+fn validate_database_url(raw: &str) -> anyhow::Result<String> {
+    let url = raw.trim().to_owned();
+    ferrofin_db::backend::DatabaseBackend::from_url(&url)
+        .map(|_| url)
+        .map_err(|error| anyhow::anyhow!("invalid database_url: {error}"))
 }
 
 /// Resolves the SQLite pool-size override: `FERROFIN_DB_POOL` env (integer or
@@ -2834,6 +2880,82 @@ mod tests {
             PathBuf::from("/srv/ferrofin/ferrofin.db")
         );
         assert_eq!(cfg.database_url(), "sqlite:///srv/ferrofin/ferrofin.db");
+    }
+
+    /// `PG-01`: the flag wins over the variable, which wins over the file,
+    /// and every accepted URL form is taken as written.
+    #[test]
+    fn database_url_resolves_flag_then_env_then_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = dir.path().join("config.toml");
+        std::fs::write(&toml, "database_url = \"postgres://file@h/file\"\n").unwrap();
+        let env = FakeEnv::new().with("FERROFIN_DATABASE_URL", "postgres://env@h/env");
+        let cli = Cli {
+            config_file: Some(toml),
+            database_url: Some("postgres://flag@h/flag".to_owned()),
+            ..Cli::default()
+        };
+        assert_eq!(
+            Config::load_from(cli, &env).unwrap().database_url(),
+            "postgres://flag@h/flag"
+        );
+        assert_eq!(
+            Config::load_from(
+                Cli {
+                    config_file: Some(dir.path().join("config.toml")),
+                    ..Cli::default()
+                },
+                &env
+            )
+            .unwrap()
+            .database_url(),
+            "postgres://env@h/env"
+        );
+        assert_eq!(
+            Config::load_from(
+                Cli {
+                    config_file: Some(dir.path().join("config.toml")),
+                    ..Cli::default()
+                },
+                &FakeEnv::new()
+            )
+            .unwrap()
+            .database_url(),
+            "postgres://file@h/file"
+        );
+    }
+
+    /// `PG-01`: the accepted URL forms, the default, and the typed refusal of
+    /// another scheme.
+    #[test]
+    fn database_url_forms() {
+        for url in [
+            "sqlite:///srv/a.db",
+            "sqlite:a.db",
+            "sqlite::memory:",
+            "postgres://u:p@h:5432/d",
+            "postgresql://u@h/d",
+        ] {
+            let env = FakeEnv::new().with("FERROFIN_DATABASE_URL", url);
+            let cfg = Config::load_from(Cli::default(), &env).unwrap();
+            assert_eq!(cfg.database_url(), url);
+        }
+        // Unset: SQLite under the data directory.
+        let cfg = Config::load_from(Cli::default(), &FakeEnv::new()).unwrap();
+        assert_eq!(cfg.database_url, None);
+        assert!(cfg.database_url().starts_with("sqlite:///"));
+
+        let env = FakeEnv::new().with("FERROFIN_DATABASE_URL", "mysql://h/d");
+        let err = Config::load_from(Cli::default(), &env).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unsupported database URL scheme `mysql`"),
+            "{err}"
+        );
+        // A blank value is unset, not an error.
+        let env = FakeEnv::new().with("FERROFIN_DATABASE_URL", "  ");
+        let cfg = Config::load_from(Cli::default(), &env).unwrap();
+        assert_eq!(cfg.database_url, None);
     }
 
     #[test]
