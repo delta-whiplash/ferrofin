@@ -88,6 +88,109 @@ pub fn prune_generations(root: &Path, output_id: &str, keep_fence: i64) -> usize
     removed
 }
 
+/// How long a terminal output's generation staging is kept for clients that may
+/// still be finishing playback, before the retention sweep removes it. The
+/// design's terminal retention (24 h) matches the transcode directory sweep.
+pub const GENERATION_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// The fence a row's staging directory names, if it is a generation.
+fn generation_fence(row: &TranscodeJob) -> Option<i64> {
+    let name = Path::new(&row.staging_dir).file_name()?.to_str()?;
+    TranscodeGeneration::fence_from_name(name)
+}
+
+/// Removes orphaned generation staging under `root`.
+///
+/// A row's current generation is never removed, nor is anything at or above its
+/// fence: only a terminal row past [`GENERATION_RETENTION_MS`] loses its whole
+/// output directory, and a live row only its older generations. An output
+/// directory no row names is removed once it has not changed for the retention.
+/// With the database unreachable nothing is removed. Returns how many
+/// directories went.
+pub async fn reap_generations(db: &Database, root: &Path, retention_ms: i64) -> usize {
+    let Ok(mut connection) = db.acquire_writer().await else {
+        return 0;
+    };
+    let now = match connection
+        .fetch_all(&ferrofin_db::dialect::Sql::new(format!(
+            r#"SELECT CAST({} AS INTEGER) AS "Now""#,
+            ferrofin_db::dialect::now_ms(connection.dialect())
+        )))
+        .await
+    {
+        Ok(rows) => rows.first().and_then(|row| row.integer("Now")).unwrap_or(0),
+        Err(_) => return 0,
+    };
+    let Ok(rows) = cluster_transcodes::all(&mut connection).await else {
+        return 0;
+    };
+    let mut removed = 0;
+    let mut named = std::collections::HashSet::new();
+    for row in &rows {
+        named.insert(row.output_id.clone());
+        let Some(fence) = generation_fence(row) else {
+            continue;
+        };
+        let terminal = matches!(row.state.as_str(), "finished" | "failed")
+            && row.owner_instance_id.is_none()
+            && row.lease_expires_at_ms <= now;
+        if terminal && now.saturating_sub(row.heartbeat_at_ms) > retention_ms {
+            removed += remove_output(root, &row.output_id);
+        } else {
+            removed += prune_generations(root, &row.output_id, fence);
+        }
+    }
+    // Directories no row names any more (a row deleted by a rollback or a
+    // version that did not know them): age alone decides.
+    if let Ok(entries) = std::fs::read_dir(root) {
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_millis(
+                u64::try_from(retention_ms).unwrap_or(0),
+            ))
+            .unwrap_or(std::time::UNIX_EPOCH);
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if named.contains(name) {
+                continue;
+            }
+            let untouched = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|modified| modified < cutoff);
+            if untouched {
+                removed += remove_output(root, name);
+            }
+        }
+    }
+    removed
+}
+
+/// Removes one output's whole generation tree, returning how many directories
+/// went (0 when it is already gone or cannot be removed).
+fn remove_output(root: &Path, output_id: &str) -> usize {
+    let dir = root.join(output_id);
+    let gens = std::fs::read_dir(&dir).map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .count()
+    });
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => gens,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => {
+            tracing::warn!(path = %dir.display(), %error, "could not reap an expired transcode generation");
+            0
+        }
+    }
+}
+
 impl TranscodeJobOwnership {
     /// The ownership runtime for this pod.
     #[must_use]
@@ -156,11 +259,7 @@ impl TranscodeOwnership for TranscodeJobOwnership {
         // directory is the fence, and a stale owner can never retarget it.
         let root = Path::new(job.staging_dir);
         let staging = TranscodeGeneration::directory(root, job.output_id, fence);
-        let playlist = staging.join(
-            Path::new(job.playlist_path)
-                .file_name()
-                .unwrap_or_default(),
-        );
+        let playlist = staging.join(Path::new(job.playlist_path).file_name().unwrap_or_default());
         let (staging, playlist) = (
             staging.to_string_lossy().into_owned(),
             playlist.to_string_lossy().into_owned(),
@@ -191,10 +290,7 @@ impl TranscodeOwnership for TranscodeJobOwnership {
         }))
     }
 
-    async fn current(
-        &self,
-        output_id: &str,
-    ) -> Result<Option<TranscodeGeneration>, ServiceError> {
+    async fn current(&self, output_id: &str) -> Result<Option<TranscodeGeneration>, ServiceError> {
         let mut connection = self.connect().await?;
         let row = cluster_transcodes::by_id(&mut connection, output_id)
             .await
@@ -307,7 +403,9 @@ mod tests {
             "same owner re-enters under the same fence"
         );
         assert_eq!(
-            b.claim(&job("out-1", &root), 60_000).await.expect("attaches"),
+            b.claim(&job("out-1", &root), 60_000)
+                .await
+                .expect("attaches"),
             None,
             "B attaches, never starts"
         );
@@ -395,5 +493,59 @@ mod tests {
         assert!(!output.join("gen-0000000002").exists());
         assert!(output.join("gen-0000000003").exists(), "the live one stays");
         assert!(output.join("not-a-generation").exists());
+    }
+
+    /// The retention sweep reaps a terminal row's staging and prunes only the
+    /// older generations of a live one, reading the fence from the rows.
+    #[tokio::test]
+    async fn reap_removes_terminal_staging_and_keeps_the_live_generation() {
+        use ferrofin_db::dialect::Sql;
+        use ferrofin_db::transfer::Value;
+
+        let db = test_db().await;
+        let share = tempfile::tempdir().expect("temp dir");
+        let root = share.path();
+        let owner = TranscodeJobOwnership::with_owner(db.clone(), "pod-a");
+
+        // A finished output, backdated past retention.
+        let done = owner
+            .claim(&job("out-done", root.to_str().unwrap()), 60_000)
+            .await
+            .expect("claim")
+            .expect("owned");
+        std::fs::create_dir_all(&done.staging_dir).expect("staging");
+        owner
+            .finish("out-done", done.fence, false, None)
+            .await
+            .expect("finish");
+        // A live output with an older generation beside it.
+        let live = owner
+            .claim(&job("out-live", root.to_str().unwrap()), 60_000)
+            .await
+            .expect("claim")
+            .expect("owned");
+        std::fs::create_dir_all(&live.staging_dir).expect("staging");
+        let stale = root.join("out-live").join("gen-0000000000");
+        std::fs::create_dir_all(&stale).expect("stale generation");
+
+        let mut connection = db.acquire_writer().await.expect("writer");
+        let mut backdate = Sql::new(
+            r#"UPDATE "FerrofinTranscodeJobs" SET "HeartbeatAtMs" = 0 WHERE "OutputId" = ?"#,
+        );
+        backdate.bind(Value::Text("out-done".to_owned()));
+        connection.execute(&backdate).await.expect("backdate");
+        drop(connection);
+
+        let removed = super::reap_generations(&db, root, super::GENERATION_RETENTION_MS).await;
+        assert_eq!(removed, 2, "one terminal generation and one stale one");
+        assert!(
+            !root.join("out-done").exists(),
+            "a terminal row past retention is reaped"
+        );
+        assert!(
+            std::path::Path::new(&live.staging_dir).exists(),
+            "the live owner's staging is untouched"
+        );
+        assert!(!stale.exists(), "its older generation is pruned");
     }
 }

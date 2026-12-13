@@ -333,6 +333,18 @@ pub async fn owned(exec: &mut impl DbExec, owner: &str) -> Result<Vec<TranscodeJ
     rows.iter().map(TranscodeJob::from_row).collect()
 }
 
+/// Every job row, for the retention sweep.
+///
+/// # Errors
+/// A database error.
+pub async fn all(exec: &mut impl DbExec) -> Result<Vec<TranscodeJob>, ExecError> {
+    let select = Sql::new(format!(
+        r#"SELECT {COLUMNS} FROM "FerrofinTranscodeJobs" ORDER BY "OutputId""#
+    ));
+    let rows = exec.fetch_all(&select).await?;
+    rows.iter().map(TranscodeJob::from_row).collect()
+}
+
 /// Marks the expired running jobs failed (their owner is gone); the row stays,
 /// and a new owner can still acquire it because its lease is expired. Returns
 /// how many.

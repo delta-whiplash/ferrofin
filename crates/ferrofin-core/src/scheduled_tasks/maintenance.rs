@@ -403,18 +403,33 @@ impl ScheduledTask for DeleteLogFileTask {
 
 /// "Clean Transcode Directory" — deletes transcode files more than one day
 /// old. Port of `DeleteTranscodeFileTask`.
+///
+/// With a database it also reaps the generation staging directories the
+/// ownership table no longer needs ([`crate::ha_transcodes::reap_generations`]):
+/// the daily sweep is where orphaned per-generation directories would otherwise
+/// accumulate forever.
 pub struct DeleteTranscodeFileTask {
     paths: Arc<dyn ServerApplicationPaths>,
     sessions: Arc<dyn SessionManager>,
+    db: Option<ferrofin_db::Database>,
 }
 
 impl DeleteTranscodeFileTask {
     /// Builds the task over the application-paths seam and the session manager
     /// (the sweep is skipped while anything is playing — deleting a live
-    /// stream's segments mid-playback black-screens the client).
+    /// stream's segments mid-playback black-screens the client). The database,
+    /// when given, is only read for the generation reap.
     #[must_use]
-    pub fn new(paths: Arc<dyn ServerApplicationPaths>, sessions: Arc<dyn SessionManager>) -> Self {
-        Self { paths, sessions }
+    pub fn new(
+        paths: Arc<dyn ServerApplicationPaths>,
+        sessions: Arc<dyn SessionManager>,
+        db: Option<ferrofin_db::Database>,
+    ) -> Self {
+        Self {
+            paths,
+            sessions,
+            db,
+        }
     }
 }
 
@@ -459,12 +474,24 @@ impl ScheduledTask for DeleteTranscodeFileTask {
                 .await?,
         );
         let progress = progress.clone();
+        let sweep_dir = dir.clone();
         let deleted = run_sweep(move || {
             let cutoff = SystemTime::now() - std::time::Duration::from_hours(24);
-            delete_files_older_than(&dir, cutoff, &progress, 0.0, 100.0, &|_| false)
+            delete_files_older_than(&sweep_dir, cutoff, &progress, 0.0, 100.0, &|_| false)
         })
         .await?;
         tracing::info!(deleted, "cleaned transcode directory");
+        if let Some(db) = &self.db {
+            let reaped = crate::ha_transcodes::reap_generations(
+                db,
+                &dir,
+                crate::ha_transcodes::GENERATION_RETENTION_MS,
+            )
+            .await;
+            if reaped > 0 {
+                tracing::info!(reaped, "removed expired transcode generation staging");
+            }
+        }
         Ok(())
     }
 }
@@ -1299,7 +1326,7 @@ mod tests {
         backdate(&old, 2);
         let fresh = touch(&transcodes, "live/segment1.ts");
 
-        let task = DeleteTranscodeFileTask::new(paths, idle_sessions());
+        let task = DeleteTranscodeFileTask::new(paths, idle_sessions(), None);
         assert_eq!(task.key(), "DeleteTranscodeFiles");
         let trigger_types: Vec<TaskTriggerInfoType> =
             task.default_triggers().iter().map(|t| t.type_).collect();
@@ -1618,7 +1645,7 @@ mod tests {
         let old = touch(&transcodes, "abc/segment0.ts");
         backdate(&old, 2);
 
-        let task = DeleteTranscodeFileTask::new(paths, playing_sessions());
+        let task = DeleteTranscodeFileTask::new(paths, playing_sessions(), None);
         task.execute(&TaskProgress::default())
             .await
             .expect("skip is Ok");

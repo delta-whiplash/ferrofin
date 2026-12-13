@@ -3206,6 +3206,7 @@ pub async fn build_app_state(
         task_manager.register(Arc::new(maint_tasks::DeleteTranscodeFileTask::new(
             paths_dyn,
             Arc::clone(&sessions),
+            Some(db.clone()),
         )));
         task_manager.register(Arc::new(maint_tasks::OptimizeDatabaseTask::new(
             db.clone(),

@@ -554,6 +554,22 @@ where
         Some(file)
     }
 
+    /// The playlist a reader serves for `canonical`: the current generation's
+    /// when an owner named one, else the planned path.
+    ///
+    /// ffmpeg writes its playlist into the generation's staging directory, and
+    /// a stale owner's stays there: only the row's generation is ever read
+    /// (`docs/investigations/postgres-transcode-design.md`, section 5.4).
+    async fn served_playlist(&self, canonical: &Path) -> PathBuf {
+        self.manager
+            .transcode_generation(canonical)
+            .await
+            .map_or_else(
+                || canonical.to_path_buf(),
+                |generation| PathBuf::from(generation.playlist_path),
+            )
+    }
+
     /// The plan of a transcode starting at segment `segment_id`.
     async fn segment_plan(
         &self,
@@ -812,7 +828,11 @@ where
             .plan(request, is_audio, Some(0), PlaylistKind::Vod)
             .await?;
         let ext = segment_file_extension(&plan.segment_container);
-        let init_path = init_segment_file(&plan.playlist_path, ext);
+        // The init is never published to the shared directory (a successor writes
+        // its own: the moov edit list encodes the start offset), so it is read
+        // from the generation the row names.
+        let mut init_path =
+            init_segment_file(&self.served_playlist(&plan.playlist_path).await, ext);
 
         // Start the transcode at the RESUME segment, not segment 0. The fMP4
         // init header (its moov edit list) encodes the job's start offset, so
@@ -982,6 +1002,10 @@ where
                     return Err(self.failed_start(&playlist_key, e));
                 }
                 started = true;
+                // The start may have fenced a new generation; the init is read
+                // from the one the row names now.
+                init_path =
+                    init_segment_file(&self.served_playlist(&plan.playlist_path).await, ext);
             }
         }
 
@@ -1162,6 +1186,33 @@ where
         Ok((dir, candidate))
     }
 
+    /// The current generation's copy of `path`, for a file the transcode writes
+    /// into its staging directory (the playlist or the fMP4 init). `None` when
+    /// `path` already exists, is not one of those names, or no owner named a
+    /// generation.
+    async fn generation_file(&self, path: &Path) -> Option<PathBuf> {
+        if tokio::fs::try_exists(path).await.unwrap_or(false) {
+            return None;
+        }
+        let name = path.file_name()?.to_str()?;
+        let output_id = if let Some(stem) = name.strip_suffix(".m3u8") {
+            stem.to_owned()
+        } else {
+            Path::new(name)
+                .file_stem()?
+                .to_str()?
+                .strip_suffix("-1")?
+                .to_owned()
+        };
+        let canonical = path.parent()?.join(format!("{output_id}.m3u8"));
+        let generation = self.manager.transcode_generation(&canonical).await?;
+        let candidate = Path::new(&generation.staging_dir).join(name);
+        tokio::fs::try_exists(&candidate)
+            .await
+            .unwrap_or(false)
+            .then_some(candidate)
+    }
+
     /// The playlist lookup of `HlsSegmentController.GetHlsVideoSegmentLegacy`:
     /// the first file at the top of the transcode folder, in the order the
     /// directory lists them, whose extension is the segment's or `.m3u8` and
@@ -1257,8 +1308,11 @@ where
         // behaviour: the file exists, so nothing starts).
         // Planned only to start the job: a reload of a playlist ffmpeg is
         // writing needs just its path (gl-1254).
-        let (playlist_path, segment_container) = self.planner.hls_output(request, false).await?;
-        let playlist_key = playlist_path.to_string_lossy().into_owned();
+        let (planned_playlist, segment_container) = self.planner.hls_output(request, false).await?;
+        // ffmpeg writes the event playlist into its generation's staging
+        // directory; serve that one, and keep the planned path as the key.
+        let mut playlist_path = self.served_playlist(&planned_playlist).await;
+        let playlist_key = planned_playlist.to_string_lossy().into_owned();
         // ffmpeg's stderr goes to the server log directory (upstream's
         // `LogDirectoryPath`), so every diagnostic below points the operator at
         // the directory `GET /System/Logs` lists rather than at a temp file.
@@ -1305,13 +1359,13 @@ where
                     .planner
                     .plan(request, false, Some(0), PlaylistKind::Event)
                     .await?;
-                debug_assert_eq!(plan.playlist_path, playlist_path);
+                debug_assert_eq!(plan.playlist_path, planned_playlist);
                 debug_assert_eq!(plan.segment_container, segment_container);
                 let state = self.labelled(&plan.state, request.item_id).await;
                 let start = StartFfMpegRequest {
                     program: &self.ffmpeg_path,
                     state: &state,
-                    output_path: &playlist_path,
+                    output_path: &planned_playlist,
                     arguments: plan.arguments.clone(),
                     log_dir: log_dir.clone(),
                     working_dir: None,
@@ -1323,6 +1377,9 @@ where
                     Ok(handle) => handle,
                     Err(e) => return Err(self.failed_start(&playlist_key, e)),
                 };
+                // The start may have fenced a new generation: wait on and read
+                // the one the row names now.
+                playlist_path = self.served_playlist(&planned_playlist).await;
                 // The wait for `MinSegments` IS an active consumer: without
                 // this mark the idle reaper kills the job we just started (its
                 // ping timeout is 60s, and a slow software transcode can need
@@ -1388,12 +1445,25 @@ where
         let (dir, path) = self
             .resolve_in_transcode_dir(file_name, require_m3u8)
             .await?;
+        // Segments are published into the shared directory, but the playlist and
+        // the fMP4 init are written into the owner's generation: resolve those.
+        let path = self.generation_file(&path).await.unwrap_or(path);
         // `GetHlsVideoSegmentLegacy` serves only beside the playlist it names.
-        let playlist = match playlist_id {
-            Some(id) => Self::find_legacy_playlist(dir, id, &path)
-                .await?
-                .ok_or_else(|| ServiceError::not_found("Hls segment not found."))?,
-            None => path.clone(),
+        let playlist = if let Some(id) = playlist_id {
+            if let Some(playlist) = Self::find_legacy_playlist(dir.clone(), id, &path).await? {
+                playlist
+            } else {
+                // A generation's playlist lives in its staging directory.
+                let generation_dir = path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .ok_or_else(|| ServiceError::not_found("Hls segment not found."))?;
+                Self::find_legacy_playlist(generation_dir, id, &path)
+                    .await?
+                    .ok_or_else(|| ServiceError::not_found("Hls segment not found."))?
+            }
+        } else {
+            path.clone()
         };
         // `GetFileResult`: `OnTranscodeBeginRequest` on the playlist before the
         // file is opened, ended by `Response.OnCompleted`, so the observer rides
@@ -2512,6 +2582,126 @@ mod tests {
         assert!(spawns.requests.lock().unwrap().is_empty());
         // Every reload of a running live playlist lands here: no plan.
         assert!(plans.lock().unwrap().is_empty(), "planned a reload");
+    }
+
+    /// A reader resolves the generation the ownership row names: the event
+    /// playlist and the fMP4 init never come from a stale owner's copies at the
+    /// planned single-process paths.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one fake ownership impl plus the scenario
+    async fn reads_resolve_the_owned_generation_not_the_planned_path() {
+        struct FakeOwnership(
+            std::sync::Mutex<
+                std::collections::HashMap<
+                    String,
+                    ferrofin_traits::media_encoding::TranscodeGeneration,
+                >,
+            >,
+        );
+        #[async_trait]
+        impl ferrofin_traits::media_encoding::TranscodeOwnership for FakeOwnership {
+            fn owner(&self) -> &'static str {
+                "pod-a"
+            }
+            async fn claim(
+                &self,
+                _job: &ferrofin_traits::media_encoding::TranscodeJobDescriptor<'_>,
+                _ttl_ms: i64,
+            ) -> Result<Option<ferrofin_traits::media_encoding::TranscodeGeneration>, ServiceError>
+            {
+                Ok(None)
+            }
+            async fn current(
+                &self,
+                output_id: &str,
+            ) -> Result<Option<ferrofin_traits::media_encoding::TranscodeGeneration>, ServiceError>
+            {
+                Ok(self.0.lock().unwrap().get(output_id).cloned())
+            }
+            async fn heartbeat(
+                &self,
+                _output_id: &str,
+                _token: i64,
+                _completed_segment: Option<i64>,
+                _ttl_ms: i64,
+            ) -> Result<bool, ServiceError> {
+                Ok(true)
+            }
+            async fn finish(
+                &self,
+                _output_id: &str,
+                _token: i64,
+                _failed: bool,
+                _error: Option<&str>,
+            ) -> Result<bool, ServiceError> {
+                Ok(true)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let generation = tmp.path().join("out").join("gen-0000000002");
+        std::fs::create_dir_all(&generation).unwrap();
+        // What a stale single-process owner left at the planned paths.
+        std::fs::write(tmp.path().join("out.m3u8"), "#EXTM3U\n# stale\n").unwrap();
+        std::fs::write(tmp.path().join("out-1.ts"), b"stale init").unwrap();
+        // The owned generation's own files.
+        std::fs::write(
+            generation.join("out.m3u8"),
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nhls/out/out0.ts\n",
+        )
+        .unwrap();
+        std::fs::write(generation.join("out-1.ts"), b"fresh init").unwrap();
+        // The start segment, published into the shared directory.
+        std::fs::write(tmp.path().join("out0.ts"), b"segment").unwrap();
+
+        let ownership = Arc::new(FakeOwnership(std::sync::Mutex::new(
+            std::collections::HashMap::from([(
+                "out".to_owned(),
+                ferrofin_traits::media_encoding::TranscodeGeneration {
+                    fence: 2,
+                    staging_dir: generation.to_string_lossy().into_owned(),
+                    playlist_path: generation.join("out.m3u8").to_string_lossy().into_owned(),
+                    completed_segment: 0,
+                },
+            )]),
+        )));
+        let manager = Arc::new(
+            TranscodeManagerImpl::new(NoopSessionReporter)
+                .with_ownership(Arc::clone(&ownership) as _),
+        );
+        let paths = Arc::new(FakePaths {
+            transcode: tmp.path().to_string_lossy().into_owned(),
+        });
+        let mgr = HlsStreamManagerImpl::new(
+            FakePlanner {
+                dir: tmp.path().to_path_buf(),
+                segment_container: "ts".to_owned(),
+                requests: Arc::new(Mutex::new(Vec::new())),
+                remux: false,
+                runtime_ticks: Arc::new(Mutex::new(Vec::new())),
+                labels: std::sync::atomic::AtomicUsize::new(0),
+                label_gate: tokio::sync::Mutex::new(()),
+            },
+            FakeSegmentTranscoder::new(FakeScript::default()),
+            manager,
+            generator(),
+            paths,
+            TEST_FFMPEG_PATH,
+        );
+
+        let playlist = mgr.live_playlist(&req()).await.unwrap();
+        assert!(
+            playlist.contains("#EXT-X-TARGETDURATION:2"),
+            "the generation's playlist: {playlist}"
+        );
+        assert!(!playlist.contains("stale"));
+
+        let init = mgr.dynamic_segment(&req(), -1, false).await.unwrap();
+        assert_eq!(
+            init.path,
+            generation.join("out-1.ts").to_string_lossy(),
+            "the generation's init, not the stale planned one"
+        );
     }
 
     /// fMP4: the bare init URI ffmpeg writes is routed under `hls/{stem}/`,
