@@ -127,7 +127,7 @@ pub async fn sweep_transcodes(
     root: &Path,
     retention_ms: i64,
 ) -> Result<Option<SweepSummary>, ServiceError> {
-    let Some(_lease) = crate::ha_leases::HeldLease::acquire(
+    let Some(mut lease) = crate::ha_leases::HeldLease::acquire(
         db,
         "sweep:transcodes",
         &crate::ha_leases::instance_id(),
@@ -136,7 +136,12 @@ pub async fn sweep_transcodes(
     else {
         return Ok(None);
     };
-    sweep_generations(db, root, retention_ms).await.map(Some)
+    // The sweep is short, but a huge share must not outlive the lease and let a
+    // second pod sweep the same generations.
+    lease.start_renewal();
+    let swept = sweep_generations(db, root, retention_ms).await;
+    lease.release().await;
+    swept.map(Some)
 }
 
 /// The cleanup itself, for a caller that already holds `sweep:transcodes`.
@@ -785,6 +790,45 @@ mod tests {
     #[tokio::test]
     async fn sweep_removes_terminal_staging_and_keeps_the_live_generation() {
         exercise_sweep(test_db().await).await;
+    }
+
+    /// The sweep runs under the `sweep:transcodes` lease: a pod that does not
+    /// hold it deletes nothing, and the holder's pass does the work.
+    #[tokio::test]
+    async fn the_sweep_needs_its_lease() {
+        let db = test_db().await;
+        let share = tempfile::tempdir().expect("temp dir");
+        let root = share.path();
+        let owner = TranscodeJobOwnership::with_owner(db.clone(), "pod-a");
+        let done = owner
+            .claim(&job("out-done", root.to_str().unwrap()), 60_000)
+            .await
+            .expect("claim")
+            .expect("owned");
+        std::fs::create_dir_all(&done.staging_dir).expect("staging");
+        owner
+            .finish("out-done", done.fence, false, None)
+            .await
+            .expect("finish");
+
+        let mut held = crate::ha_leases::HeldLease::acquire(&db, "sweep:transcodes", "pod-b")
+            .await
+            .expect("lease")
+            .expect("pod-b holds the sweep");
+        assert_eq!(
+            super::sweep_transcodes(&db, root, 0).await.expect("sweep"),
+            None,
+            "a pod without the lease sweeps nothing"
+        );
+        assert!(root.join("out-done").exists(), "nothing was deleted");
+        held.release().await;
+
+        let swept = super::sweep_transcodes(&db, root, 0)
+            .await
+            .expect("sweep")
+            .expect("the lease is free");
+        assert_eq!(swept.outputs_reaped, 1);
+        assert!(!root.join("out-done").exists());
     }
 
     #[tokio::test]
