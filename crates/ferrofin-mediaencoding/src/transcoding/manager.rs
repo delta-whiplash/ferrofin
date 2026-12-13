@@ -1545,14 +1545,14 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             // transcode directory: wait for its first output and serve it,
             // spawning nothing. Its generation names where that output lands.
             self.register_attached_job(handle.clone());
-            let target = state.wait_for_path.as_deref().unwrap_or(output_path);
+            let planned = state.wait_for_path.as_deref().unwrap_or(output_path);
             let target = match self.transcode_generation(output_path).await {
                 Some(generation) => {
-                    Path::new(&generation.staging_dir).join(target.file_name().unwrap_or_default())
+                    Path::new(&generation.staging_dir).join(planned.file_name().unwrap_or_default())
                 }
-                None => target.to_path_buf(),
+                None => planned.to_path_buf(),
             };
-            if let Err(error) = self.wait_for_attached_output(&target).await {
+            if let Err(error) = self.wait_for_attached_output(&target, planned).await {
                 self.remove_failed_start(&handle, Vec::new()).await;
                 return Err(error.into());
             }
@@ -2611,14 +2611,22 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             .map(|job| job.handle.clone())
     }
 
-    /// Waits for the output another pod owns to appear under `target`, bounded
-    /// like [`Self::wait_for_first_output`]. There is no local child to watch:
-    /// the owner writes the file into the shared transcode directory.
-    async fn wait_for_attached_output(&self, target: &Path) -> Result<(), String> {
+    /// Waits for the output another pod owns to appear under `target` (its
+    /// generation) or `published` (the shared directory, once it was committed
+    /// and renamed), bounded like [`Self::wait_for_first_output`]. There is no
+    /// local child to watch: the owner writes the file into the shared
+    /// transcode directory.
+    async fn wait_for_attached_output(
+        &self,
+        target: &Path,
+        published: &Path,
+    ) -> Result<(), String> {
         let waiter = FsWaiter::new(target).await;
         let deadline = Instant::now() + Duration::from_millis(WAIT_FOR_FILE_TIMEOUT_MS);
         loop {
-            if tokio::fs::try_exists(target).await.unwrap_or(false) {
+            if tokio::fs::try_exists(target).await.unwrap_or(false)
+                || tokio::fs::try_exists(published).await.unwrap_or(false)
+            {
                 return Ok(());
             }
             if Instant::now() >= deadline {
