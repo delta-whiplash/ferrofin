@@ -485,6 +485,11 @@ impl Database {
     /// Returns [`DbError::Migrate`](crate::DbError::Migrate) if a migration
     /// fails to apply.
     pub async fn run_migrations(&self) -> Result<()> {
+        // PostgreSQL starts from the translation of this chain, not from the
+        // chain itself (`postgres_migrations`, PG-05).
+        if self.postgres.is_some() {
+            return crate::postgres_migrations::run(self).await;
+        }
         // File-backed databases were already migrated on a dedicated
         // connection inside `connect_sized` (see the staleness note there);
         // this pass is then a no-op. It remains the real migration path for

@@ -50,6 +50,14 @@ pub enum DbError {
     #[error("migration error: {0}")]
     Migrate(#[from] sqlx::migrate::MigrateError),
 
+    /// The PostgreSQL schema cannot be baselined or served by this build
+    /// (`PG-05`).
+    #[error("PostgreSQL migration refused: {reason}")]
+    PostgresMigration {
+        /// Why, with the way forward.
+        reason: String,
+    },
+
     /// A stored integer did not correspond to any variant of the named enum.
     #[error("invalid discriminant {value} for enum `{enum_name}`")]
     InvalidEnumValue {
