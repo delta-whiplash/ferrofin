@@ -1376,6 +1376,7 @@ where
         // encoder, so its first segment is a discontinuity for the client: it
         // resets its decoder and re-reads `#EXT-X-MAP` (design section 8.2).
         let discontinuity_at = generation
+            .as_ref()
             .filter(|generation| generation.run_start_segment > 0)
             .map(|generation| generation.run_start_segment);
         let playlist_key = planned_playlist.to_string_lossy().into_owned();
@@ -1421,10 +1422,29 @@ where
                 // A playlist that does not exist yet needs a new job; the drain
                 // starts none (HA-11).
                 self.refuse_if_draining()?;
-                let plan = self
+                let mut plan = self
                     .planner
                     .plan(request, false, Some(0), PlaylistKind::Event)
                     .await?;
+                // A takeover generation starts after the previous one's last
+                // commit (D4): the event playlist's first segment is that
+                // resume point, not 0. The seek time comes from the playlist
+                // the plan describes, as for the fMP4 init, so the encoder
+                // starts at the segment the successor's numbers begin with.
+                let run_start = generation.map_or(0, |generation| generation.run_start_segment);
+                if run_start > 0 {
+                    let (start, ticks) = self.resume_segment(request, &plan, run_start).await;
+                    if start > 0 {
+                        let resume = HlsStreamRequest {
+                            current_runtime_ticks: ticks,
+                            ..request.clone()
+                        };
+                        plan = self
+                            .planner
+                            .plan(&resume, false, Some(start), PlaylistKind::Event)
+                            .await?;
+                    }
+                }
                 debug_assert_eq!(plan.playlist_path, planned_playlist);
                 debug_assert_eq!(plan.segment_container, segment_container);
                 let state = self.labelled(&plan.state, request.item_id).await;
@@ -2734,11 +2754,13 @@ mod tests {
         }
         async fn claim(
             &self,
-            _job: &ferrofin_traits::media_encoding::TranscodeJobDescriptor<'_>,
+            job: &ferrofin_traits::media_encoding::TranscodeJobDescriptor<'_>,
             _ttl_ms: i64,
         ) -> Result<Option<ferrofin_traits::media_encoding::TranscodeGeneration>, ServiceError>
         {
-            Ok(None)
+            // This pod owns whatever generation the test named; a read test
+            // that never starts anything does not care.
+            Ok(self.0.lock().unwrap().get(job.output_id).cloned())
         }
         async fn current(
             &self,
@@ -2951,6 +2973,65 @@ mod tests {
         assert!(
             matches!(error, ServiceError::NotFound(_)),
             "a segment below the generation is stale, got: {error:?}"
+        );
+    }
+
+    /// Starting a takeover generation's event playlist plans at its
+    /// `RunStartSegment` (with that segment's playlist time), never at 0:
+    /// the encoder must not renumber over what an earlier generation wrote.
+    #[tokio::test]
+    async fn a_takeover_live_playlist_starts_at_its_run_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let generation = tmp.path().join("out").join("gen-0000000002");
+        std::fs::create_dir_all(&generation).unwrap();
+        let ownership = Arc::new(FakeOwnership(std::sync::Mutex::new(
+            std::collections::HashMap::from([(
+                "out".to_owned(),
+                ferrofin_traits::media_encoding::TranscodeGeneration {
+                    fence: 2,
+                    staging_dir: generation.to_string_lossy().into_owned(),
+                    playlist_path: generation.join("out.m3u8").to_string_lossy().into_owned(),
+                    run_start_segment: 10,
+                    completed_segment: 10,
+                },
+            )]),
+        )));
+        let manager = Arc::new(
+            TranscodeManagerImpl::new(NoopSessionReporter)
+                .with_ownership(Arc::clone(&ownership) as _),
+        );
+        let paths = Arc::new(FakePaths {
+            transcode: tmp.path().to_string_lossy().into_owned(),
+        });
+        let plans: PlanCalls = Arc::new(Mutex::new(Vec::new()));
+        let script = FakeScript {
+            extra_files: vec!["out.m3u8".to_owned()],
+            exits_immediately: true,
+            ..FakeScript::default()
+        };
+        let mgr = HlsStreamManagerImpl::new(
+            FakePlanner {
+                dir: tmp.path().to_path_buf(),
+                segment_container: "ts".to_owned(),
+                requests: Arc::clone(&plans),
+                remux: false,
+                runtime_ticks: Arc::new(Mutex::new(Vec::new())),
+                labels: std::sync::atomic::AtomicUsize::new(0),
+                label_gate: tokio::sync::Mutex::new(()),
+            },
+            FakeSegmentTranscoder::new(script),
+            manager,
+            generator(),
+            paths,
+            TEST_FFMPEG_PATH,
+        );
+        let _ = mgr.live_playlist(&req()).await;
+        let calls = plans.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|(_, segment, kind)| *segment == Some(10) && *kind == PlaylistKind::Event),
+            "expected an event plan at run start 10, got {calls:?}"
         );
     }
 
