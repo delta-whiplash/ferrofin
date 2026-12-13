@@ -731,6 +731,10 @@ impl<S: SessionReporter, C: FileCleaner> Drop for DownloadObserver<S, C> {
 
 /// A registered transcode job: its identifying [`TranscodingJobHandle`] plus the
 /// mutable bookkeeping the registry tracks.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "paused, encodes, superseded and attached are independent flags, not one state machine"
+)]
 struct RegisteredJob {
     handle: TranscodingJobHandle,
     /// The playing media in operator terms (`TranscodeDisplayNames::label`),
@@ -759,6 +763,9 @@ struct RegisteredJob {
     /// ([`TranscodeManagerImpl::supersede`]): it stays as the owner of the
     /// files it wrote.
     superseded: bool,
+    /// Whether this entry only follows another pod's owned job (no local
+    /// process): its waits watch the shared output instead of a child.
+    attached: bool,
 }
 
 impl RegisteredJob {
@@ -1250,6 +1257,21 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
     ///
     /// Panics if the internal job-registry mutex has been poisoned.
     pub fn register_job(&self, handle: TranscodingJobHandle) -> TranscodingJobHandle {
+        self.register_job_entry(handle, false)
+    }
+
+    /// [`register_job`](Self::register_job) for an entry that only follows
+    /// another pod's owned output: its waits watch the shared files, because
+    /// there is no local process behind it.
+    fn register_attached_job(&self, handle: TranscodingJobHandle) -> TranscodingJobHandle {
+        self.register_job_entry(handle, true)
+    }
+
+    fn register_job_entry(
+        &self,
+        handle: TranscodingJobHandle,
+        attached: bool,
+    ) -> TranscodingJobHandle {
         let job = RegisteredJob {
             ping_timeout_ms: RegisteredJob::ping_timeout_for(handle.job_type),
             display: String::new(),
@@ -1264,6 +1286,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             user_id: handle.user_id,
             encodes: false,
             superseded: false,
+            attached,
         };
         self.jobs.lock().expect("jobs lock poisoned").push(job);
         handle
@@ -1321,6 +1344,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             user_id: user,
             encodes,
             superseded: false,
+            attached: false,
         });
         Ok((evicted, replaced))
     }
@@ -1478,7 +1502,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             // Another pod owns this output and is writing it into the shared
             // transcode directory: wait for its first output and serve it,
             // spawning nothing.
-            self.register_job(handle.clone());
+            self.register_attached_job(handle.clone());
             let target = state.wait_for_path.as_deref().unwrap_or(output_path);
             if let Err(error) = self.wait_for_attached_output(target).await {
                 self.remove_failed_start(&handle, Vec::new()).await;
@@ -1772,15 +1796,17 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             return true;
         }
         let waiter = FsWaiter::new(&seg).await;
+        let deadline = Instant::now() + Duration::from_millis(WAIT_FOR_FILE_TIMEOUT_MS);
 
         loop {
             if tokio::fs::try_exists(&seg).await.unwrap_or(false) {
                 return true;
             }
-            let exited = self
-                .with_running(handle, |r| r.child.has_exited())
-                .unwrap_or(true);
-            if exited {
+            let exited = self.with_running(handle, |r| r.child.has_exited());
+            // An attached entry has no local child: the owning pod writes the
+            // segment into the shared directory, so keep watching for it.
+            let attached = exited.is_none() && self.is_attached(handle);
+            if exited.unwrap_or(!attached) {
                 if tokio::fs::try_exists(&seg).await.unwrap_or(false) {
                     return true;
                 }
@@ -1804,6 +1830,13 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                     exit_code = code.unwrap_or(-1),
                     log = ?log,
                     "transcode exited before producing segment{tail}"
+                );
+                return false;
+            }
+            if attached && Instant::now() >= deadline {
+                tracing::warn!(
+                    segment = index,
+                    "the owning pod produced no segment before the wait timed out"
                 );
                 return false;
             }
@@ -2523,6 +2556,22 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         })
     }
 
+    /// Whether the entry for `handle` only follows another pod's owned output
+    /// (no local process behind it).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal job-registry mutex has been poisoned.
+    #[must_use]
+    pub fn is_attached(&self, handle: &TranscodingJobHandle) -> bool {
+        let jobs = self.jobs.lock().expect("jobs lock poisoned");
+        jobs.iter().any(|j| {
+            j.attached
+                && j.handle.job_type == handle.job_type
+                && j.handle.path.eq_ignore_ascii_case(&handle.path)
+        })
+    }
+
     /// Reads the [`RunningJob`] for `handle` under the lock, mapping it with `f`.
     fn with_running<R>(
         &self,
@@ -2546,25 +2595,22 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         let Some(ownership) = self.ownership.clone() else {
             return;
         };
-        if self
-            .draining
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if self.draining.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
         let mut ended: Vec<String> = Vec::new();
         let due: Vec<(String, String, i64, Option<i64>)> = {
-            let mut records = self
-                .ownership_jobs
-                .lock()
-                .expect("ownership lock poisoned");
+            let mut records = self.ownership_jobs.lock().expect("ownership lock poisoned");
             let now = Instant::now();
             let keys: Vec<String> = records.keys().cloned().collect();
             let mut due = Vec::new();
             for key in keys {
                 // A job whose process is gone (or was never attached) gives its
                 // row up at once: a dead generation must not block a retry.
-                if !matches!(self.local_job_state(&key), LocalJobState::Running) {
+                if matches!(
+                    self.local_job_state(&key),
+                    LocalJobState::Exited | LocalJobState::Gone
+                ) {
                     ended.push(key);
                     continue;
                 }
@@ -2576,7 +2622,8 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                 }
                 let served = self.max_served_segment(&key);
                 let changed = served > record.completed_segment.unwrap_or(-1);
-                if !changed && now.duration_since(record.last_heartbeat) < TRANSCODE_HEARTBEAT_INTERVAL
+                if !changed
+                    && now.duration_since(record.last_heartbeat) < TRANSCODE_HEARTBEAT_INTERVAL
                 {
                     continue;
                 }
@@ -2650,8 +2697,11 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             return LocalJobState::Gone;
         };
         match job.running.as_ref() {
+            // Registered, ffmpeg not attached yet: the start is in flight and
+            // still owns its row.
+            None => LocalJobState::Starting,
             Some(running) if !running.child.has_exited() => LocalJobState::Running,
-            _ => LocalJobState::Exited,
+            Some(_) => LocalJobState::Exited,
         }
     }
 
@@ -2678,10 +2728,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
     /// over, keeps its files (the new owner owns them now), and forgets it.
     async fn lose_fence(&self, key: &str) {
         {
-            let mut records = self
-                .ownership_jobs
-                .lock()
-                .expect("ownership lock poisoned");
+            let mut records = self.ownership_jobs.lock().expect("ownership lock poisoned");
             match records.get_mut(key) {
                 Some(record) if !record.lost => record.lost = true,
                 _ => return,
@@ -2726,9 +2773,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         if let Err(error) = ownership
             .finish(&record.output_id, record.token, failed, error)
             .await
-            && !self
-                .draining
-                .load(std::sync::atomic::Ordering::Acquire)
+            && !self.draining.load(std::sync::atomic::Ordering::Acquire)
         {
             tracing::warn!(output_id = %record.output_id, %error, "releasing transcode ownership failed; its lease will expire");
         }
@@ -2737,6 +2782,8 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
 
 /// The local registry's view of an output, for the ownership heartbeat.
 enum LocalJobState {
+    /// Registered, its ffmpeg not attached yet.
+    Starting,
     Running,
     Exited,
     Gone,

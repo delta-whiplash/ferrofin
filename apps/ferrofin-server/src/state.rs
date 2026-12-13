@@ -3460,9 +3460,10 @@ pub async fn build_app_state(
             // behaviour a SQLite file cannot have: the single process keeps
             // its in-memory registry there.
             ownership: (!db.is_sqlite()).then(|| {
-                std::sync::Arc::new(
-                    ferrofin_core::ha_transcodes::TranscodeJobOwnership::new((*db).clone()),
-                ) as std::sync::Arc<dyn ferrofin_traits::media_encoding::TranscodeOwnership>
+                std::sync::Arc::new(ferrofin_core::ha_transcodes::TranscodeJobOwnership::new(
+                    (*db).clone(),
+                ))
+                    as std::sync::Arc<dyn ferrofin_traits::media_encoding::TranscodeOwnership>
             }),
         },
     );

@@ -44,9 +44,7 @@ impl TranscodeJobOwnership {
         }
     }
 
-    async fn connect(
-        &self,
-    ) -> Result<ferrofin_db::executor::DbConnection, ServiceError> {
+    async fn connect(&self) -> Result<ferrofin_db::executor::DbConnection, ServiceError> {
         self.db
             .acquire_writer()
             .await
@@ -148,9 +146,7 @@ impl TranscodeOwnership for TranscodeJobOwnership {
 mod tests {
     use ferrofin_db::Database;
     use ferrofin_db::cluster_transcodes;
-    use ferrofin_traits::media_encoding::{
-        TranscodeJobDescriptor, TranscodeOwnership,
-    };
+    use ferrofin_traits::media_encoding::{TranscodeJobDescriptor, TranscodeOwnership};
 
     use super::TranscodeJobOwnership;
 
@@ -175,26 +171,48 @@ mod tests {
     /// One row per output: a second pod's identical claim attaches, a
     /// released one is re-acquirable under a higher fence, and a stale fence
     /// cannot heartbeat.
-    #[tokio::test]
-    async fn claim_attaches_reacquires_and_fences() {
-        let db = test_db().await;
+    async fn exercise_claim(db: Database) {
         let a = TranscodeJobOwnership::with_owner(db.clone(), "pod-a");
         let b = TranscodeJobOwnership::with_owner(db.clone(), "pod-b");
 
-        let token = a.claim(&job("out-1"), 60_000).await.expect("claim").expect("A owns it");
-        assert_eq!(a.claim(&job("out-1"), 60_000).await.expect("reentrant"), Some(token), "same owner re-enters under the same fence");
-        assert_eq!(b.claim(&job("out-1"), 60_000).await.expect("attaches"), None, "B attaches, never starts");
+        let token = a
+            .claim(&job("out-1"), 60_000)
+            .await
+            .expect("claim")
+            .expect("A owns it");
+        assert_eq!(
+            a.claim(&job("out-1"), 60_000).await.expect("reentrant"),
+            Some(token),
+            "same owner re-enters under the same fence"
+        );
+        assert_eq!(
+            b.claim(&job("out-1"), 60_000).await.expect("attaches"),
+            None,
+            "B attaches, never starts"
+        );
 
         assert!(
             a.heartbeat("out-1", token, Some(4), 60_000)
                 .await
                 .expect("heartbeat")
         );
-        assert!(a.finish("out-1", token, false, None).await.expect("finish"), "A releases");
+        assert!(
+            a.finish("out-1", token, false, None).await.expect("finish"),
+            "A releases"
+        );
 
-        let second = b.claim(&job("out-1"), 60_000).await.expect("claim").expect("B takes the released row");
+        let second = b
+            .claim(&job("out-1"), 60_000)
+            .await
+            .expect("claim")
+            .expect("B takes the released row");
         assert!(second > token, "the fence only grows");
-        assert!(!a.heartbeat("out-1", token, Some(5), 60_000).await.expect("stale heartbeat"), "A's fence is gone");
+        assert!(
+            !a.heartbeat("out-1", token, Some(5), 60_000)
+                .await
+                .expect("stale heartbeat"),
+            "A's fence is gone"
+        );
 
         let mut connection = db.acquire_writer().await.expect("writer");
         let row = cluster_transcodes::by_id(&mut connection, "out-1")
@@ -203,5 +221,22 @@ mod tests {
             .expect("row");
         assert_eq!(row.owner_instance_id.as_deref(), Some("pod-b"));
         assert_eq!(row.completed_segment, 4, "the cursor survives the handover");
+    }
+
+    #[tokio::test]
+    async fn claim_attaches_reacquires_and_fences() {
+        exercise_claim(test_db().await).await;
+    }
+
+    /// The same statements against a real PostgreSQL server, whose `ON
+    /// CONFLICT ... WHERE` and `RETURNING` decide the fence there.
+    #[tokio::test]
+    async fn claim_attaches_reacquires_and_fences_on_postgres() {
+        let Some(test) = crate::postgres_backend_tests::PostgresTest::new().await else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        exercise_claim(test.db.clone()).await;
+        test.cleanup().await;
     }
 }
