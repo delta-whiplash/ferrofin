@@ -16,8 +16,11 @@
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::base_items::MediaStreamInfoEntity;
+use ferrofin_db::executor::{DbRow, ExecError};
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::transfer::Value;
 use ferrofin_model::entities::MediaStreamType;
 use uuid::Uuid;
 
@@ -46,6 +49,97 @@ fn stream_type_probe_sql(ids: usize) -> String {
         r#"SELECT DISTINCT "ItemId" FROM "MediaStreamInfos"
                    WHERE "StreamType" = ?1 AND "ItemId" IN ({ph})"#
     )
+}
+
+/// A neutral executor error as the service error the SQLite path always raised.
+fn exec_err(error: ExecError) -> ServiceError {
+    ServiceError::Db(error.into())
+}
+
+/// A nullable text column of a row.
+fn optional_text(row: &DbRow, name: &str) -> Option<String> {
+    row.text(name).map(str::to_owned)
+}
+
+/// A nullable integer column of a row.
+fn optional_i64(row: &DbRow, name: &str) -> Option<i64> {
+    row.integer(name)
+}
+
+/// A nullable real column of a row.
+#[allow(clippy::cast_precision_loss)] // an integer stored in a REAL column reads back whole
+fn optional_f64(row: &DbRow, name: &str) -> Option<f64> {
+    match row.get(name) {
+        Some(Value::Real(value)) => Some(*value),
+        Some(Value::Integer(value)) => Some(*value as f64),
+        _ => None,
+    }
+}
+
+/// A nullable boolean stored as a `0`/`1` integer on both backends.
+fn optional_flag(row: &DbRow, name: &str) -> Option<bool> {
+    row.integer(name).map(|value| value != 0)
+}
+
+/// A NOT NULL boolean stored as a `0`/`1` integer on both backends.
+fn flag(row: &DbRow, name: &str) -> bool {
+    optional_flag(row, name).unwrap_or(false)
+}
+
+/// One [`MediaStreamInfoEntity`] row from a neutral row.
+fn stream_row(row: &DbRow) -> Result<MediaStreamInfoEntity, ServiceError> {
+    let missing = || ServiceError::Backend("a MediaStreamInfos row lost a column".to_owned());
+    Ok(MediaStreamInfoEntity {
+        item_id: row.text("ItemId").ok_or_else(missing)?.to_owned(),
+        stream_index: row.integer("StreamIndex").ok_or_else(missing)?,
+        aspect_ratio: optional_text(row, "AspectRatio"),
+        average_frame_rate: optional_f64(row, "AverageFrameRate"),
+        bit_depth: optional_i64(row, "BitDepth"),
+        bit_rate: optional_i64(row, "BitRate"),
+        bl_present_flag: optional_flag(row, "BlPresentFlag"),
+        channel_layout: optional_text(row, "ChannelLayout"),
+        channels: optional_i64(row, "Channels"),
+        codec: optional_text(row, "Codec"),
+        codec_tag: optional_text(row, "CodecTag"),
+        codec_time_base: optional_text(row, "CodecTimeBase"),
+        color_primaries: optional_text(row, "ColorPrimaries"),
+        color_space: optional_text(row, "ColorSpace"),
+        color_transfer: optional_text(row, "ColorTransfer"),
+        comment: optional_text(row, "Comment"),
+        dv_bl_signal_compatibility_id: optional_i64(row, "DvBlSignalCompatibilityId"),
+        dv_level: optional_i64(row, "DvLevel"),
+        dv_profile: optional_i64(row, "DvProfile"),
+        dv_version_major: optional_i64(row, "DvVersionMajor"),
+        dv_version_minor: optional_i64(row, "DvVersionMinor"),
+        el_present_flag: optional_flag(row, "ElPresentFlag"),
+        hdr10_plus_present_flag: optional_flag(row, "Hdr10PlusPresentFlag"),
+        height: optional_i64(row, "Height"),
+        is_anamorphic: optional_flag(row, "IsAnamorphic"),
+        is_avc: optional_flag(row, "IsAvc"),
+        is_default: flag(row, "IsDefault"),
+        is_external: flag(row, "IsExternal"),
+        is_forced: flag(row, "IsForced"),
+        is_hearing_impaired: optional_flag(row, "IsHearingImpaired"),
+        is_interlaced: optional_flag(row, "IsInterlaced"),
+        is_original: flag(row, "IsOriginal"),
+        key_frames: optional_text(row, "KeyFrames"),
+        language: optional_text(row, "Language"),
+        level: optional_f64(row, "Level"),
+        nal_length_size: optional_text(row, "NalLengthSize"),
+        path: optional_text(row, "Path"),
+        pixel_format: optional_text(row, "PixelFormat"),
+        profile: optional_text(row, "Profile"),
+        real_frame_rate: optional_f64(row, "RealFrameRate"),
+        ref_frames: optional_i64(row, "RefFrames"),
+        rotation: optional_i64(row, "Rotation"),
+        rpu_present_flag: optional_flag(row, "RpuPresentFlag"),
+        sample_rate: optional_i64(row, "SampleRate"),
+        stream_type: i32::try_from(row.integer("StreamType").ok_or_else(missing)?)
+            .map_err(|_| missing())?,
+        time_base: optional_text(row, "TimeBase"),
+        title: optional_text(row, "Title"),
+        width: optional_i64(row, "Width"),
+    })
 }
 
 /// The concrete media-stream repository.
@@ -106,15 +200,20 @@ impl FerrofinMediaStreamRepository {
         item_ids: &[Uuid],
     ) -> Result<Vec<Uuid>, ServiceError> {
         let mut matching = Vec::new();
+        let mut connection = self.db.acquire().await.map_err(exec_err)?;
         for chunk in ferrofin_db::padded_in_chunks(item_ids) {
-            let sql = stream_type_probe_sql(chunk.len());
-            let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
-                .bind(i64::from(media_stream_type_disc(stream_type)));
+            let mut sql = Sql::new(stream_type_probe_sql(chunk.len()));
+            sql.bind(Value::Integer(i64::from(media_stream_type_disc(
+                stream_type,
+            ))));
             for id in chunk {
-                query = query.bind(guid_to_db(*id));
+                sql.bind(Value::Text(guid_to_db(*id)));
             }
-            for row in query.fetch_all(self.db.pool()).await.map_err(db_err)? {
-                if let Ok(id) = Uuid::parse_str(&row) {
+            for row in connection.fetch_all(&sql).await.map_err(exec_err)? {
+                if let Some(id) = row
+                    .text("ItemId")
+                    .and_then(|text| Uuid::parse_str(text).ok())
+                {
                     matching.push(id);
                 }
             }
@@ -144,30 +243,29 @@ impl MediaStreamRepository for FerrofinMediaStreamRepository {
         &self,
         filter: &MediaStreamQuery,
     ) -> Result<Vec<MediaStreamInfoEntity>, ServiceError> {
-        let mut sql = String::from(r#"SELECT * FROM "MediaStreamInfos" WHERE "ItemId" = ?"#);
+        let mut sql = Sql::new(r#"SELECT * FROM "MediaStreamInfos" WHERE "ItemId" = ?"#);
+        sql.bind(Value::Text(guid_to_db(filter.item_id)));
         if filter.index.is_some() {
-            sql.push_str(r#" AND "StreamIndex" = ?"#);
+            sql.push(r#" AND "StreamIndex" = ?"#);
         }
         if filter.stream_type.is_some() {
-            sql.push_str(r#" AND "StreamType" = ?"#);
+            sql.push(r#" AND "StreamType" = ?"#);
         }
-        sql.push_str(r#" ORDER BY "StreamIndex""#);
-
-        let mut query = sqlx::query_as::<_, MediaStreamInfoEntity>(sqlx::AssertSqlSafe(sql))
-            .bind(guid_to_db(filter.item_id));
+        sql.push(r#" ORDER BY "StreamIndex""#);
         if let Some(index) = filter.index {
-            query = query.bind(i64::from(index));
+            sql.bind(Value::Integer(i64::from(index)));
         }
         if let Some(stream_type) = filter.stream_type {
-            query = query.bind(i64::from(media_stream_type_disc(stream_type)));
+            sql.bind(Value::Integer(i64::from(media_stream_type_disc(
+                stream_type,
+            ))));
         }
-        Ok(query
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)?
-            .into_iter()
-            .map(|row| self.restore_path(row))
-            .collect())
+        let mut connection = self.db.acquire().await.map_err(exec_err)?;
+        let rows = connection.fetch_all(&sql).await.map_err(exec_err)?;
+        rows.iter()
+            .map(stream_row)
+            .map(|row| row.map(|row| self.restore_path(row)))
+            .collect()
     }
 
     async fn get_media_streams_batch(
@@ -180,17 +278,18 @@ impl MediaStreamRepository for FerrofinMediaStreamRepository {
             return Ok(map);
         }
         // One query for the whole page; rows arrive in per-item StreamIndex order.
+        let mut connection = self.db.acquire().await.map_err(exec_err)?;
         for chunk in ferrofin_db::padded_in_chunks(item_ids) {
             let ph = ferrofin_db::numbered_placeholders(1..=chunk.len());
-            let sql = format!(
+            let mut sql = Sql::new(format!(
                 r#"SELECT * FROM "MediaStreamInfos" WHERE "ItemId" IN ({ph})
-                   ORDER BY "ItemId", "StreamIndex""#,
-            );
-            let mut query = sqlx::query_as::<_, MediaStreamInfoEntity>(sqlx::AssertSqlSafe(sql));
+                   ORDER BY "ItemId", "StreamIndex""#
+            ));
             for id in chunk {
-                query = query.bind(guid_to_db(*id));
+                sql.bind(Value::Text(guid_to_db(*id)));
             }
-            for row in query.fetch_all(self.db.pool()).await.map_err(db_err)? {
+            for row in connection.fetch_all(&sql).await.map_err(exec_err)? {
+                let row = stream_row(&row)?;
                 if let Ok(id) = Uuid::parse_str(&row.item_id) {
                     map.entry(id).or_default().push(self.restore_path(row));
                 }
@@ -255,16 +354,24 @@ impl MediaStreamRepository for FerrofinMediaStreamRepository {
     ) -> Result<Vec<String>, ServiceError> {
         // Distinct language codes for streams of this type across the library,
         // "und" (undetermined) standing in for a missing/empty language (C#).
-        let rows = sqlx::query_scalar::<_, String>(
+        let mut sql = Sql::new(
             r#"SELECT DISTINCT CASE WHEN "Language" IS NULL OR "Language" = ''
                  THEN 'und' ELSE "Language" END
                FROM "MediaStreamInfos" WHERE "StreamType" = ?1"#,
-        )
-        .bind(i64::from(media_stream_type_disc(stream_type)))
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
-        Ok(rows)
+        );
+        sql.bind(Value::Integer(i64::from(media_stream_type_disc(
+            stream_type,
+        ))));
+        let mut connection = self.db.acquire().await.map_err(exec_err)?;
+        let rows = connection.fetch_all(&sql).await.map_err(exec_err)?;
+        // The CASE expression's column name is not stable across backends.
+        Ok(rows
+            .iter()
+            .filter_map(|row| match row.at(0) {
+                Some(Value::Text(text)) => Some(text.clone()),
+                _ => None,
+            })
+            .collect())
     }
 
     async fn save_media_streams(
