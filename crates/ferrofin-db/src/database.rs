@@ -9,6 +9,7 @@ use sqlx::{AssertSqlSafe, SqlitePool};
 use crate::dialect::Sql;
 use crate::entities::display_preferences::HomeSectionEntity;
 use crate::error::Result;
+use crate::transfer::Value;
 
 /// The bundled initial-schema migration set (`./migrations`).
 ///
@@ -624,16 +625,37 @@ impl Database {
             return Ok(hit);
         }
         let generation = self.rows.policy_generation();
-        let permissions =
-            sqlx::query_as(r#"SELECT "Kind", "Value" FROM "Permissions" WHERE "UserId" = ?"#)
-                .bind(user_id)
-                .fetch_all(&self.pool)
-                .await?;
-        let preferences =
-            sqlx::query_as(r#"SELECT "Kind", "Value" FROM "Preferences" WHERE "UserId" = ?"#)
-                .bind(user_id)
-                .fetch_all(&self.pool)
-                .await?;
+        // Neutral executor, so this runs on either backend: the SQLite pool
+        // above is unused on PostgreSQL and its `?` would not bind there.
+        let mut connection = self.acquire().await?;
+        let mut permissions_statement =
+            Sql::new(r#"SELECT "Kind", "Value" FROM "Permissions" WHERE "UserId" = ?"#);
+        permissions_statement.bind(Value::Text(user_id.to_owned()));
+        let permission_rows = connection.fetch_all(&permissions_statement).await?;
+        let permissions: Vec<(i32, bool)> = permission_rows
+            .iter()
+            .filter_map(|row| {
+                let kind = i32::try_from(row.integer("Kind")?).ok()?;
+                let value = match row.at(1)? {
+                    Value::Integer(value) => *value != 0,
+                    Value::Text(value) => value == "1" || value.eq_ignore_ascii_case("true"),
+                    _ => return None,
+                };
+                Some((kind, value))
+            })
+            .collect();
+        let mut preferences_statement =
+            Sql::new(r#"SELECT "Kind", "Value" FROM "Preferences" WHERE "UserId" = ?"#);
+        preferences_statement.bind(Value::Text(user_id.to_owned()));
+        let preference_rows = connection.fetch_all(&preferences_statement).await?;
+        let preferences: Vec<(i32, String)> = preference_rows
+            .iter()
+            .filter_map(|row| {
+                let kind = i32::try_from(row.integer("Kind")?).ok()?;
+                let value = row.text("Value")?.to_owned();
+                Some((kind, value))
+            })
+            .collect();
         let rows = crate::row_cache::UserPolicyRows {
             permissions,
             preferences,
