@@ -22,7 +22,6 @@ use uuid::Uuid;
 
 use crate::{
     db_error::db_err,
-    item_persistence_service::move_user_data,
     item_type_lookup::{IdDerivation, derive_item_id_with, stored_type_name},
 };
 
@@ -483,61 +482,109 @@ pub(crate) async fn merge_into_location(
     let (folder, library) = (guid_to_db(target.folder), guid_to_db(target.library));
     // A boot repair: the previous version may be writing (CONTRIBUTING.md).
     let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
+        .begin_write()
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     for ancestor in [target.folder, target.aggregate, target.library] {
-        sqlx::query(
-            r#"INSERT OR IGNORE INTO "AncestorIds" ("ItemId", "ParentItemId")
+        let mut sql = Sql::new(insert_or_ignore(
+            r#"INTO "AncestorIds" ("ItemId", "ParentItemId")
                SELECT below."Id", ?2 FROM (
                    SELECT "Id" FROM "BaseItems" WHERE "ParentId" = ?1
                    UNION SELECT "ItemId" FROM "AncestorIds" WHERE "ParentItemId" = ?1
                ) below WHERE below."Id" <> ?2"#,
-        )
-        .bind(&old_db)
-        .bind(guid_to_db(ancestor))
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+            tx.dialect(),
+        ));
+        sql.bind(Value::Text(old_db.clone()));
+        sql.bind(Value::Text(guid_to_db(ancestor)));
+        tx.execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
     }
-    let moved = sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "ParentId" = ?1"#)
-        .bind(&old_db)
-        .bind(&folder)
-        .execute(&mut *tx)
+    let mut update = Sql::new(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "ParentId" = ?1"#);
+    update.bind(Value::Text(old_db.clone()));
+    update.bind(Value::Text(folder.clone()));
+    let moved = tx
+        .execute(&update)
         .await
-        .map_err(db_err)?
-        .rows_affected();
-    sqlx::query(r#"UPDATE "BaseItems" SET "TopParentId" = ?2 WHERE "TopParentId" = ?1"#)
-        .bind(&old_db)
-        .bind(&folder)
-        .execute(&mut *tx)
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut update =
+        Sql::new(r#"UPDATE "BaseItems" SET "TopParentId" = ?2 WHERE "TopParentId" = ?1"#);
+    update.bind(Value::Text(old_db.clone()));
+    update.bind(Value::Text(folder.clone()));
+    tx.execute(&update)
         .await
-        .map_err(db_err)?;
-    sqlx::query(r#"DELETE FROM "AncestorIds" WHERE "ParentItemId" = ?1 OR "ItemId" = ?1"#)
-        .bind(&old_db)
-        .execute(&mut *tx)
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut delete =
+        Sql::new(r#"DELETE FROM "AncestorIds" WHERE "ParentItemId" = ?1 OR "ItemId" = ?1"#);
+    delete.bind(Value::Text(old_db.clone()));
+    tx.execute(&delete)
         .await
-        .map_err(db_err)?;
-    move_user_data(&mut tx, &old_db, &library).await?;
-    sqlx::query(
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    move_user_data_in(&mut tx, &old_db, &library).await?;
+    let mut update = Sql::new(
         r#"UPDATE "BaseItemImageInfos" SET "ItemId" = ?2
            WHERE "ItemId" = ?1 AND "ImageType" NOT IN
                (SELECT "ImageType" FROM "BaseItemImageInfos" WHERE "ItemId" = ?2)"#,
-    )
-    .bind(&old_db)
-    .bind(&library)
-    .execute(&mut *tx)
-    .await
-    .map_err(db_err)?;
-    sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
-        .bind(&old_db)
-        .execute(&mut *tx)
+    );
+    update.bind(Value::Text(old_db.clone()));
+    update.bind(Value::Text(library.clone()));
+    tx.execute(&update)
         .await
-        .map_err(db_err)?;
-    tx.commit().await.map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut delete = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#);
+    delete.bind(Value::Text(old_db.clone()));
+    tx.execute(&delete)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     db.invalidate_libraries();
     Ok(moved)
+}
+
+/// Moves `old`'s user data onto `new` on either backend: the neutral-executor
+/// form of `item_persistence_service::move_user_data`, whose SQLite-typed
+/// signature cannot serve this transaction. Rows the target already has for a
+/// user stay; the retention date is dropped, as there.
+async fn move_user_data_in(
+    connection: &mut dyn DbExec,
+    old: &str,
+    new: &str,
+) -> Result<(), ServiceError> {
+    if old == new {
+        return Ok(());
+    }
+    let mut sql = Sql::new(
+        r#"WITH incoming AS MATERIALIZED (
+            SELECT * FROM "UserData" old WHERE "ItemId" = ?1
+            AND NOT EXISTS (SELECT 1 FROM "UserData" current
+                WHERE current."ItemId" = ?2 AND current."UserId" = old."UserId")
+        )
+        INSERT INTO "UserData" (
+            "ItemId", "UserId", "CustomDataKey", "AudioStreamIndex", "IsFavorite",
+            "LastPlayedDate", "Likes", "PlayCount", "PlaybackPositionTicks",
+            "Played", "Rating", "RetentionDate", "SubtitleStreamIndex")
+        SELECT ?2, "UserId", CASE WHEN "CustomDataKey" = lower(?1) THEN lower(?2)
+                                 ELSE "CustomDataKey" END,
+            "AudioStreamIndex", "IsFavorite", "LastPlayedDate", "Likes", "PlayCount",
+            "PlaybackPositionTicks", "Played", "Rating", NULL, "SubtitleStreamIndex"
+        FROM incoming WHERE true
+        ON CONFLICT("ItemId", "UserId", "CustomDataKey") DO NOTHING"#,
+    );
+    sql.bind(Value::Text(old.to_owned()));
+    sql.bind(Value::Text(new.to_owned()));
+    connection
+        .execute(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut delete = Sql::new(r#"DELETE FROM "UserData" WHERE "ItemId" = ?1"#);
+    delete.bind(Value::Text(old.to_owned()));
+    connection
+        .execute(&delete)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    Ok(())
 }
 
 /// Test-only: the ancestors stored for `item`, sorted.
