@@ -2,6 +2,10 @@ CREATE OR REPLACE FUNCTION ferrofin_lower_invariant(value text)
            RETURNS text LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
            AS 'SELECT lower(value)';
 
+CREATE OR REPLACE FUNCTION ferrofin_upper_invariant(value text)
+           RETURNS text LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+           AS 'SELECT upper(value)';
+
 CREATE OR REPLACE FUNCTION ferrofin_clean_value(value text)
            RETURNS text LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
            AS $$

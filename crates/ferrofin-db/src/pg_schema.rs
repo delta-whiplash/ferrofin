@@ -449,6 +449,9 @@ pub async fn read_sqlite(pool: &SqlitePool) -> Result<Schema, sqlx::Error> {
 /// has only `lower()`, which follows the database locale. They agree on ASCII;
 /// a non-ASCII mapping may differ (recorded in
 /// `docs/investigations/postgres-ha-distributed.md`).
+/// `ferrofin_upper_invariant` is the same fold upward, with the same
+/// non-ASCII divergence: PostgreSQL's `upper()` follows the database locale
+/// where SQLite's folds invariantly, and they agree on ASCII.
 ///
 /// `ferrofin_clean_value` is SQLite's `GetCleanValue` (lower-case, punctuation
 /// to spaces, whitespace collapsed). The PostgreSQL form agrees on ASCII input;
@@ -460,6 +463,10 @@ pub fn translate_functions() -> Vec<String> {
         r"CREATE OR REPLACE FUNCTION ferrofin_lower_invariant(value text)
            RETURNS text LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
            AS 'SELECT lower(value)'"
+            .to_owned(),
+        r"CREATE OR REPLACE FUNCTION ferrofin_upper_invariant(value text)
+           RETURNS text LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+           AS 'SELECT upper(value)'"
             .to_owned(),
         r"CREATE OR REPLACE FUNCTION ferrofin_clean_value(value text)
            RETURNS text LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
