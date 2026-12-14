@@ -20,7 +20,7 @@ use ferrofin_db::dialect::Sql;
 use ferrofin_db::enums::{PermissionKind, PreferenceKind};
 use ferrofin_db::executor::DbExec;
 use ferrofin_db::transfer::Value;
-use sqlx::{Sqlite, SqliteExecutor};
+use sqlx::SqliteExecutor;
 
 use crate::db_error::db_err;
 use ferrofin_traits::error::ServiceError;
@@ -387,33 +387,33 @@ fn day_matches(day: i32, weekday: chrono::Weekday) -> bool {
 /// # Errors
 /// Returns [`ServiceError::Db`] if any insert fails.
 pub async fn seed_defaults(
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut dyn DbExec,
     user_id: &str,
     granted: &[PermissionKind],
 ) -> Result<(), ServiceError> {
     for (kind, value) in DEFAULT_PERMISSIONS {
-        sqlx::query(
+        let mut sql = Sql::new(
             r#"INSERT INTO "Permissions" ("Kind", "RowVersion", "UserId", "Value")
                VALUES (?1, 0, ?2, ?3)"#,
-        )
-        .bind(i32::from(*kind))
-        .bind(user_id)
-        .bind(*value || granted.contains(kind))
-        .execute(&mut **tx)
-        .await
-        .map_err(db_err)?;
+        );
+        sql.bind(Value::Integer(i64::from(i32::from(*kind))));
+        sql.bind(Value::Text(user_id.to_owned()));
+        sql.bind(Value::Integer(i64::from(*value || granted.contains(kind))));
+        tx.execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
     }
 
     for kind in ALL_PREFERENCE_KINDS {
-        sqlx::query(
+        let mut sql = Sql::new(
             r#"INSERT INTO "Preferences" ("Kind", "RowVersion", "UserId", "Value")
                VALUES (?1, 0, ?2, '')"#,
-        )
-        .bind(i32::from(*kind))
-        .bind(user_id)
-        .execute(&mut **tx)
-        .await
-        .map_err(db_err)?;
+        );
+        sql.bind(Value::Integer(i64::from(i32::from(*kind))));
+        sql.bind(Value::Text(user_id.to_owned()));
+        tx.execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
     }
 
     Ok(())
@@ -476,35 +476,42 @@ pub async fn set_preference_tx(
 /// # Errors
 /// Returns [`ServiceError::Db`] if either statement fails.
 pub async fn set_permission_tx(
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut dyn DbExec,
     user_id: &str,
     kind: PermissionKind,
     value: bool,
 ) -> Result<(), ServiceError> {
-    sqlx::query(
-        r#"UPDATE "Permissions" SET "Value" = ?3, "RowVersion" = "RowVersion" + 1
-           WHERE "UserId" = ?1 AND "Kind" = ?2 AND "Value" IS NOT ?3"#,
-    )
-    .bind(user_id)
-    .bind(i32::from(kind))
-    .bind(value)
-    .execute(&mut **tx)
-    .await
-    .map_err(db_err)?;
+    let mut update = Sql::new(match tx.dialect() {
+        ferrofin_db::backend::DbDialect::Sqlite => {
+            r#"UPDATE "Permissions" SET "Value" = ?3, "RowVersion" = "RowVersion" + 1
+               WHERE "UserId" = ?1 AND "Kind" = ?2 AND "Value" IS NOT ?3"#
+        }
+        // SQLite's null-safe `IS NOT` is PostgreSQL's `IS DISTINCT FROM`.
+        ferrofin_db::backend::DbDialect::Postgres => {
+            r#"UPDATE "Permissions" SET "Value" = ?3, "RowVersion" = "RowVersion" + 1
+               WHERE "UserId" = ?1 AND "Kind" = ?2 AND "Value" IS DISTINCT FROM ?3"#
+        }
+    });
+    update.bind(Value::Text(user_id.to_owned()));
+    update.bind(Value::Integer(i64::from(i32::from(kind))));
+    update.bind(Value::Integer(i64::from(value)));
+    tx.execute(&update)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
 
-    sqlx::query(
+    let mut insert = Sql::new(
         r#"INSERT INTO "Permissions" ("Kind", "RowVersion", "UserId", "Value")
            SELECT ?2, 0, ?1, ?3
            WHERE NOT EXISTS (
                SELECT 1 FROM "Permissions" WHERE "UserId" = ?1 AND "Kind" = ?2
            )"#,
-    )
-    .bind(user_id)
-    .bind(i32::from(kind))
-    .bind(value)
-    .execute(&mut **tx)
-    .await
-    .map_err(db_err)?;
+    );
+    insert.bind(Value::Text(user_id.to_owned()));
+    insert.bind(Value::Integer(i64::from(i32::from(kind))));
+    insert.bind(Value::Integer(i64::from(value)));
+    tx.execute(&insert)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 

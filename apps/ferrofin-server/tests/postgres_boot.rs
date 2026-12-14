@@ -1,0 +1,166 @@
+//! The server boots on PostgreSQL.
+//!
+//! Skipped unless `FERROFIN_TEST_DATABASE_URL` names a disposable PostgreSQL
+//! server (the backend-matrix CI job and a local `docker run postgres` set it).
+//! Each run creates a scratch database of its own, boots the composition root
+//! on it exactly as the server does ([`open_database`] baselines the schema,
+//! [`build_app_state`] wires every manager, [`seed_default_admin`] creates the
+//! administrator), and drives the real router with `tower`'s
+//! [`ServiceExt::oneshot`](tower::ServiceExt::oneshot): no network sockets.
+//! The database is dropped afterwards.
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use ferrofin_server::bootstrap::open_database;
+use ferrofin_server::config::Config;
+use ferrofin_server::seed::seed_default_admin;
+use ferrofin_server::state::build_app_state;
+use sqlx::{Connection as _, Executor as _, PgConnection};
+use tower::ServiceExt as _;
+
+/// `url` with its database name replaced by `database` (query parameters kept).
+fn with_database(url: &str, database: &str) -> String {
+    let (base, query) = url.split_once('?').unwrap_or((url, ""));
+    let base = base.rsplit_once('/').map_or(base, |(head, _)| head);
+    match query {
+        "" => format!("{base}/{database}"),
+        query => format!("{base}/{database}?{query}"),
+    }
+}
+
+/// A scratch database, dropped at the end.
+struct ScratchDatabase {
+    /// The server's URL for it.
+    url: String,
+    /// Where the admin connection goes (the test URL itself).
+    admin_url: String,
+    /// Its name.
+    name: String,
+}
+
+impl ScratchDatabase {
+    /// Creates it, or `None` without `FERROFIN_TEST_DATABASE_URL`.
+    async fn create() -> Option<Self> {
+        let admin_url = std::env::var("FERROFIN_TEST_DATABASE_URL").ok()?;
+        // Names may only be reused once their old connections are gone.
+        let name = format!(
+            "ferrofin_boot_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.subsec_nanos())
+        );
+        let mut admin = PgConnection::connect(&admin_url)
+            .await
+            .expect("admin connection");
+        admin
+            .execute(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
+            .await
+            .expect("create scratch database");
+        Some(Self {
+            url: with_database(&admin_url, &name),
+            admin_url,
+            name,
+        })
+    }
+
+    /// Drops it. Every pool on it must be closed first.
+    async fn drop(self) {
+        let Ok(mut admin) = PgConnection::connect(&self.admin_url).await else {
+            return;
+        };
+        admin
+            .execute(sqlx::AssertSqlSafe(format!(
+                "DROP DATABASE IF EXISTS \"{}\"",
+                self.name
+            )))
+            .await
+            .ok();
+    }
+}
+
+/// One request through the real router, returning its status and body.
+async fn get(router: &axum::Router, path: &str) -> (StatusCode, String) {
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(path)
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("infallible router");
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("body");
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+#[tokio::test]
+async fn the_server_boots_on_postgres_and_serves_public_info_and_health() {
+    let Some(scratch) = ScratchDatabase::create().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL boot");
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let config = Config {
+        database_url: Some(scratch.url.clone()),
+        admin_password: "postgres-boot-pw".to_owned(),
+        ..Config::test_stub(tmp.path())
+    };
+
+    let db = open_database(&config).await.expect("boot on postgres");
+    assert_eq!(
+        db.backend(),
+        ferrofin_db::backend::DatabaseBackend::Postgres
+    );
+    // One baseline, not the 64 SQLite migrations.
+    let versions: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(db.postgres_pool().expect("pool"))
+            .await
+            .expect("versions");
+    assert_eq!(versions, [ferrofin_db::schema_head()]);
+
+    let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
+        encoder_app_path_display: None,
+        ffmpeg: std::path::PathBuf::from("ffmpeg"),
+        ffprobe: std::path::PathBuf::from("ffprobe"),
+        capabilities: ferrofin_mediaencoding::FfmpegCapabilities::default(),
+        chromaprint_muxer: false,
+    };
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::oneshot::channel();
+    let wired = build_app_state(&db, &config, &ffmpeg, None, shutdown_tx)
+        .await
+        .expect("app state wires");
+    seed_default_admin(wired.state.users.as_ref(), &config)
+        .await
+        .expect("admin seeds");
+    // The role the server reaches once its listeners answer; `/health`'s role
+    // check requires it.
+    wired.lifecycle.set_serving();
+    let admin: i64 =
+        sqlx::query_scalar(r#"SELECT count(*) FROM "Users" WHERE "Username" = 'admin'"#)
+            .fetch_one(db.postgres_pool().expect("pool"))
+            .await
+            .expect("admin row");
+    assert_eq!(admin, 1);
+
+    let router = ferrofin_api::create_router(wired.state.clone());
+    let (status, body) = get(&router, "/System/Info/Public").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains(r#""ProductName":"Jellyfin Server""#),
+        "{body}"
+    );
+    let (status, body) = get(&router, "/health").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Healthy"), "{body}");
+
+    drop(router);
+    drop(wired);
+    db.close().await;
+    scratch.drop().await;
+}

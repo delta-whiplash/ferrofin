@@ -2492,6 +2492,45 @@ async fn read_migration_history(conn: &mut sqlx::SqliteConnection) -> Result<Mig
     Ok(MigrationHistory::Empty)
 }
 
+/// [`inspect_migration_history`] for a PostgreSQL database, read without
+/// writing anything: [`MigrationHistory::NoHistory`] when `_sqlx_migrations`
+/// does not exist, [`MigrationHistory::Empty`] when it records nothing, and
+/// [`MigrationHistory::Recorded`] otherwise. [`MigrationHistory::Missing`] is
+/// never returned: an unreachable server is an error, not a missing database.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the server cannot be
+/// reached or read.
+pub async fn inspect_postgres_migration_history(url: &str) -> Result<MigrationHistory> {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(url)
+        .await?;
+    let history = async {
+        let tables: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM information_schema.tables \
+             WHERE table_schema = current_schema() AND table_name = '_sqlx_migrations'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        if tables == 0 {
+            return Ok(MigrationHistory::NoHistory);
+        }
+        let applied: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations")
+            .fetch_one(&pool)
+            .await?;
+        Ok(if applied > 0 {
+            MigrationHistory::Recorded
+        } else {
+            MigrationHistory::Empty
+        })
+    }
+    .await;
+    pool.close().await;
+    history
+}
+
 /// How many migrations `_sqlx_migrations` records as applied (`0` when the
 /// table does not exist yet — a fresh or Jellyfin-native database).
 #[cfg(test)]

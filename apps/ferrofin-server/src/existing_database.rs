@@ -40,12 +40,13 @@ fn database_problem(history: MigrationHistory) -> Option<&'static str> {
 /// The refusal for a server whose configuration files `completed_in` record
 /// setup as completed, when its database at `database` has `history`; `None`
 /// when the server may start (setup never completed, or the database records
-/// its migrations). `adoptable` are the other places a missing database may be
+/// its migrations). `restore_to` says where the previous database may be put
+/// back. `adoptable` are the other places a missing SQLite database may be
 /// restored to: where a database adopted from Jellyfin is opened in place.
 fn refusal(
     completed_in: &[PathBuf],
     history: MigrationHistory,
-    database: &Path,
+    database: &str,
     adoptable: &[PathBuf],
     data_dir: &Path,
 ) -> Option<String> {
@@ -59,12 +60,11 @@ fn refusal(
     // file that exists is the one the server opens and the place to restore to.
     let restore_to = if history == MigrationHistory::Missing && !adoptable.is_empty() {
         format!(
-            "{} (or, for a database adopted from Jellyfin, to {})",
-            database.display(),
+            "{database} (or, for a database adopted from Jellyfin, to {})",
             join_paths(adoptable, " or ")
         )
     } else {
-        database.display().to_string()
+        database.to_owned()
     };
     Some(format!(
         "This server has been set up before (IsStartupWizardCompleted is true in {files}), but \
@@ -76,7 +76,7 @@ fn refusal(
          directory is {data_dir}, set by --data-dir, FERROFIN_DATA_DIR or data_dir in \
          config.toml; the configuration directory by FERROFIN_CONFIG_DIR or config_dir in \
          config.toml).",
-        database = database.display(),
+        database = database,
         data_dir = data_dir.display(),
     ))
 }
@@ -91,9 +91,10 @@ fn join_paths(paths: &[PathBuf], separator: &str) -> String {
 }
 
 /// Fails when the persisted configuration says setup was completed but the
-/// database [`Config::database_path`] resolves to is missing or has no
-/// recorded migrations. Must run before the database is opened, which would
-/// create and migrate an empty one; reads both without writing anything.
+/// configured database ([`Config::database_path`] for SQLite,
+/// [`Config::database_url`] for PostgreSQL) is missing or has no recorded
+/// migrations. Must run before the database is opened, which would create and
+/// migrate an empty one; reads both without writing anything.
 ///
 /// # Errors
 ///
@@ -106,11 +107,30 @@ pub(crate) async fn ensure_existing_database(config: &Config) -> anyhow::Result<
     if completed_in.is_empty() {
         return Ok(());
     }
-    let database = config.database_path();
-    let history = ferrofin_db::inspect_migration_history(&database)
-        .await
-        .with_context(|| format!("failed to read the database `{}`", database.display()))?;
-    let adoptable = config.jellyfin_database_paths();
+    let url = config.database_url();
+    let backend = ferrofin_db::backend::DatabaseBackend::from_url(&url)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let (database, history) = match backend {
+        ferrofin_db::backend::DatabaseBackend::Sqlite => {
+            let database = config.database_path();
+            let history = ferrofin_db::inspect_migration_history(&database)
+                .await
+                .with_context(|| format!("failed to read the database `{}`", database.display()))?;
+            (database.display().to_string(), history)
+        }
+        ferrofin_db::backend::DatabaseBackend::Postgres => {
+            let shown = ferrofin_db::backend::redact_database_url(&url);
+            let history = ferrofin_db::inspect_postgres_migration_history(&url)
+                .await
+                .with_context(|| format!("failed to read the database `{shown}`"))?;
+            (shown, history)
+        }
+    };
+    // Only a SQLite database can have been adopted from Jellyfin in place.
+    let adoptable = match backend {
+        ferrofin_db::backend::DatabaseBackend::Sqlite => config.jellyfin_database_paths().to_vec(),
+        ferrofin_db::backend::DatabaseBackend::Postgres => Vec::new(),
+    };
     match refusal(
         &completed_in,
         history,
@@ -153,7 +173,7 @@ mod tests {
         let message = refusal(
             std::slice::from_ref(&flag),
             history,
-            &database,
+            database.to_str().expect("utf-8 path"),
             &[],
             Path::new("/srv"),
         );
@@ -188,13 +208,7 @@ mod tests {
     #[case::recorded(MigrationHistory::Recorded)]
     fn a_server_never_set_up_is_never_refused(#[case] history: MigrationHistory) {
         assert_eq!(
-            refusal(
-                &[],
-                history,
-                Path::new("/srv/ferrofin.db"),
-                &[],
-                Path::new("/srv")
-            ),
+            refusal(&[], history, "/srv/ferrofin.db", &[], Path::new("/srv")),
             None
         );
     }
@@ -208,7 +222,7 @@ mod tests {
         let message = refusal(
             &files,
             MigrationHistory::Missing,
-            Path::new("/srv/ferrofin.db"),
+            "/srv/ferrofin.db",
             &[],
             Path::new("/srv"),
         )
@@ -235,7 +249,7 @@ mod tests {
         let message = refusal(
             &[PathBuf::from("/srv/config/system.json")],
             history,
-            Path::new("/srv/ferrofin.db"),
+            "/srv/ferrofin.db",
             &adoptable,
             Path::new("/srv"),
         )

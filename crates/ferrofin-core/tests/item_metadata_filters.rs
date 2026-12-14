@@ -362,6 +362,7 @@ fn listed_but<const N: usize>(ids: [Uuid; N]) -> BTreeSet<Uuid> {
 #[tokio::test]
 async fn extras_filters_count_a_versions_extras_and_roll_up_to_folders() {
     type Field = fn(&mut InternalItemsQuery) -> &mut Option<bool>;
+    #[allow(clippy::large_futures)]
     let db = seeded_extras().await;
     let cases: [(&str, Field, BTreeSet<Uuid>); 4] = [
         ("trailer", |q| &mut q.has_trailer, set([FILM, FILM_SET])),
@@ -400,6 +401,7 @@ async fn extras_filters_count_a_versions_extras_and_roll_up_to_folders() {
 #[tokio::test]
 async fn video_types_and_3d_roll_up_and_match_ordinally() {
     use ferrofin_model::entities::VideoType;
+    #[allow(clippy::large_futures)]
     let db = seeded_extras().await;
     let types = |types: &[VideoType]| InternalItemsQuery {
         video_types: types.to_vec(),
@@ -950,6 +952,7 @@ async fn provider_match_plan_seeks_the_items_rows() {
 /// index seek.
 #[tokio::test]
 async fn extras_roll_up_plan_reads_the_extras_once() {
+    #[allow(clippy::large_futures)]
     let db = seeded_extras().await;
     for filter in [
         InternalItemsQuery {

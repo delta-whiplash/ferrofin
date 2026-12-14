@@ -413,6 +413,20 @@ impl ferrofin_core::system_manager::LibraryStorageProvider for VirtualFolderStor
     }
 }
 
+/// Whether the boot steps that still read through the single SQLite writer
+/// run on this database.
+///
+/// They are the one-shot data repairs and the Live TV tuner seed. The repairs
+/// rewrite rows older builds wrote (a Jellyfin `CleanName`, a 10.11 sort key,
+/// a pre-unification person id); a PostgreSQL database is created fresh at
+/// this build's translated baseline or copied from an already-repaired SQLite
+/// one (`db-migrate`), so it holds no such rows. The Live TV store itself is
+/// not ported to PostgreSQL yet, so its read is skipped (the Refresh Guide
+/// task is then shown rather than hidden).
+fn runs_sqlite_boot_steps(db: &Database) -> bool {
+    db.backend() == ferrofin_db::backend::DatabaseBackend::Sqlite
+}
+
 /// Assembles every concrete manager over `db` + `config` and returns the wired
 /// [`AppState`].
 ///
@@ -571,18 +585,25 @@ pub async fn build_app_state(
     // stale absolute paths for the library root and artwork. Before `ensure()`,
     // which re-paths the aggregate root: the repair reads the old directory
     // from the root rows.
-    if let Some(rebased) = ferrofin_core::adoption_repairs::rebase_program_data_paths(
-        db,
-        &id_derivation,
-        &ferrofin_core::adoption_repairs::ProgramDataDirs {
-            root: paths.root_folder_path(),
-            metadata: paths.internal_metadata_path(),
-            data: paths.data_path(),
-            config: paths.configuration_directory_path(),
-        },
-    )
-    .await
-    .context("failed to rebase paths under the previous program-data directory")?
+    //
+    // SQLite only: the repair takes a database snapshot before it rewrites
+    // (`VACUUM INTO`), and a database that stored another program-data
+    // directory is one adopted from Jellyfin or opened from a moved SQLite
+    // data directory. A PostgreSQL deployment's paths are its configuration's,
+    // and it has no snapshot path.
+    if db.backend() == ferrofin_db::backend::DatabaseBackend::Sqlite
+        && let Some(rebased) = ferrofin_core::adoption_repairs::rebase_program_data_paths(
+            db,
+            &id_derivation,
+            &ferrofin_core::adoption_repairs::ProgramDataDirs {
+                root: paths.root_folder_path(),
+                metadata: paths.internal_metadata_path(),
+                data: paths.data_path(),
+                config: paths.configuration_directory_path(),
+            },
+        )
+        .await
+        .context("failed to rebase paths under the previous program-data directory")?
     {
         tracing::info!(
             from = ?rebased.from,
@@ -650,117 +671,131 @@ pub async fn build_app_state(
     // `CleanName`/`CleanValue` written under 10.11.8's rule to the 12.0 form
     // the query translator now computes, so by-name lookups of a punctuated
     // name resolve without waiting for a full rescan.
-    match item_persistence_impl.repair_clean_values().await {
-        Ok(0) => {}
-        Ok(repaired) => {
-            tracing::info!(
-                repaired,
-                "rewrote clean name/value columns to the 12.0 form"
-            );
-        }
-        Err(err) => {
-            converted = false;
-            tracing::warn!(%err, "clean-value repair failed; punctuated by-name lookups may miss until the next boot retries it");
+    if runs_sqlite_boot_steps(db) {
+        match item_persistence_impl.repair_clean_values().await {
+            Ok(0) => {}
+            Ok(repaired) => {
+                tracing::info!(
+                    repaired,
+                    "rewrote clean name/value columns to the 12.0 form"
+                );
+            }
+            Err(err) => {
+                converted = false;
+                tracing::warn!(%err, "clean-value repair failed; punctuated by-name lookups may miss until the next boot retries it");
+            }
         }
     }
     // One-shot (12.0 `RefreshForcedSortNames`): a forced sort name now goes
     // through the full `GetSortName` cleaning, so recompute every stored one.
-    match item_persistence_impl.repair_forced_sort_names().await {
-        Ok(0) => {}
-        Ok(repaired) => {
-            tracing::info!(repaired, "recomputed sort names from forced sort names");
-        }
-        Err(err) => {
-            converted = false;
-            tracing::warn!(%err, "forced sort-name repair failed; items with a sort-title override may sort by the 10.11.8 key until the next boot retries it");
+    if runs_sqlite_boot_steps(db) {
+        match item_persistence_impl.repair_forced_sort_names().await {
+            Ok(0) => {}
+            Ok(repaired) => {
+                tracing::info!(repaired, "recomputed sort names from forced sort names");
+            }
+            Err(err) => {
+                converted = false;
+                tracing::warn!(%err, "forced sort-name repair failed; items with a sort-title override may sort by the 10.11.8 key until the next boot retries it");
+            }
         }
     }
     // One-shot: sort keys earlier builds stored for non-Latin names were not
     // romanised; move them to upstream's (`ModifySortChunks` → `Transliterated`).
-    match item_persistence_impl
-        .repair_transliterated_sort_names()
-        .await
-    {
-        Ok(0) => {}
-        Ok(repaired) => {
-            tracing::info!(repaired, "romanised the sort names of non-Latin titles");
-        }
-        Err(err) => {
-            converted = false;
-            tracing::warn!(%err, "sort-name transliteration repair failed; non-Latin titles may sort as written until the next boot retries it");
+    if runs_sqlite_boot_steps(db) {
+        match item_persistence_impl
+            .repair_transliterated_sort_names()
+            .await
+        {
+            Ok(0) => {}
+            Ok(repaired) => {
+                tracing::info!(repaired, "romanised the sort names of non-Latin titles");
+            }
+            Err(err) => {
+                converted = false;
+                tracing::warn!(%err, "sort-name transliteration repair failed; non-Latin titles may sort as written until the next boot retries it");
+            }
         }
     }
     // One-shot: earlier builds folded every combining mark out of a name's
     // `CleanName`/`CleanValue`/`SortName`, and kept the letters outside the
     // BMP in its clean values; move those keys to upstream's (gl-1908).
-    match item_persistence_impl.repair_diacritic_folds().await {
-        Ok(0) => {}
-        Ok(repaired) => {
-            tracing::info!(
-                repaired,
-                "re-derived name keys with Jellyfin's diacritic table"
-            );
-        }
-        Err(err) => {
-            converted = false;
-            tracing::warn!(%err, "diacritic-fold repair failed; names with combining marks or characters outside the BMP may miss by-name lookups until the next boot retries it");
+    if runs_sqlite_boot_steps(db) {
+        match item_persistence_impl.repair_diacritic_folds().await {
+            Ok(0) => {}
+            Ok(repaired) => {
+                tracing::info!(
+                    repaired,
+                    "re-derived name keys with Jellyfin's diacritic table"
+                );
+            }
+            Err(err) => {
+                converted = false;
+                tracing::warn!(%err, "diacritic-fold repair failed; names with combining marks or characters outside the BMP may miss by-name lookups until the next boot retries it");
+            }
         }
     }
     // One-shot: box sets and playlists an older build created had no dates,
     // and a renamed playlist kept its old name's `CleanName`/`SortName`, so a
     // search for its new name missed it.
-    match item_persistence_impl.repair_named_item_rows().await {
-        Ok(0) => {}
-        Ok(repaired) => {
-            tracing::info!(
-                repaired,
-                "backfilled dates and re-derived names of created box sets and playlists"
-            );
-        }
-        Err(err) => {
-            converted = false;
-            tracing::warn!(%err, "box set and playlist repair failed; a renamed playlist may not be found by its new name until the next boot retries it");
+    if runs_sqlite_boot_steps(db) {
+        match item_persistence_impl.repair_named_item_rows().await {
+            Ok(0) => {}
+            Ok(repaired) => {
+                tracing::info!(
+                    repaired,
+                    "backfilled dates and re-derived names of created box sets and playlists"
+                );
+            }
+            Err(err) => {
+                converted = false;
+                tracing::warn!(%err, "box set and playlist repair failed; a renamed playlist may not be found by its new name until the next boot retries it");
+            }
         }
     }
     // One-shot: the Playlists folder and the Collections library an older
     // build created were left without some of their dates, and an older
     // build filled the `DateModified` a refreshed folder has none of.
-    match item_persistence_impl
-        .repair_container_dates(&format!("{}/collections", paths.data_path()))
-        .await
-    {
-        Ok(0) => {}
-        Ok(repaired) => {
-            tracing::info!(
-                repaired,
-                "repaired dates of the playlists folder and the collections library"
-            );
-        }
-        Err(err) => {
-            converted = false;
-            tracing::warn!(%err, "container date repair failed; the playlists folder or the collections library stays undated until the next boot retries it");
+    if runs_sqlite_boot_steps(db) {
+        match item_persistence_impl
+            .repair_container_dates(&format!("{}/collections", paths.data_path()))
+            .await
+        {
+            Ok(0) => {}
+            Ok(repaired) => {
+                tracing::info!(
+                    repaired,
+                    "repaired dates of the playlists folder and the collections library"
+                );
+            }
+            Err(err) => {
+                converted = false;
+                tracing::warn!(%err, "container date repair failed; the playlists folder or the collections library stays undated until the next boot retries it");
+            }
         }
     }
     // One-shot: fold every localized `UserView` (id derived from its translated
     // name, the 10.11 rule) onto the name-independent id Jellyfin 12.0 derives
     // from the view type, moving children, ancestors and per-user settings.
-    match ferrofin_core::user_view_repository::consolidate_localized_user_views(
-        db,
-        &id_derivation,
-        std::path::Path::new(&paths.internal_metadata_path()),
-    )
-    .await
-    {
-        Ok(0) => {}
-        Ok(dropped) => {
-            tracing::info!(
-                dropped,
-                "consolidated localized user views onto their canonical ids"
-            );
-        }
-        Err(err) => {
-            converted = false;
-            tracing::warn!(%err, "user view consolidation failed; localized views stay duplicated until the next boot");
+    if runs_sqlite_boot_steps(db) {
+        match ferrofin_core::user_view_repository::consolidate_localized_user_views(
+            db,
+            &id_derivation,
+            std::path::Path::new(&paths.internal_metadata_path()),
+        )
+        .await
+        {
+            Ok(0) => {}
+            Ok(dropped) => {
+                tracing::info!(
+                    dropped,
+                    "consolidated localized user views onto their canonical ids"
+                );
+            }
+            Err(err) => {
+                converted = false;
+                tracing::warn!(%err, "user view consolidation failed; localized views stay duplicated until the next boot");
+            }
         }
     }
     let people_repository_impl = Arc::new(
@@ -771,14 +806,16 @@ pub async fn build_app_state(
     // One-shot: collapse pre-unification per-(name, type) person items onto
     // the deterministic per-name id (repointing favorites/images), so a
     // favorited person reads back from every credit surface.
-    match people_repository_impl.unify_person_identities().await {
-        Ok(0) => {}
-        Ok(collapsed) => {
-            tracing::info!(collapsed, "unified person identities onto per-name ids");
-        }
-        Err(err) => {
-            converted = false;
-            tracing::warn!(%err, "person identity unification failed; person favorites may not round-trip");
+    if runs_sqlite_boot_steps(db) {
+        match people_repository_impl.unify_person_identities().await {
+            Ok(0) => {}
+            Ok(collapsed) => {
+                tracing::info!(collapsed, "unified person identities onto per-name ids");
+            }
+            Err(err) => {
+                converted = false;
+                tracing::warn!(%err, "person identity unification failed; person favorites may not round-trip");
+            }
         }
     }
     // One-shot: rewrite `Person` rows missing their metadata `Path`, or
@@ -787,14 +824,16 @@ pub async fn build_app_state(
     // person inserts are `INSERT OR IGNORE`, so without this a row written by
     // an older build stays wrong forever. (A keyless row's
     // `PresentationUniqueKey` was already written by `run_migrations`.)
-    match people_repository_impl.repair_person_items().await {
-        Ok(0) => {}
-        Ok(repaired) => {
-            tracing::info!(repaired, "repaired person metadata paths and sort keys");
-        }
-        Err(err) => {
-            converted = false;
-            tracing::warn!(%err, "person metadata repair failed; person sort order and Path may diverge until the next scan");
+    if runs_sqlite_boot_steps(db) {
+        match people_repository_impl.repair_person_items().await {
+            Ok(0) => {}
+            Ok(repaired) => {
+                tracing::info!(repaired, "repaired person metadata paths and sort keys");
+            }
+            Err(err) => {
+                converted = false;
+                tracing::warn!(%err, "person metadata repair failed; person sort order and Path may diverge until the next scan");
+            }
         }
     }
     let people_validation_repository = (*people_repository_impl).clone();
@@ -1094,51 +1133,59 @@ pub async fn build_app_state(
     // rather than with the others in `open_database`; nothing has scanned
     // yet.
     let metadata_library_now = metadata_library.resolve();
-    ferrofin_core::adoption_repairs::run_rehome_local_versions(
-        db,
-        &id_derivation,
-        &virtual_paths,
-        Some(metadata_library_now.as_path()),
-        Some(path_manager.as_ref()),
-        item_persistence_service.as_ref(),
-    )
-    .await
-    .context("failed to re-home local alternate versions")?;
+    if runs_sqlite_boot_steps(db) {
+        ferrofin_core::adoption_repairs::run_rehome_local_versions(
+            db,
+            &id_derivation,
+            &virtual_paths,
+            Some(metadata_library_now.as_path()),
+            Some(path_manager.as_ref()),
+            item_persistence_service.as_ref(),
+        )
+        .await
+        .context("failed to re-home local alternate versions")?;
+    }
     // Likewise: a season with no folder an older Ferrofin scan keyed by a
     // synthetic path takes the id Jellyfin keys it by.
-    converted &= ferrofin_core::adoption_repairs::run_rekey_virtual_seasons(
-        db,
-        &id_derivation,
-        &virtual_paths,
-        Some(metadata_library_now.as_path()),
-        Some(path_manager.as_ref()),
-    )
-    .await
-    .context("failed to re-key seasons with no folder")?;
+    if runs_sqlite_boot_steps(db) {
+        converted &= ferrofin_core::adoption_repairs::run_rekey_virtual_seasons(
+            db,
+            &id_derivation,
+            &virtual_paths,
+            Some(metadata_library_now.as_path()),
+            Some(path_manager.as_ref()),
+        )
+        .await
+        .context("failed to re-key seasons with no folder")?;
+    }
     // …and a playlist an older Ferrofin created with no folder gets the one
     // Jellyfin's `CreatePlaylist` makes, and the id Jellyfin keys it by.
-    converted &= ferrofin_core::adoption_repairs::run_rekey_pathless_playlists(
-        db,
-        &id_derivation,
-        &format!("{}/playlists", paths.data_path()),
-        &virtual_paths,
-        Some(metadata_library_now.as_path()),
-        Some(path_manager.as_ref()),
-    )
-    .await
-    .context("failed to give playlists their folders")?;
+    if runs_sqlite_boot_steps(db) {
+        converted &= ferrofin_core::adoption_repairs::run_rekey_pathless_playlists(
+            db,
+            &id_derivation,
+            &format!("{}/playlists", paths.data_path()),
+            &virtual_paths,
+            Some(metadata_library_now.as_path()),
+            Some(path_manager.as_ref()),
+        )
+        .await
+        .context("failed to give playlists their folders")?;
+    }
     // Every boot (gl-1597): genre, music genre and studio rows an earlier
     // version wrote under its own ids move to the ids Jellyfin derives, their
     // art folders with them. Rows the version beside this one in a rolling
     // update writes after this point move on the next boot.
-    converted &= ferrofin_core::adoption_repairs::run_rekey_by_name_rows(
-        db,
-        by_name_identity.as_ref(),
-        &virtual_paths,
-        Some(metadata_library_now.as_path()),
-        Some(path_manager.as_ref()),
-    )
-    .await;
+    if runs_sqlite_boot_steps(db) {
+        converted &= ferrofin_core::adoption_repairs::run_rekey_by_name_rows(
+            db,
+            by_name_identity.as_ref(),
+            &virtual_paths,
+            Some(metadata_library_now.as_path()),
+            Some(path_manager.as_ref()),
+        )
+        .await;
+    }
     let client_event_logger: Arc<dyn ferrofin_traits::events::ClientEventLogger> =
         Arc::new(FerrofinClientEventLogger::new(
             Arc::clone(&paths) as Arc<dyn ferrofin_traits::system::ServerApplicationPaths>
@@ -1525,44 +1572,50 @@ pub async fn build_app_state(
     // A bare `CollectionFolder` an older build made for the Collections library
     // becomes the real library: before any scan, and before the sweep below
     // reads the libraries' locations.
-    converted &= ferrofin_core::adoption_repairs::run_merge_legacy_collections_library(
-        db,
-        &virtual_folders_impl,
-        &id_derivation,
-        (&paths.data_path(), &paths.root_folder_path()),
-        &virtual_paths,
-    )
-    .await;
+    if runs_sqlite_boot_steps(db) {
+        converted &= ferrofin_core::adoption_repairs::run_merge_legacy_collections_library(
+            db,
+            &virtual_folders_impl,
+            &id_derivation,
+            (&paths.data_path(), &paths.root_folder_path()),
+            &virtual_paths,
+        )
+        .await;
+    }
     // Then a box set an older Ferrofin created with no folder gets the one
     // Jellyfin's `CreateCollectionAsync` makes in that library's folder, and
     // the id Jellyfin keys it by.
-    converted &= ferrofin_core::adoption_repairs::run_rekey_pathless_box_sets(
-        db,
-        &id_derivation,
-        (&paths.data_path(), &paths.root_folder_path()),
-        &virtual_paths,
-        Some(metadata_library_now.as_path()),
-        Some(path_manager.as_ref()),
-    )
-    .await;
+    if runs_sqlite_boot_steps(db) {
+        converted &= ferrofin_core::adoption_repairs::run_rekey_pathless_box_sets(
+            db,
+            &id_derivation,
+            (&paths.data_path(), &paths.root_folder_path()),
+            &virtual_paths,
+            Some(metadata_library_now.as_path()),
+            Some(path_manager.as_ref()),
+        )
+        .await;
+    }
     // One-shot (Jellyfin 12.2 `20260915120000_MigrateRatingLevels`): recompute
     // every row's inherited parental-rating columns from its OWN
     // `OfficialRating` through `GetRatingScore`, so a rating string an older
     // build scored differently (or not at all) reads back under 12.2's tables.
-    match item_persistence_impl
-        .repair_rating_levels(localization.as_ref())
-        .await
-    {
-        Ok(0) => {}
-        Ok(repaired) => {
-            tracing::info!(
-                repaired,
-                "recomputed parental rating levels from rating strings"
-            );
-        }
-        Err(err) => {
-            converted = false;
-            tracing::warn!(%err, "parental rating level repair failed; max-rating filters may misjudge until the next scan");
+    if runs_sqlite_boot_steps(db) {
+        match item_persistence_impl
+            .repair_rating_levels(localization.as_ref())
+            .await
+        {
+            Ok(0) => {}
+            Ok(repaired) => {
+                tracing::info!(
+                    repaired,
+                    "recomputed parental rating levels from rating strings"
+                );
+            }
+            Err(err) => {
+                converted = false;
+                tracing::warn!(%err, "parental rating level repair failed; max-rating filters may misjudge until the next scan");
+            }
         }
     }
     // One-shot (Jellyfin 12.0 `RecomputeSeriesPresentationKey`): rekey every
@@ -1570,23 +1623,28 @@ pub async fn build_app_state(
     // ordered library folders) and re-point its seasons/episodes by `SeriesId`.
     // Reads `EnableAutomaticSeriesGrouping` and the preferred metadata language
     // off each library's options, then the server's.
-    match virtual_folders.get_virtual_folders().await {
-        Ok(folders) => match item_persistence_impl
-            .repair_series_presentation_keys(&folders, &server_config.preferred_metadata_language)
-            .await
-        {
-            Ok(0) => {}
-            Ok(repaired) => {
-                tracing::info!(repaired, "recomputed series presentation keys");
-            }
+    if runs_sqlite_boot_steps(db) {
+        match virtual_folders.get_virtual_folders().await {
+            Ok(folders) => match item_persistence_impl
+                .repair_series_presentation_keys(
+                    &folders,
+                    &server_config.preferred_metadata_language,
+                )
+                .await
+            {
+                Ok(0) => {}
+                Ok(repaired) => {
+                    tracing::info!(repaired, "recomputed series presentation keys");
+                }
+                Err(err) => {
+                    converted = false;
+                    tracing::warn!(%err, "series presentation key repair failed; grouped series may list per library until the next scan");
+                }
+            },
             Err(err) => {
                 converted = false;
-                tracing::warn!(%err, "series presentation key repair failed; grouped series may list per library until the next scan");
+                tracing::warn!(%err, "could not list libraries; series presentation key repair skipped until the next boot");
             }
-        },
-        Err(err) => {
-            converted = false;
-            tracing::warn!(%err, "could not list libraries; series presentation key repair skipped until the next boot");
         }
     }
 
@@ -2700,18 +2758,23 @@ pub async fn build_app_state(
     // with no media type, takes what a create or add stores today. It needs
     // the playlist manager's expansion, so it runs here, before the scheduler
     // can start a scan.
-    converted &=
-        ferrofin_core::adoption_repairs::run_expand_saved_playlist_containers(db, &playlists).await;
+    if runs_sqlite_boot_steps(db) {
+        converted &=
+            ferrofin_core::adoption_repairs::run_expand_saved_playlist_containers(db, &playlists)
+                .await;
+    }
     // The playlists folder's playlist.xml files, which no earlier Ferrofin
     // wrote, written from the database before a refresh reads one (gl-341).
     // Boxed: inlined, its future puts startup's over `large_futures`.
-    converted &= Box::pin(ferrofin_core::adoption_repairs::run_save_playlist_xml_once(
-        db,
-        &playlists,
-        &container_xml,
-        item_persistence_service.as_ref(),
-    ))
-    .await;
+    if runs_sqlite_boot_steps(db) {
+        converted &= Box::pin(ferrofin_core::adoption_repairs::run_save_playlist_xml_once(
+            db,
+            &playlists,
+            &container_xml,
+            item_persistence_service.as_ref(),
+        ))
+        .await;
+    }
     let playlists: Arc<dyn ferrofin_traits::collections::PlaylistManager> = playlists;
 
     // The full Jellyfin dashboard task set (Library + Maintenance categories),
@@ -2808,7 +2871,11 @@ pub async fn build_app_state(
         // "Refresh Guide" (Live TV category): the 24 h guide re-fetch, hidden
         // while no tuner host exists. One tuner-host read seeds the flag its
         // hidden rule polls, so the dashboard is right from the first paint.
-        if let Err(err) = live_tv.get_tuner_hosts().await {
+        // The Live TV store still reads through the SQLite pool, so on
+        // PostgreSQL the read is skipped and the task is shown.
+        if runs_sqlite_boot_steps(db)
+            && let Err(err) = live_tv.get_tuner_hosts().await
+        {
             // Only the task's hidden state depends on this; boot continues.
             tracing::warn!(%err, "could not seed the Live TV tuner-host flag");
         }
@@ -2857,54 +2924,67 @@ pub async fn build_app_state(
     // The rows the repairs deleted while the database opened (orphaned
     // extras, path duplicates) take their metadata folders and extracted
     // data, now that the configured directories and the cleanup are known.
-    converted &=
-        ferrofin_core::adoption_repairs::run_cleanup_deleted_item_data(db, &item_data_cleanup)
-            .await;
+    if runs_sqlite_boot_steps(db) {
+        converted &=
+            ferrofin_core::adoption_repairs::run_cleanup_deleted_item_data(db, &item_data_cleanup)
+                .await;
+    }
     // Jellyfin 12.0's sweeps of a 10.11 database's items whose library or
     // file is gone delete through the library manager, so they run once it
     // removes extracted data too, and before a startup trigger can scan.
-    ferrofin_core::adoption_repairs::run_sweep_missing_items(
-        db,
-        library.as_ref(),
-        virtual_folders.as_ref(),
-        &virtual_paths,
-        &paths.internal_metadata_path(),
-        &paths.default_user_views_path(),
-    )
-    .await
-    .context("failed to remove items whose library or file is gone")?;
+    if runs_sqlite_boot_steps(db) {
+        ferrofin_core::adoption_repairs::run_sweep_missing_items(
+            db,
+            library.as_ref(),
+            virtual_folders.as_ref(),
+            &virtual_paths,
+            &paths.internal_metadata_path(),
+            &paths.default_user_views_path(),
+        )
+        .await
+        .context("failed to remove items whose library or file is gone")?;
+    }
     // Once per database: the playlists of users deleted before the fix for
     // gl-131 (or by a hand-over that failed) are handed over or deleted, as
     // deleting their owner now does. It deletes through the library manager
     // too; a failure only warns.
-    converted &=
-        ferrofin_core::adoption_repairs::run_remove_orphaned_playlists(db, playlists.as_ref())
-            .await;
+    if runs_sqlite_boot_steps(db) {
+        converted &=
+            ferrofin_core::adoption_repairs::run_remove_orphaned_playlists(db, playlists.as_ref())
+                .await;
+    }
     // Jellyfin 12.0's `CleanupOrphanedExternalData`, once per database: the
     // extracted data and chapter images left behind for items no longer
     // stored (every earlier Ferrofin left them when a scan removed an item).
     // After the sweeps that delete items, and before a startup trigger can
     // scan; under the configured metadata path.
-    converted &= ferrofin_core::adoption_repairs::run_cleanup_orphaned_external_data(
-        db,
-        &ferrofin_core::adoption_repairs::ExtractedDataRoots {
-            data: std::path::PathBuf::from(paths.data_path()),
-            trickplay: std::path::PathBuf::from(paths.trickplay_path()),
-            internal_metadata: std::path::PathBuf::from(paths.internal_metadata_path()),
-        },
-    )
-    .await
-    .context("failed to remove extracted data of items that no longer exist")?;
+    if runs_sqlite_boot_steps(db) {
+        converted &= ferrofin_core::adoption_repairs::run_cleanup_orphaned_external_data(
+            db,
+            &ferrofin_core::adoption_repairs::ExtractedDataRoots {
+                data: std::path::PathBuf::from(paths.data_path()),
+                trickplay: std::path::PathBuf::from(paths.trickplay_path()),
+                internal_metadata: std::path::PathBuf::from(paths.internal_metadata_path()),
+            },
+        )
+        .await
+        .context("failed to remove extracted data of items that no longer exist")?;
+    }
     // Once per database (gl-1616): the item and stream paths an earlier
     // version stored resolved under the data and metadata directories take
     // the `%AppDataPath%`/`%MetadataPath%` form every save writes. Last of the
     // repairs that store a path, and before a scan.
-    converted &=
-        ferrofin_core::adoption_repairs::run_reverse_stored_virtual_paths(db, &virtual_paths).await;
+    if runs_sqlite_boot_steps(db) {
+        converted &=
+            ferrofin_core::adoption_repairs::run_reverse_stored_virtual_paths(db, &virtual_paths)
+                .await;
+    }
     // Once per database (gl-1911): the videos an earlier version probed get the
     // `HasSubtitles` a probe stores in `Data` since gl-1632, from their stored
     // subtitle streams, before a scan.
-    converted &= ferrofin_core::adoption_repairs::run_store_has_subtitles(db).await;
+    if runs_sqlite_boot_steps(db) {
+        converted &= ferrofin_core::adoption_repairs::run_store_has_subtitles(db).await;
+    }
     // The trigger scheduler: fires startup triggers now, then evaluates
     // daily/weekly/interval triggers for the life of this host.
     background.push(task_manager.start_scheduler());
@@ -2946,18 +3026,24 @@ pub async fn build_app_state(
     live_tv_impl.set_dto(Arc::clone(&dto));
     // Re-arm every persisted recording timer (C# `TimerManager.RestartTimers`),
     // so a restart mid-schedule still records. Failing here must not stop the
-    // server: everything else about Live TV still works.
-    if let Err(err) = live_tv.start_dvr().await {
+    // server: everything else about Live TV still works. The Live TV store
+    // still reads through the SQLite pool, so on PostgreSQL neither this nor
+    // the recordings folders run.
+    if runs_sqlite_boot_steps(db)
+        && let Err(err) = live_tv.start_dvr().await
+    {
         tracing::warn!(%err, "could not restart the Live TV recording timers");
     }
     // `RecordingsHost.StartAsync`'s other half. A folder it adds becomes a
     // library (written to disk, the library monitor's restart asked for, a
     // scan queued), none of which boot waits for.
-    let recordings = Arc::clone(&live_tv);
-    background.push(tokio::spawn(tracing::Instrument::instrument(
-        async move { recordings.create_recording_folders().await },
-        tracing::info_span!(parent: None, "recording_folders", trigger = "startup"),
-    )));
+    if runs_sqlite_boot_steps(db) {
+        let recordings = Arc::clone(&live_tv);
+        background.push(tokio::spawn(tracing::Instrument::instrument(
+            async move { recordings.create_recording_folders().await },
+            tracing::info_span!(parent: None, "recording_folders", trigger = "startup"),
+        )));
+    }
 
     // ---- sessions + tv_series (consume dto) -------------------------------
     // The session message bus is created here (not with SyncPlay below) because

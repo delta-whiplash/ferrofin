@@ -37,9 +37,11 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock, Weak};
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::{PermissionKind, PreferenceKind};
 use ferrofin_db::store::{datetime_to_db, guid_to_db, opt_datetime_to_db};
+use ferrofin_db::transfer::Value as DbValue;
 use ferrofin_model::configuration::{SubtitlePlaybackMode, UserConfiguration};
 use ferrofin_model::data::UnratedItem;
 use ferrofin_model::dto::{NameIdPair, UserDto};
@@ -47,7 +49,6 @@ use ferrofin_model::users::{
     ForgotPasswordResult, PinRedeemResult, SyncPlayUserAccessType, UserPolicy,
 };
 use ferrofin_util::string_extensions::upper_invariant;
-use sqlx::{Sqlite, SqliteExecutor};
 use uuid::Uuid;
 
 use ferrofin_traits::error::ServiceError;
@@ -777,15 +778,17 @@ impl FerrofinUserManager {
     ///
     /// Executor-generic so a guard that must not be overtaken can read it from
     /// the *writing* transaction rather than the read pool.
-    async fn fetch_user_on<'e, E>(executor: E, id: Uuid) -> Result<Option<UserEntity>, ServiceError>
-    where
-        E: SqliteExecutor<'e>,
-    {
-        sqlx::query_as::<_, UserEntity>(r#"SELECT * FROM "Users" WHERE "Id" = ?1 LIMIT 1"#)
-            .bind(guid_to_db(id))
-            .fetch_optional(executor)
+    async fn fetch_user_on(
+        conn: &mut dyn ferrofin_db::executor::DbExec,
+        id: Uuid,
+    ) -> Result<Option<UserEntity>, ServiceError> {
+        let mut sql = Sql::new(r#"SELECT * FROM "Users" WHERE "Id" = ?1 LIMIT 1"#);
+        sql.bind(DbValue::Text(guid_to_db(id)));
+        let rows = conn
+            .fetch_all(&sql)
             .await
-            .map_err(db_err)
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        Ok(rows.first().map(UserEntity::from_db_row))
     }
 
     /// Moves a user's profile image from `{dir}/{old_name}/` to `{dir}/{new_name}/`
@@ -835,7 +838,12 @@ impl FerrofinUserManager {
 
     /// Fetches a user row by id, or `None`.
     async fn fetch_user(&self, id: Uuid) -> Result<Option<UserEntity>, ServiceError> {
-        Self::fetch_user_on(self.db.pool(), id).await
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        Self::fetch_user_on(&mut connection, id).await
     }
 
     /// Fetches a user row by id or returns [`ServiceError::NotFound`].
@@ -849,14 +857,11 @@ impl FerrofinUserManager {
     /// `exclude` when given — the duplicate-name guard shared by create and
     /// rename, both of which run it inside their writing transaction because
     /// `IX_Users_Username` is UNIQUE and losing that race is a `500`.
-    async fn user_id_by_name_on<'e, E>(
-        executor: E,
+    async fn user_id_by_name_on(
+        conn: &mut dyn ferrofin_db::executor::DbExec,
         name: &str,
         exclude: Option<String>,
-    ) -> Result<Option<String>, ServiceError>
-    where
-        E: SqliteExecutor<'e>,
-    {
+    ) -> Result<Option<String>, ServiceError> {
         // 12.0 `UserManager` (`RenameUser` :185, `CreateUserInternalAsync`
         // :348): an exact match on `NormalizedUsername` against the
         // `ToUpperInvariant` of the candidate — the same key the unique index
@@ -866,50 +871,84 @@ impl FerrofinUserManager {
         // `IS NOT` (not `!=`): with no exclusion the bind is NULL, and
         // `"Id" != NULL` is NULL — i.e. matches nothing — where
         // `"Id" IS NOT NULL` is the intended "no exclusion".
-        sqlx::query_scalar(
-            r#"SELECT "Id" FROM "Users"
-               WHERE "NormalizedUsername" = ?1 AND "Id" IS NOT ?2 LIMIT 1"#,
-        )
-        .bind(upper_invariant(name))
-        .bind(exclude)
-        .fetch_optional(executor)
-        .await
-        .map_err(db_err)
+        let mut sql = Sql::new(match conn.dialect() {
+            ferrofin_db::backend::DbDialect::Sqlite => {
+                r#"SELECT "Id" FROM "Users"
+                   WHERE "NormalizedUsername" = ?1 AND "Id" IS NOT ?2 LIMIT 1"#
+            }
+            // SQLite's null-safe `IS NOT` is PostgreSQL's `IS DISTINCT FROM`.
+            ferrofin_db::backend::DbDialect::Postgres => {
+                r#"SELECT "Id" FROM "Users"
+                   WHERE "NormalizedUsername" = ?1 AND "Id" IS DISTINCT FROM ?2 LIMIT 1"#
+            }
+        });
+        sql.bind(DbValue::Text(upper_invariant(name)));
+        // `Id` is text: the NULL exclusion needs its type on PostgreSQL.
+        match exclude {
+            Some(exclude) => {
+                sql.bind(DbValue::Text(exclude));
+            }
+            None => {
+                sql.bind_typed(DbValue::Null, "text");
+            }
+        }
+        let rows = conn
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        Ok(rows
+            .first()
+            .and_then(|row| row.text("Id"))
+            .map(str::to_owned))
     }
 
     /// The count of user rows, from any executor.
-    async fn user_count_on<'e, E>(executor: E) -> Result<i64, ServiceError>
-    where
-        E: SqliteExecutor<'e>,
-    {
-        sqlx::query_scalar::<_, i64>(r#"SELECT COUNT(*) FROM "Users""#)
-            .fetch_one(executor)
+    async fn user_count_on(
+        conn: &mut dyn ferrofin_db::executor::DbExec,
+    ) -> Result<i64, ServiceError> {
+        let rows = conn
+            .fetch_all(&Sql::new(r#"SELECT COUNT(*) AS "Count" FROM "Users""#))
             .await
-            .map_err(db_err)
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        Ok(rows
+            .first()
+            .and_then(|row| row.integer("Count"))
+            .unwrap_or(0))
     }
 
     /// The count of user rows.
     async fn user_count(&self) -> Result<i64, ServiceError> {
-        Self::user_count_on(self.db.pool()).await
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        Self::user_count_on(&mut connection).await
     }
 
     /// The count of administrator users, from any executor (C# admin-deletion
     /// guard).
-    async fn admin_count_on<'e, E>(executor: E) -> Result<i64, ServiceError>
-    where
-        E: SqliteExecutor<'e>,
-    {
-        sqlx::query_scalar::<_, i64>(
-            r#"SELECT COUNT(*) FROM "Users" u
+    async fn admin_count_on(
+        conn: &mut dyn ferrofin_db::executor::DbExec,
+    ) -> Result<i64, ServiceError> {
+        let mut sql = Sql::new(
+            r#"SELECT COUNT(*) AS "Count" FROM "Users" u
                WHERE EXISTS (
                    SELECT 1 FROM "Permissions" p
                    WHERE p."UserId" = u."Id" AND p."Kind" = ?1 AND p."Value" = 1
                )"#,
-        )
-        .bind(i32::from(PermissionKind::IsAdministrator))
-        .fetch_one(executor)
-        .await
-        .map_err(db_err)
+        );
+        sql.bind(DbValue::Integer(i64::from(i32::from(
+            PermissionKind::IsAdministrator,
+        ))));
+        let rows = conn
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        Ok(rows
+            .first()
+            .and_then(|row| row.integer("Count"))
+            .unwrap_or(0))
     }
 
     /// Port of `UserManager.UpdatePolicyAsync`: the `Users` columns, every
@@ -1040,14 +1079,16 @@ impl FerrofinUserManager {
     /// The next legacy `InternalId` (C# `max(InternalId) + 1`), from any
     /// executor. Read inside the insert's transaction so two concurrent
     /// creations cannot mint the same id.
-    async fn next_internal_id_on<'e, E>(executor: E) -> Result<i64, ServiceError>
-    where
-        E: SqliteExecutor<'e>,
-    {
-        let max: Option<i64> = sqlx::query_scalar(r#"SELECT MAX("InternalId") FROM "Users""#)
-            .fetch_one(executor)
+    async fn next_internal_id_on(
+        conn: &mut dyn ferrofin_db::executor::DbExec,
+    ) -> Result<i64, ServiceError> {
+        let rows = conn
+            .fetch_all(&Sql::new(
+                r#"SELECT MAX("InternalId") AS "Max" FROM "Users""#,
+            ))
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let max = rows.first().and_then(|row| row.integer("Max"));
         Ok(max.unwrap_or(0) + 1)
     }
 
@@ -1070,7 +1111,7 @@ impl FerrofinUserManager {
     ) -> Result<UserEntity, ServiceError>
     where
         F: for<'t> FnOnce(
-            &'t mut sqlx::Transaction<'_, Sqlite>,
+            &'t mut ferrofin_db::executor::DbTransaction,
             &'t str,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<(), ServiceError>> + Send + 't>,
@@ -1079,13 +1120,15 @@ impl FerrofinUserManager {
         let id = Uuid::new_v4();
         let id_str = guid_to_db(id);
 
-        // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        // Reads before it writes: lock first (see `Database::begin_write`).
+        // Boxed: the backend transaction is large, and held across awaits it
+        // would swell this future past clippy's `large_futures` budget.
+        let mut tx = Box::new(
+            self.db
+                .begin_write()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?,
+        );
         if Self::user_id_by_name_on(&mut *tx, name, None)
             .await?
             .is_some()
@@ -1095,7 +1138,7 @@ impl FerrofinUserManager {
             )));
         }
         let internal_id = Self::next_internal_id_on(&mut *tx).await?;
-        sqlx::query(
+        let mut insert = Sql::new(
             r#"INSERT INTO "Users"
                ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
                 "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -1106,21 +1149,23 @@ impl FerrofinUserManager {
                 "RememberAudioSelections", "RememberSubtitleSelections",
                 "RowVersion", "SubtitleMode", "SyncPlayAccess", "Username", "NormalizedUsername")
                VALUES (?1, ?2, 0, 0, 0, 0, 1, 1, 1, ?3, 0, 0, 0, ?4, 1, 1, 1, 0, 0, 0, ?5, ?6)"#,
-        )
-        .bind(&id_str)
-        .bind(DEFAULT_AUTH_PROVIDER_ID)
-        .bind(internal_id)
-        .bind(DEFAULT_PASSWORD_RESET_PROVIDER_ID)
-        .bind(name)
+        );
+        insert.bind(DbValue::Text(id_str.clone()));
+        insert.bind(DbValue::Text(DEFAULT_AUTH_PROVIDER_ID.to_owned()));
+        insert.bind(DbValue::Integer(internal_id));
+        insert.bind(DbValue::Text(DEFAULT_PASSWORD_RESET_PROVIDER_ID.to_owned()));
+        insert.bind(DbValue::Text(name.to_owned()));
         // 12.0 `User` constructor: `NormalizedUsername = Username.ToUpperInvariant()`.
-        .bind(upper_invariant(name))
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        insert.bind(DbValue::Text(upper_invariant(name)));
+        tx.execute(&insert)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
 
-        seed_defaults(&mut tx, &id_str, granted).await?;
+        seed_defaults(&mut *tx, &id_str, granted).await?;
         configure(&mut tx, &id_str).await?;
-        tx.commit().await.map_err(db_err)?;
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         // A read for this id before it existed may have cached empty policy rows.
         self.db.invalidate_user_policy(&id_str);
 
@@ -1175,10 +1220,18 @@ impl ferrofin_traits::security::AuthProviderRegistry for FerrofinUserManager {
 #[async_trait]
 impl UserManager for FerrofinUserManager {
     async fn get_users(&self) -> Result<Vec<UserEntity>, ServiceError> {
-        sqlx::query_as::<_, UserEntity>(r#"SELECT * FROM "Users" ORDER BY "Username""#)
-            .fetch_all(self.db.pool())
+        let mut connection = self
+            .db
+            .acquire()
             .await
-            .map_err(db_err)
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let rows = connection
+            .fetch_all(&ferrofin_db::dialect::Sql::new(
+                r#"SELECT * FROM "Users" ORDER BY "Username""#,
+            ))
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        Ok(rows.iter().map(UserEntity::from_db_row).collect())
     }
 
     async fn initialize(&self) -> Result<(), ServiceError> {
@@ -1444,18 +1497,15 @@ impl UserManager for FerrofinUserManager {
             .insert_user(name, &[], move |tx, id| {
                 Box::pin(async move {
                     if let Some(hash) = password.as_deref() {
-                        user_repository::set_password(&mut **tx, id, Some(hash))
-                            .await
-                            .map_err(db_err)?;
+                        user_repository::set_password(tx, id, Some(hash)).await?;
                     }
                     user_repository::set_providers(
-                        &mut **tx,
+                        tx,
                         id,
                         &setup.authentication_provider_id,
                         &setup.password_reset_provider_id,
                     )
-                    .await
-                    .map_err(db_err)?;
+                    .await?;
                     set_permission_tx(
                         tx,
                         id,
@@ -1584,9 +1634,13 @@ impl UserManager for FerrofinUserManager {
                 .default_provider
                 .format_password_hash(new_password)
                 .await?;
-            user_repository::set_password(self.db.writer(), &guid_to_db(user_id), hash.as_deref())
+            let mut connection = self
+                .db
+                .acquire_writer()
                 .await
-                .map_err(db_err)?;
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            user_repository::set_password(&mut connection, &guid_to_db(user_id), hash.as_deref())
+                .await?;
         }
         self.users_changed();
         // C# publishes `UserPasswordChangedEventArgs` once the user lock is
@@ -1656,9 +1710,12 @@ impl UserManager for FerrofinUserManager {
                 .upgraded_hash(stored, password)
                 .await?
         {
-            user_repository::set_password(self.db.writer(), &user.id, Some(&hash))
+            let mut connection = self
+                .db
+                .acquire_writer()
                 .await
-                .map_err(db_err)?;
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            user_repository::set_password(&mut connection, &user.id, Some(&hash)).await?;
             tracing::info!(user_id = %user.id, "migrated password hash to the current default");
             user.password = Some(hash);
         }
@@ -3567,9 +3624,12 @@ mod tests {
         let mgr = FerrofinUserManager::new(db.clone());
         let user = mgr.create_user("erin").await.expect("create");
         let id = Uuid::parse_str(&user.id).expect("uuid");
-        user_repository::set_password(db.writer(), &user.id, Some(LEGACY))
+        let mut connection = db.acquire_writer().await.expect("writer");
+        user_repository::set_password(&mut connection, &user.id, Some(LEGACY))
             .await
             .expect("seed legacy hash");
+        // The in-memory database has one writer connection; release it.
+        drop(connection);
         let stored = || async {
             mgr.get_user_by_id(id)
                 .await

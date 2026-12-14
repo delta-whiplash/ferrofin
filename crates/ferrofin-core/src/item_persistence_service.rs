@@ -831,17 +831,22 @@ pub(crate) async fn set_provider_ids_in(
 pub(crate) async fn container_at(db: &Database, path: &str) -> Result<Option<Uuid>, ServiceError> {
     let leaf = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let jellyfin_form = format!("{JELLYFIN_DATA_PATH_TOKEN}/{leaf}");
-    let existing: Option<String> = sqlx::query_scalar(
-        r#"SELECT "Id" FROM "BaseItems" WHERE "Path" IN (?1, ?2) ORDER BY "Id" LIMIT 1"#,
-    )
-    .bind(path)
-    .bind(&jellyfin_form)
-    .fetch_optional(db.pool())
-    .await
-    .map_err(db_err)?;
-    existing
+    let mut connection = db
+        .acquire()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut sql =
+        Sql::new(r#"SELECT "Id" FROM "BaseItems" WHERE "Path" IN (?1, ?2) ORDER BY "Id" LIMIT 1"#);
+    sql.bind(Value::Text(path.to_owned()));
+    sql.bind(Value::Text(jellyfin_form));
+    let rows = connection
+        .fetch_all(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    rows.first()
+        .and_then(|row| row.text("Id"))
         .map(|id| {
-            Uuid::parse_str(&id).map_err(|e| {
+            Uuid::parse_str(id).map_err(|e| {
                 ServiceError::backend(format!("container row {id} has an unusable id: {e}"))
             })
         })
@@ -876,7 +881,12 @@ pub(crate) async fn moved_container(
     if crate::item_type_lookup::kind_from_type_name(&row.type_) != Some(kind) {
         return Ok(None);
     }
-    set_container_path(db.writer(), id, stored_path).await?;
+    let mut connection = db
+        .acquire_writer()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    set_container_path(&mut connection, id, stored_path).await?;
+    drop(connection);
     db.invalidate_libraries(); // the container may be a library row
     tracing::info!(item_id = %id, from = row.path.as_deref().unwrap_or_default(), path,
         "moved a container to the data directory");
@@ -891,11 +901,17 @@ pub(crate) async fn container_row(
     db: &Database,
     id: Uuid,
 ) -> Result<Option<BaseItemEntity>, ServiceError> {
-    sqlx::query_as::<_, BaseItemEntity>(r#"SELECT * FROM "BaseItems" WHERE "Id" = ?1"#)
-        .bind(guid_to_db(id))
-        .fetch_optional(db.pool())
+    let mut connection = db
+        .acquire()
         .await
-        .map_err(db_err)
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut sql = Sql::new(r#"SELECT * FROM "BaseItems" WHERE "Id" = ?1"#);
+    sql.bind(Value::Text(guid_to_db(id)));
+    let rows = connection
+        .fetch_all(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    Ok(rows.first().map(BaseItemEntity::from_db_row))
 }
 
 /// Whether a `BaseItems` row with this id exists.
@@ -929,18 +945,30 @@ pub(crate) async fn playlists_folder_by_type(
     let Some(type_name) = stored_type_name(BaseItemKind::PlaylistsFolder) else {
         return Ok(None);
     };
-    for parent in [aggregate, user_root].into_iter().flatten() {
-        let found: Option<String> = sqlx::query_scalar(
-            r#"SELECT "Id" FROM "BaseItems" WHERE "ParentId" = ?1 AND "Type" = ?2
-               ORDER BY rowid LIMIT 1"#,
-        )
-        .bind(guid_to_db(parent))
-        .bind(type_name)
-        .fetch_optional(db.pool())
+    let mut connection = db
+        .acquire()
         .await
-        .map_err(db_err)?;
-        if let Some(id) = found {
-            return Uuid::parse_str(&id).map(Some).map_err(|e| {
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    // Children come in row order, as the repository loads them by `ParentId`.
+    // SQLite's row order is its rowid; PostgreSQL has no rowid, so the creation
+    // date and then the id stand in for insertion order (PG-09).
+    let order = match connection.dialect() {
+        ferrofin_db::backend::DbDialect::Sqlite => "ORDER BY rowid",
+        ferrofin_db::backend::DbDialect::Postgres => r#"ORDER BY "DateCreated", "Id""#,
+    };
+    for parent in [aggregate, user_root].into_iter().flatten() {
+        let mut sql = Sql::new(format!(
+            r#"SELECT "Id" FROM "BaseItems" WHERE "ParentId" = ?1 AND "Type" = ?2
+               {order} LIMIT 1"#
+        ));
+        sql.bind(Value::Text(guid_to_db(parent)));
+        sql.bind(Value::Text(type_name.to_owned()));
+        let rows = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        if let Some(id) = rows.first().and_then(|row| row.text("Id")) {
+            return Uuid::parse_str(id).map(Some).map_err(|e| {
                 ServiceError::backend(format!("playlists folder {id} has an unusable id: {e}"))
             });
         }
@@ -989,31 +1017,41 @@ pub(crate) async fn insert_root_folder(
 ) -> Result<(), ServiceError> {
     let type_name = stored_type_name(kind)
         .ok_or_else(|| ServiceError::backend(format!("no stored type name for {kind:?}")))?;
-    sqlx::query(concat!(
-        r#"INSERT OR IGNORE INTO "BaseItems"
+    let mut connection = db
+        .acquire_writer()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut sql = Sql::new(insert_or_ignore(
+        &format!(
+            r#"INTO "BaseItems"
              ("Id", "Type", "Name", "SortName", "CleanName", "Path",
               "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
               "IsRepeat", "IsSeries", "IsVirtualItem",
-              "PresentationUniqueKey", "DateCreated", "UnratedType", "Data", "#,
-        unset_columns!(),
-        r#")
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, 0, 0, 0, 0, ?7, ?8, ?9, ?10, "#,
-        unset_values!(),
-        ")"
-    ))
-    .bind(guid_to_db(id))
-    .bind(type_name)
-    .bind(name)
-    .bind(ferrofin_util::sort_name::create_sort_name(name))
-    .bind(name.to_lowercase())
-    .bind(path)
-    .bind(id.as_simple().to_string())
-    .bind(ferrofin_db::store::datetime_to_db(chrono::Utc::now()))
-    .bind(unrated_type_name(kind))
-    .bind(ROOT_FOLDER_DATA)
-    .execute(db.writer())
-    .await
-    .map_err(db_err)?;
+              "PresentationUniqueKey", "DateCreated", "UnratedType", "Data", {} )
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, 0, 0, 0, 0, ?7, ?8, ?9, ?10, {})"#,
+            unset_columns!(),
+            unset_values!(),
+        ),
+        connection.dialect(),
+    ));
+    sql.bind(Value::Text(guid_to_db(id)));
+    sql.bind(Value::Text(type_name.to_owned()));
+    sql.bind(Value::Text(name.to_owned()));
+    sql.bind(Value::Text(ferrofin_util::sort_name::create_sort_name(
+        name,
+    )));
+    sql.bind(Value::Text(name.to_lowercase()));
+    sql.bind(Value::Text(path.to_owned()));
+    sql.bind(Value::Text(id.as_simple().to_string()));
+    sql.bind(Value::Text(ferrofin_db::store::datetime_to_db(
+        chrono::Utc::now(),
+    )));
+    sql.bind(Value::Text(unrated_type_name(kind)));
+    sql.bind(Value::Text(ROOT_FOLDER_DATA.to_owned()));
+    connection
+        .execute(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     db.invalidate_libraries();
     Ok(())
 }
@@ -1028,12 +1066,18 @@ const ROOT_FOLDER_DATA: &str = r#"{"IsRoot":true}"#;
 /// [`insert_root_folder`] wrote it before gl-1629. Idempotent: a row with
 /// `Data` (an adopted Jellyfin root's own blob) is left alone.
 pub(crate) async fn fill_root_folder_data(db: &Database, id: Uuid) -> Result<(), ServiceError> {
-    sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1 AND "Data" IS NULL"#)
-        .bind(guid_to_db(id))
-        .bind(ROOT_FOLDER_DATA)
-        .execute(db.writer())
+    let mut connection = db
+        .acquire_writer()
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut sql =
+        Sql::new(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1 AND "Data" IS NULL"#);
+    sql.bind(Value::Text(guid_to_db(id)));
+    sql.bind(Value::Text(ROOT_FOLDER_DATA.to_owned()));
+    connection
+        .execute(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 
@@ -1118,16 +1162,21 @@ pub(crate) async fn reparent_virtual_child(
     aggregate: Uuid,
     user_root: Uuid,
 ) -> Result<(), ServiceError> {
-    sqlx::query(
+    let mut connection = db
+        .acquire_writer()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut sql = Sql::new(
         r#"UPDATE "BaseItems" SET "ParentId" = ?2, "TopParentId" = ?1
            WHERE "Id" = ?1 AND ("ParentId" IS NULL OR "ParentId" = ?3)"#,
-    )
-    .bind(guid_to_db(id))
-    .bind(guid_to_db(aggregate))
-    .bind(guid_to_db(user_root))
-    .execute(db.writer())
-    .await
-    .map_err(db_err)?;
+    );
+    sql.bind(Value::Text(guid_to_db(id)));
+    sql.bind(Value::Text(guid_to_db(aggregate)));
+    sql.bind(Value::Text(guid_to_db(user_root)));
+    connection
+        .execute(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     db.invalidate_libraries();
     Ok(())
 }
@@ -1232,17 +1281,18 @@ const JELLYFIN_DATA_PATH_TOKEN: &str = "%AppDataPath%";
 
 /// Stamps a provisioned container with its directory and makes it its own top
 /// parent, the shape Jellyfin's `%AppDataPath%/collections` row has.
-async fn set_container_path<'e>(
-    conn: impl sqlx::SqliteExecutor<'e>,
+async fn set_container_path(
+    conn: &mut dyn DbExec,
     id: Uuid,
     path: &str,
 ) -> Result<(), ServiceError> {
-    sqlx::query(r#"UPDATE "BaseItems" SET "Path" = ?2, "TopParentId" = ?1 WHERE "Id" = ?1"#)
-        .bind(guid_to_db(id))
-        .bind(path)
-        .execute(conn)
+    let mut sql =
+        Sql::new(r#"UPDATE "BaseItems" SET "Path" = ?2, "TopParentId" = ?1 WHERE "Id" = ?1"#);
+    sql.bind(Value::Text(guid_to_db(id)));
+    sql.bind(Value::Text(path.to_owned()));
+    conn.execute(&sql)
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 
@@ -1259,16 +1309,21 @@ pub(crate) async fn adopt_orphans(
     let Some(type_name) = stored_type_name(kind) else {
         return Ok(());
     };
-    sqlx::query(
+    let mut connection = db
+        .acquire_writer()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut sql = Sql::new(
         r#"UPDATE "BaseItems" SET "ParentId" = ?2, "TopParentId" = ?2
            WHERE "Type" = ?1 AND "ParentId" IS NULL AND "TopParentId" IS NULL
              AND "Id" <> ?2"#,
-    )
-    .bind(type_name)
-    .bind(guid_to_db(container))
-    .execute(db.writer())
-    .await
-    .map_err(db_err)?;
+    );
+    sql.bind(Value::Text(type_name.to_owned()));
+    sql.bind(Value::Text(guid_to_db(container)));
+    connection
+        .execute(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     db.invalidate_libraries();
     Ok(())
 }
@@ -1291,7 +1346,18 @@ pub(crate) async fn add_playlist_ancestors(
     let Some(playlist) = stored_type_name(BaseItemKind::Playlist) else {
         return Ok(0);
     };
-    let added = sqlx::query(
+    let mut connection = db
+        .acquire_writer()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    // `INSERT OR IGNORE` keeps ignoring every constraint violation on SQLite;
+    // PostgreSQL's `ON CONFLICT DO NOTHING` covers the duplicate rows this
+    // inserts (the select already filters to existing parents).
+    let (insert, tail) = match connection.dialect() {
+        ferrofin_db::backend::DbDialect::Sqlite => ("INSERT OR IGNORE", ""),
+        ferrofin_db::backend::DbDialect::Postgres => ("INSERT", " ON CONFLICT DO NOTHING"),
+    };
+    let mut sql = Sql::new(format!(
         r#"WITH RECURSIVE "chain"("ItemId", "ParentItemId") AS (
                SELECT "Id", "ParentId" FROM "BaseItems"
                 WHERE ("Id" = ?1 OR ("ParentId" = ?1 AND "Type" = ?2))
@@ -1300,16 +1366,16 @@ pub(crate) async fn add_playlist_ancestors(
                SELECT c."ItemId", p."ParentId" FROM "chain" c
                  JOIN "BaseItems" p ON p."Id" = c."ParentItemId"
                 WHERE p."ParentId" IS NOT NULL)
-           INSERT OR IGNORE INTO "AncestorIds" ("ItemId", "ParentItemId")
+           {insert} INTO "AncestorIds" ("ItemId", "ParentItemId")
            SELECT "ItemId", "ParentItemId" FROM "chain"
-            WHERE "ParentItemId" IN (SELECT "Id" FROM "BaseItems")"#,
-    )
-    .bind(guid_to_db(folder))
-    .bind(playlist)
-    .execute(db.writer())
-    .await
-    .map_err(db_err)?
-    .rows_affected();
+            WHERE "ParentItemId" IN (SELECT "Id" FROM "BaseItems"){tail}"#
+    ));
+    sql.bind(Value::Text(guid_to_db(folder)));
+    sql.bind(Value::Text(playlist.to_owned()));
+    let added = connection
+        .execute(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(added)
 }
 
@@ -1561,26 +1627,47 @@ impl FerrofinItemPersistenceService {
         let mut repaired: u64 = 0;
         let mut last_id = String::new();
         loop {
-            let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
-                r#"SELECT "Id", "Name", "CleanName" FROM "BaseItems"
-                   WHERE "Name" IS NOT NULL AND "Name" <> '' AND "Id" > ?1
-                     AND NOT (?3 AND "Id" = ?4)
-                   ORDER BY "Id" LIMIT ?2"#,
-            )
-            .bind(&last_id)
-            .bind(REPAIR_PARTITION)
-            .bind(skip_placeholder)
-            .bind(PLACEHOLDER_ID)
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)?;
+            let rows: Vec<(String, String, Option<String>)> = {
+                let mut connection = self
+                    .db
+                    .acquire()
+                    .await
+                    .map_err(|e| ServiceError::Backend(e.to_string()))?;
+                let mut read = Sql::new(
+                    r#"SELECT "Id", "Name", "CleanName" FROM "BaseItems"
+                       WHERE "Name" IS NOT NULL AND "Name" <> '' AND "Id" > ?1
+                         AND (?3 = 0 OR "Id" <> ?4)
+                       ORDER BY "Id" LIMIT ?2"#,
+                );
+                read.bind(Value::Text(last_id.clone()));
+                read.bind(Value::Integer(REPAIR_PARTITION));
+                read.bind(Value::Integer(i64::from(skip_placeholder)));
+                read.bind(Value::Text(PLACEHOLDER_ID.to_owned()));
+                connection
+                    .fetch_all(&read)
+                    .await
+                    .map_err(|e| ServiceError::Backend(e.to_string()))?
+                    .iter()
+                    .map(|row| {
+                        (
+                            row.text("Id").unwrap_or_default().to_owned(),
+                            row.text("Name").unwrap_or_default().to_owned(),
+                            row.text("CleanName").map(str::to_owned),
+                        )
+                    })
+                    .collect()
+            };
             let Some((tail, _, _)) = rows.last() else {
                 break;
             };
             last_id.clone_from(tail);
             let full_partition = rows.len() == usize::try_from(REPAIR_PARTITION).unwrap_or(0);
 
-            let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+            let mut tx = self
+                .db
+                .begin()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
             for (id, name, stored) in &rows {
                 let want = if name.trim().is_empty() {
                     String::new()
@@ -1590,15 +1677,18 @@ impl FerrofinItemPersistenceService {
                 if stored.as_deref() == Some(want.as_str()) {
                     continue;
                 }
-                sqlx::query(r#"UPDATE "BaseItems" SET "CleanName" = ?2 WHERE "Id" = ?1"#)
-                    .bind(id)
-                    .bind(&want)
-                    .execute(&mut *tx)
+                let mut update =
+                    Sql::new(r#"UPDATE "BaseItems" SET "CleanName" = ?2 WHERE "Id" = ?1"#);
+                update.bind(Value::Text(id.clone()));
+                update.bind(Value::Text(want));
+                tx.execute(&update)
                     .await
-                    .map_err(db_err)?;
+                    .map_err(|e| ServiceError::Backend(e.to_string()))?;
                 repaired += 1;
             }
-            tx.commit().await.map_err(db_err)?;
+            tx.commit()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
             tracing::debug!(
                 through = %last_id,
                 repaired,
@@ -1618,23 +1708,44 @@ impl FerrofinItemPersistenceService {
         let mut repaired: u64 = 0;
         let mut last_id = String::new();
         loop {
-            let rows: Vec<(String, String, String)> = sqlx::query_as(
-                r#"SELECT "ItemValueId", "Value", "CleanValue" FROM "ItemValues"
-                   WHERE "Value" <> '' AND "ItemValueId" > ?1
-                   ORDER BY "ItemValueId" LIMIT ?2"#,
-            )
-            .bind(&last_id)
-            .bind(REPAIR_PARTITION)
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)?;
+            let rows: Vec<(String, String, String)> = {
+                let mut connection = self
+                    .db
+                    .acquire()
+                    .await
+                    .map_err(|e| ServiceError::Backend(e.to_string()))?;
+                let mut read = Sql::new(
+                    r#"SELECT "ItemValueId", "Value", "CleanValue" FROM "ItemValues"
+                       WHERE "Value" <> '' AND "ItemValueId" > ?1
+                       ORDER BY "ItemValueId" LIMIT ?2"#,
+                );
+                read.bind(Value::Text(last_id.clone()));
+                read.bind(Value::Integer(REPAIR_PARTITION));
+                connection
+                    .fetch_all(&read)
+                    .await
+                    .map_err(|e| ServiceError::Backend(e.to_string()))?
+                    .iter()
+                    .map(|row| {
+                        (
+                            row.text("ItemValueId").unwrap_or_default().to_owned(),
+                            row.text("Value").unwrap_or_default().to_owned(),
+                            row.text("CleanValue").unwrap_or_default().to_owned(),
+                        )
+                    })
+                    .collect()
+            };
             let Some((tail, _, _)) = rows.last() else {
                 break;
             };
             last_id.clone_from(tail);
             let full_partition = rows.len() == usize::try_from(REPAIR_PARTITION).unwrap_or(0);
 
-            let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+            let mut tx = self
+                .db
+                .begin()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
             for (id, value, stored) in &rows {
                 let want = if value.trim().is_empty() {
                     String::new()
@@ -1644,17 +1755,19 @@ impl FerrofinItemPersistenceService {
                 if *stored == want {
                     continue;
                 }
-                sqlx::query(
+                let mut update = Sql::new(
                     r#"UPDATE "ItemValues" SET "CleanValue" = ?2 WHERE "ItemValueId" = ?1"#,
-                )
-                .bind(id)
-                .bind(&want)
-                .execute(&mut *tx)
-                .await
-                .map_err(db_err)?;
+                );
+                update.bind(Value::Text(id.clone()));
+                update.bind(Value::Text(want));
+                tx.execute(&update)
+                    .await
+                    .map_err(|e| ServiceError::Backend(e.to_string()))?;
                 repaired += 1;
             }
-            tx.commit().await.map_err(db_err)?;
+            tx.commit()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
             tracing::debug!(
                 through = %last_id,
                 repaired,
@@ -7233,20 +7346,41 @@ pub async fn backfill_missing_sort_names(db: &Database) -> Result<usize, Service
         Option<i64>,
         Option<i64>,
     );
-    let rows: Vec<Unsorted> = sqlx::query_as(
+    let mut connection = db
+        .acquire()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let read = Sql::new(
         r#"SELECT "Id", "Name", "ForcedSortName", "Type", "IndexNumber", "ParentIndexNumber"
            FROM "BaseItems"
            WHERE "SortName" IS NULL AND "Name" IS NOT NULL AND "Name" <> ''
              AND "Type" <> 'PLACEHOLDER'"#,
-    )
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)?;
+    );
+    let rows: Vec<Unsorted> = connection
+        .fetch_all(&read)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .iter()
+        .map(|row| {
+            (
+                row.text("Id").unwrap_or_default().to_owned(),
+                row.text("Name").unwrap_or_default().to_owned(),
+                row.text("ForcedSortName").map(str::to_owned),
+                row.text("Type").unwrap_or_default().to_owned(),
+                row.integer("IndexNumber"),
+                row.integer("ParentIndexNumber"),
+            )
+        })
+        .collect();
+    drop(connection);
     if rows.is_empty() {
         return Ok(0);
     }
 
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db
+        .begin()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     for (id, name, forced, type_name, index_number, parent_index_number) in &rows {
         // `Type` and the numbers are selected so the per-kind rules apply
         // to both the derived and the forced key: a `Person` keeps its name
@@ -7264,14 +7398,16 @@ pub async fn backfill_missing_sort_names(db: &Database) -> Result<usize, Service
         }) else {
             continue;
         };
-        sqlx::query(r#"UPDATE "BaseItems" SET "SortName" = ?1 WHERE "Id" = ?2"#)
-            .bind(sort_name)
-            .bind(id)
-            .execute(&mut *tx)
+        let mut update = Sql::new(r#"UPDATE "BaseItems" SET "SortName" = ?1 WHERE "Id" = ?2"#);
+        update.bind(Value::Text(sort_name));
+        update.bind(Value::Text(id.clone()));
+        tx.execute(&update)
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
     }
-    tx.commit().await.map_err(db_err)?;
+    tx.commit()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(rows.len())
 }
 

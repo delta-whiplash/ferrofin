@@ -98,6 +98,27 @@ impl fmt::Display for DatabaseBackend {
     }
 }
 
+/// `url` with a PostgreSQL URL's userinfo hidden, for logs and error messages
+/// (`postgres://user:password@host/db` → `postgres://<redacted>@host/db`). A
+/// SQLite URL, or a PostgreSQL one without userinfo, is returned unchanged:
+/// only the authority before the first `/` is inspected, so an `@` in a path
+/// or query is left alone.
+#[must_use]
+pub fn redact_database_url(url: &str) -> String {
+    let Some((scheme, rest)) = url
+        .split_once("://")
+        .filter(|(scheme, _)| *scheme == "postgres" || *scheme == "postgresql")
+    else {
+        return url.to_owned();
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    match authority.rsplit_once('@') {
+        Some((_, host)) => format!("{scheme}://<redacted>@{host}{tail}"),
+        None => url.to_owned(),
+    }
+}
+
 /// The SQL dialect emitted for a [`DatabaseBackend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DbDialect {
@@ -193,6 +214,32 @@ mod tests {
         );
         // The refusal never repeats the URL, which may carry a password.
         assert!(!err.to_string().contains("secret"));
+    }
+
+    /// A PostgreSQL URL's password never reaches a log or an error, and only
+    /// the userinfo is hidden.
+    #[test]
+    fn database_url_redaction_hides_userinfo() {
+        assert_eq!(
+            redact_database_url("postgres://user:secret@h:5432/db"),
+            "postgres://<redacted>@h:5432/db"
+        );
+        assert_eq!(
+            redact_database_url("postgresql://user@h/db?options=x"),
+            "postgresql://<redacted>@h/db?options=x"
+        );
+        // No userinfo: unchanged.
+        assert_eq!(redact_database_url("postgres://h/db"), "postgres://h/db");
+        // An `@` outside the authority is not userinfo.
+        assert_eq!(
+            redact_database_url("postgres://h/db@2?opt=@x"),
+            "postgres://h/db@2?opt=@x"
+        );
+        // SQLite paths may hold `@` and are never treated as userinfo.
+        assert_eq!(
+            redact_database_url("sqlite:///home/u@host/f.db"),
+            "sqlite:///home/u@host/f.db"
+        );
     }
 
     #[test]

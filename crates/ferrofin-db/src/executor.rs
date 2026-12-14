@@ -186,6 +186,34 @@ impl Database {
             )),
         }
     }
+
+    /// Starts a write transaction that takes the writer up front, for a
+    /// read-then-write that must not race another writer.
+    ///
+    /// SQLite uses `BEGIN IMMEDIATE`, exactly as the request paths always
+    /// have. PostgreSQL takes a plain transaction for now: mapping
+    /// `BEGIN IMMEDIATE` onto its advisory lock is `PG-08`
+    /// (`docs/investigations/postgres-ha-distributed.md`), not in place yet.
+    ///
+    /// # Errors
+    /// A pool error.
+    ///
+    /// # Panics
+    /// Only if the backend reported PostgreSQL but held no PostgreSQL pool,
+    /// which cannot happen.
+    pub async fn begin_write(&self) -> Result<DbTransaction, ExecError> {
+        match self.backend() {
+            crate::backend::DatabaseBackend::Sqlite => Ok(DbTransaction::Sqlite(
+                self.writer().begin_with("BEGIN IMMEDIATE").await?,
+            )),
+            crate::backend::DatabaseBackend::Postgres => Ok(DbTransaction::Postgres(
+                self.postgres_pool()
+                    .expect("backend said postgres")
+                    .begin()
+                    .await?,
+            )),
+        }
+    }
 }
 
 impl DbConnection {

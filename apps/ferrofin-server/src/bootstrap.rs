@@ -531,11 +531,14 @@ pub fn check_application_paths(config: &Config) -> anyhow::Result<()> {
         .context("the server's directories failed their startup check")
 }
 
-/// Opens the SQLite database at `{data_dir}/ferrofin.db` and applies migrations.
+/// Opens the configured database and applies migrations: SQLite at
+/// `{data_dir}/ferrofin.db` by default, or the backend [`Config::database_url`]
+/// names (`sqlite:` or `postgres://`).
 ///
-/// Creates the data directory (and the DB file) if missing, then runs all
-/// pending migrations to bring the schema to head. Mirrors the
-/// `JellyfinDbContext` migrate-on-startup step.
+/// For SQLite, creates the data directory (and the DB file) if missing, then
+/// runs all pending migrations to bring the schema to head, mirroring the
+/// `JellyfinDbContext` migrate-on-startup step. PostgreSQL starts from the
+/// translated SQLite baseline (`ferrofin_db`'s `postgres_migrations`, PG-05).
 ///
 /// # Errors
 ///
@@ -550,9 +553,21 @@ pub async fn open_database(config: &Config) -> anyhow::Result<Database> {
     })?;
 
     let url = config.database_url();
-    let db = Database::connect_tuned(&url, config.db_pool, config.db_statement_cache)
-        .await
-        .with_context(|| format!("failed to open database `{url}`"))?;
+    let backend = ferrofin_db::backend::DatabaseBackend::from_url(&url)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let shown = match backend {
+        ferrofin_db::backend::DatabaseBackend::Sqlite => url.clone(),
+        ferrofin_db::backend::DatabaseBackend::Postgres => {
+            ferrofin_db::backend::redact_database_url(&url)
+        }
+    };
+    let db = match backend {
+        ferrofin_db::backend::DatabaseBackend::Sqlite => {
+            Database::connect_tuned(&url, config.db_pool, config.db_statement_cache).await
+        }
+        ferrofin_db::backend::DatabaseBackend::Postgres => Database::connect_postgres(&url).await,
+    }
+    .with_context(|| format!("failed to open database `{shown}`"))?;
     // Also writes the `{Type}-{Name}` key onto every keyless by-name row
     // (`ferrofin_db::presentation_key::backfill_by_name_presentation_keys`).
     db.run_migrations()
@@ -566,18 +581,27 @@ pub async fn open_database(config: &Config) -> anyhow::Result<Database> {
     ferrofin_core::item_data::reconcile_playlist_permissions(&db)
         .await
         .context("failed to import playlist permissions from Data JSON")?;
-    // The one-shot ports of 12.0's data routines: membership from Data JSON
-    // for a database newly adopted from 10.11.8 (never from a 12.0 one, whose
-    // JSON is frozen), orphaned extras, OwnerId relationships, version links.
-    // The membership import expands a container's `%AppDataPath%` path; the
-    // configured metadata path is not loaded yet and not needed, as 10.11
-    // keeps playlists and box sets under the data path.
-    let paths = ferrofin_core::virtual_paths::VirtualPathExpander::from_paths(Arc::new(
-        application_paths(config),
-    ));
-    ferrofin_core::adoption_repairs::run_all(&db, &paths)
-        .await
-        .context("failed to run the adoption repairs")?;
+    if backend == ferrofin_db::backend::DatabaseBackend::Sqlite {
+        // The one-shot ports of 12.0's data routines: membership from Data JSON
+        // for a database newly adopted from 10.11.8 (never from a 12.0 one, whose
+        // JSON is frozen), orphaned extras, OwnerId relationships, version links.
+        // The membership import expands a container's `%AppDataPath%` path; the
+        // configured metadata path is not loaded yet and not needed, as 10.11
+        // keeps playlists and box sets under the data path.
+        let paths = ferrofin_core::virtual_paths::VirtualPathExpander::from_paths(Arc::new(
+            application_paths(config),
+        ));
+        ferrofin_core::adoption_repairs::run_all(&db, &paths)
+            .await
+            .context("failed to run the adoption repairs")?;
+    } else {
+        // Adoption repairs read and write through the single SQLite writer:
+        // they repair data a Jellyfin or older Ferrofin SQLite database
+        // brought in. A PostgreSQL database can only be created fresh or
+        // copied from an already-repaired SQLite one, so there is nothing for
+        // them to repair here.
+        tracing::debug!("skipping the SQLite adoption repairs on PostgreSQL");
+    }
     // Rows written before the persistence service derived `SortName` still
     // carry NULL, which makes them unsortable AND unreachable by the A-Z
     // `nameStartsWith` filter. A no-op once repaired, and on an adopted
@@ -588,7 +612,11 @@ pub async fn open_database(config: &Config) -> anyhow::Result<Database> {
     if repaired > 0 {
         tracing::info!(items = repaired, "backfilled missing sort names");
     }
-    tracing::info!(database = %config.database_path().display(), "database ready");
+    if backend == ferrofin_db::backend::DatabaseBackend::Sqlite {
+        tracing::info!(database = %config.database_path().display(), "database ready");
+    } else {
+        tracing::info!(database = %shown, backend = %backend, "database ready");
+    }
     spawn_pool_sampler(&db);
     Ok(db)
 }
@@ -600,18 +628,60 @@ pub async fn open_database(config: &Config) -> anyhow::Result<Database> {
 /// query work (the diagnosis behind the pool-size default; see
 /// `suite/perf/pool-sweep.sh`).
 fn spawn_pool_sampler(db: &Database) {
-    let pool = db.pool().clone();
+    if let Some(pool) = db.postgres_pool() {
+        spawn_pool_sampling(pool.clone());
+    } else {
+        spawn_pool_sampling(db.pool().clone());
+    }
+}
+
+/// What the sampler reads of a pool, on either backend.
+trait SampledPool: Clone + Send + 'static {
+    /// Whether the pool is closed (its server lifetime ended).
+    fn closed(&self) -> bool;
+    /// Total connections, open or not.
+    fn total(&self) -> u32;
+    /// Connections idle in the pool.
+    fn idle(&self) -> usize;
+}
+
+impl SampledPool for sqlx::SqlitePool {
+    fn closed(&self) -> bool {
+        Self::is_closed(self)
+    }
+    fn total(&self) -> u32 {
+        Self::size(self)
+    }
+    fn idle(&self) -> usize {
+        Self::num_idle(self)
+    }
+}
+
+impl SampledPool for sqlx::PgPool {
+    fn closed(&self) -> bool {
+        Self::is_closed(self)
+    }
+    fn total(&self) -> u32 {
+        Self::size(self)
+    }
+    fn idle(&self) -> usize {
+        Self::num_idle(self)
+    }
+}
+
+/// The sampler itself, shared by the SQLite and PostgreSQL pools.
+fn spawn_pool_sampling<P: SampledPool>(pool: P) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
         loop {
             tick.tick().await;
             // The pool is closed when its server lifetime ends (in-process
             // restart): stop sampling rather than keep it alive forever.
-            if pool.is_closed() {
+            if pool.closed() {
                 break;
             }
-            let size = pool.size();
-            let idle = pool.num_idle();
+            let size = pool.total();
+            let idle = pool.idle();
             tracing::debug!(
                 size,
                 idle,
