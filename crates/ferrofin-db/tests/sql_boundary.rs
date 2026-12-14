@@ -23,22 +23,25 @@ fn is_exempt(rel: &str) -> bool {
         || rel.ends_with("/user_data_manager.rs")
         // The BaseItems.Data write-through sync — persistence is its job.
         || rel.ends_with("/item_data.rs")
+        // Test-only harness modules: their SQL is test scaffolding, not the
+        // production persistence surface (postgres_backend_tests.rs in core,
+        // postgres_test.rs in livetv).
+        || rel.ends_with("_tests.rs")
+        || rel.ends_with("_test.rs")
 }
 
 /// Current `sqlx::query` occurrence ceilings, per workspace-relative file.
 /// Only lower these (in the same commit as the cleanup); never raise them.
 const CEILINGS: &[(&str, usize)] = &[
-    ("crates/ferrofin-core/src/activity_manager.rs", 5),
-    ("crates/ferrofin-core/src/api_key_manager.rs", 3),
-    ("crates/ferrofin-core/src/authorization_context.rs", 6),
-    ("crates/ferrofin-core/src/collection_manager.rs", 9),
-    ("crates/ferrofin-core/src/device_manager.rs", 8),
-    (
-        "crates/ferrofin-core/src/display_preferences_manager.rs",
-        11,
-    ),
+    ("apps/ferrofin-server/src/db_migrate_cmd.rs", 3),
+    ("crates/ferrofin-core/src/activity_manager.rs", 1),
+    ("crates/ferrofin-core/src/api_key_manager.rs", 0),
+    ("crates/ferrofin-core/src/authorization_context.rs", 3),
+    ("crates/ferrofin-core/src/collection_manager.rs", 3),
+    ("crates/ferrofin-core/src/device_manager.rs", 2),
+    ("crates/ferrofin-core/src/display_preferences_manager.rs", 2),
     ("crates/ferrofin-core/src/dto_service.rs", 10),
-    ("crates/ferrofin-core/src/library_manager.rs", 8),
+    ("crates/ferrofin-core/src/library_manager.rs", 0),
     ("crates/ferrofin-core/src/library_scan.rs", 24),
     ("crates/ferrofin-core/src/linked_children_service.rs", 9),
     ("crates/ferrofin-core/src/lyric_manager.rs", 1),
@@ -54,8 +57,8 @@ const CEILINGS: &[(&str, usize)] = &[
     ("crates/ferrofin-core/src/subtitle_manager.rs", 1),
     ("crates/ferrofin-core/src/test_support.rs", 8),
     ("crates/ferrofin-core/src/trickplay_manager.rs", 7),
-    ("crates/ferrofin-core/src/user_entity_ext.rs", 11),
-    ("crates/ferrofin-core/src/user_manager.rs", 20),
+    ("crates/ferrofin-core/src/user_entity_ext.rs", 5),
+    ("crates/ferrofin-core/src/user_manager.rs", 13),
     ("crates/ferrofin-core/src/virtual_folder_manager.rs", 4),
     ("crates/ferrofin-livetv/src/manager.rs", 0),
 ];

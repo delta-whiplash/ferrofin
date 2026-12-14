@@ -10,6 +10,11 @@ use ferrofin_db::backend::DbDialect;
 use ferrofin_db::dialect::Sql;
 use ferrofin_db::executor::{DbConnection, DbExec};
 use ferrofin_db::transfer::Value;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Per-process schema counter: under `cargo test` (threads, one process) every
+/// test would otherwise share `core_{pid}` and drop each other's schemas.
+static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
 
 /// A PostgreSQL database for one test, with its schema name to clean up.
 pub(crate) struct PostgresTest {
@@ -24,7 +29,11 @@ impl PostgresTest {
     pub(crate) async fn new() -> Option<Self> {
         use sqlx::{AssertSqlSafe, Connection as _};
         let url = std::env::var("FERROFIN_TEST_DATABASE_URL").ok()?;
-        let schema = format!("core_{}", std::process::id());
+        let schema = format!(
+            "core_{}_{}",
+            std::process::id(),
+            NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed)
+        );
         let mut admin = sqlx::PgConnection::connect(&url)
             .await
             .expect("admin connection");
