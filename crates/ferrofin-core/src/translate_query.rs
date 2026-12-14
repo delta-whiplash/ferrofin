@@ -37,6 +37,7 @@
 
 use ferrofin_util::string_extensions::lower_invariant;
 
+use ferrofin_db::backend::DbDialect;
 use ferrofin_db::dialect::Sql;
 use ferrofin_db::enums::{ItemValueType, LinkedChildType, MediaStreamTypeEntity};
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
@@ -949,6 +950,17 @@ pub(crate) trait QuerySink {
     fn text_pin(&self) -> &'static str {
         "+"
     }
+    /// The backend the statement being built will run on, so a shared
+    /// builder can branch a dialect-specific fragment (a JSON-array
+    /// expansion, say) instead of spelling one dialect's function into
+    /// both. Object-safe: a plain `&self` returning a `Copy` enum.
+    ///
+    /// The default is SQLite — what a `QueryBuilder<Sqlite>` runs on, and
+    /// the spelling every pre-dialect builder already emitted — so an
+    /// impl that never branches compiles unchanged.
+    fn dialect(&self) -> DbDialect {
+        DbDialect::Sqlite
+    }
 }
 
 impl QuerySink for QueryBuilder<Sqlite> {
@@ -969,6 +981,9 @@ impl QuerySink for QueryBuilder<Sqlite> {
     }
     fn push_bind_f64(&mut self, value: f64) -> &mut Self {
         self.push_bind(value)
+    }
+    fn dialect(&self) -> DbDialect {
+        DbDialect::Sqlite
     }
 }
 
@@ -998,6 +1013,9 @@ impl QuerySink for Sql {
     }
     fn text_pin(&self) -> &'static str {
         ""
+    }
+    fn dialect(&self) -> DbDialect {
+        Sql::dialect(self)
     }
 }
 
@@ -1497,8 +1515,11 @@ pub(crate) fn append_predicates<S: QuerySink>(sink: &mut S, filter: &InternalIte
 /// its three binds: the closure roots' JSON id array, the link roots' JSON id
 /// array, then the parent itself, which the set leaves out. The ids under the
 /// closure roots (two `AncestorIds` levels) and the link roots' linked
-/// children. The browse ([`append_linked_descendant_predicate`]) and the Next
-/// Up keys statement (`next_up_service::next_up_series_keys_sql`) share it.
+/// children. The Next Up keys statement
+/// (`next_up_service::next_up_series_keys_sql`, a SQLite-pool statement)
+/// uses it as spelled here; the browse
+/// ([`append_linked_descendant_predicate`]) spells it for its sink's dialect
+/// ([`linked_descendant_fragments`]), whose SQLite text is this const's.
 pub(crate) const LINKED_DESCENDANT_IDS: [&str; 3] = [
     r#"WITH
         closure_roots("Id") AS (SELECT value FROM json_each("#,
@@ -1516,6 +1537,26 @@ pub(crate) const LINKED_DESCENDANT_IDS: [&str; 3] = [
             JOIN link_roots root ON root."Id" = link."ParentId"
         ) SELECT "Id" FROM all_descendants WHERE "Id" <> "#,
 ];
+
+/// [`LINKED_DESCENDANT_IDS`] spelled for `dialect`: each JSON-array expansion
+/// is [`json_array_each`](ferrofin_db::dialect::json_array_each) split at its
+/// placeholder, the bind landing where the placeholder was — before it for
+/// SQLite's `json_each(?)`, before `::jsonb` for PostgreSQL's
+/// `jsonb_array_elements_text(?::jsonb)`. The SQLite fragments are
+/// [`LINKED_DESCENDANT_IDS`] byte for byte.
+fn linked_descendant_fragments(dialect: DbDialect) -> [String; 3] {
+    let each = ferrofin_db::dialect::json_array_each("?", dialect);
+    let (open, close) = each
+        .split_once('?')
+        .expect("json_array_each keeps its placeholder");
+    [
+        format!("WITH\n        closure_roots(\"Id\") AS (SELECT value FROM {open}"),
+        format!("{close}), link_roots(\"Id\") AS (SELECT value FROM {open}"),
+        format!(
+            "{close}), closure_direct(\"Id\") AS (\n            SELECT a.\"ItemId\" FROM \"AncestorIds\" a\n            JOIN closure_roots root ON root.\"Id\" = a.\"ParentItemId\"\n        ), all_descendants(\"Id\") AS (\n            SELECT \"Id\" FROM closure_direct\n            UNION\n            SELECT a.\"ItemId\" FROM \"AncestorIds\" a\n            JOIN closure_direct d ON d.\"Id\" = a.\"ParentItemId\"\n            UNION\n            SELECT link.\"ChildId\" FROM \"LinkedChildren\" link\n            JOIN link_roots root ON root.\"Id\" = link.\"ParentId\"\n        ) SELECT \"Id\" FROM all_descendants WHERE \"Id\" <> "
+        ),
+    ]
+}
 
 /// The binds of [`LINKED_DESCENDANT_IDS`], in order.
 pub(crate) fn linked_descendant_binds(roots: &DescendantQueryRoots) -> [String; 3] {
@@ -1545,11 +1586,11 @@ fn append_linked_descendant_predicate<S: QuerySink>(
         return;
     };
     sink.push(r#" AND bi."Id" IN ("#);
-    for (sql, bind) in LINKED_DESCENDANT_IDS
+    for (sql, bind) in linked_descendant_fragments(sink.dialect())
         .iter()
         .zip(linked_descendant_binds(roots))
     {
-        sink.push(*sql).push_bind_owned(bind);
+        sink.push(sql.as_str()).push_bind_owned(bind);
     }
     sink.push(")");
 }
@@ -4091,6 +4132,25 @@ mod tests {
         let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("");
         super::push_in_list(&mut qb, "c", &values);
         assert_eq!(qb.sql().as_str(), sql);
+    }
+
+    /// The descendant set's SQLite spelling is the shared const byte for
+    /// byte; PostgreSQL expands the JSON arrays with
+    /// `jsonb_array_elements_text` instead of `json_each`.
+    #[test]
+    fn linked_descendant_fragments_branch_on_dialect() {
+        use ferrofin_db::backend::DbDialect;
+
+        let sqlite = super::linked_descendant_fragments(DbDialect::Sqlite);
+        let sqlite: Vec<&str> = sqlite.iter().map(String::as_str).collect();
+        assert_eq!(sqlite, super::LINKED_DESCENDANT_IDS);
+
+        let postgres = super::linked_descendant_fragments(DbDialect::Postgres).join("?");
+        assert!(
+            postgres.contains("jsonb_array_elements_text(?::jsonb)"),
+            "{postgres}"
+        );
+        assert!(!postgres.contains("json_each"), "{postgres}");
     }
 
     /// `push_access_filter`'s text: no library term for an empty scope, a

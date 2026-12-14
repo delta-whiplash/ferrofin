@@ -185,6 +185,18 @@ mod tests {
     }
 
     #[test]
+    fn sql_dialect_defaults_to_sqlite_until_named() {
+        assert_eq!(Sql::new("SELECT 1").dialect(), DbDialect::Sqlite);
+        assert_eq!(Sql::default().dialect(), DbDialect::Sqlite);
+        assert_eq!(
+            Sql::new("SELECT 1")
+                .with_dialect(DbDialect::Postgres)
+                .dialect(),
+            DbDialect::Postgres
+        );
+    }
+
+    #[test]
     fn nocase_is_ascii_only_on_both_dialects() {
         assert_eq!(
             nocase("\"Name\"", DbDialect::Sqlite),
@@ -263,10 +275,21 @@ mod tests {
 ///
 /// Rendering for PostgreSQL rewrites only the placeholders; a construct whose
 /// *shape* differs takes a fragment from this module instead.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Sql {
     text: String,
     binds: Vec<Bind>,
+    dialect: DbDialect,
+}
+
+impl Default for Sql {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            binds: Vec::new(),
+            dialect: DbDialect::Sqlite,
+        }
+    }
 }
 
 /// One bound parameter: its value, and for PostgreSQL the type it takes (needed
@@ -286,7 +309,24 @@ impl Sql {
         Self {
             text: text.into(),
             binds: Vec::new(),
+            dialect: DbDialect::Sqlite,
         }
+    }
+
+    /// Names the backend this statement is spelled for, so a shared builder
+    /// pushing into it can branch dialect-specific fragments
+    /// ([`Sql::dialect`]). Unnamed statements report SQLite.
+    #[must_use]
+    pub fn with_dialect(mut self, dialect: DbDialect) -> Self {
+        self.dialect = dialect;
+        self
+    }
+
+    /// The backend this statement is spelled for: SQLite unless
+    /// [`Sql::with_dialect`] named another.
+    #[must_use]
+    pub fn dialect(&self) -> DbDialect {
+        self.dialect
     }
 
     /// Appends `fragment`.

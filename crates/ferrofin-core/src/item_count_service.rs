@@ -1227,8 +1227,9 @@ impl ItemCountService for FerrofinItemCountService {
     ) -> Result<PlayedAndTotal, ServiceError> {
         let leaves = self.countable_leaves_query(filter, parent_id).await?;
         // Both counts in one statement over one closure, as upstream's
-        // `GetPlayedAndTotalCountFromQuery` counts them.
-        let mut statement = Sql::new("");
+        // `GetPlayedAndTotalCountFromQuery` counts them. The sink names its
+        // backend so the descendant set's JSON expansion follows it.
+        let mut statement = Sql::new("").with_dialect(self.db.dialect());
         build_leaf_played_and_total_query_into(&mut statement, &leaves);
         let mut connection = self
             .db
