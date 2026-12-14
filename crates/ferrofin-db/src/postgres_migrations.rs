@@ -9,7 +9,10 @@
 //! - no `_sqlx_migrations` row and an empty schema: translate the head
 //!   SQLite database (schema + seed rows + sequence high-water marks) into
 //!   PostgreSQL and record the baseline, in one transaction;
-//! - one row at this build's head: nothing to do;
+//! - one row at this build's head: converge the helper functions (and the
+//!   recorded baseline checksum) onto this build's translation, so a
+//!   translator-only change at the same head reaches databases an older
+//!   build already baselined;
 //! - one row older than this build's head: upgrade. Each missing migration is
 //!   applied in order as the structural delta between the translation of the
 //!   chain before it and after it ([`crate::pg_upgrade`]), in one transaction
@@ -26,7 +29,7 @@
 //! design (`HA-10`, `HA-13`).
 
 use sha2::{Digest, Sha384};
-use sqlx::Connection as _;
+use sqlx::{AssertSqlSafe, Connection as _};
 
 use crate::database::schema_head;
 use crate::{Database, DbError, Result};
@@ -73,7 +76,7 @@ pub(crate) async fn run(db: &Database) -> Result<()> {
     match versions.as_slice() {
         [] => baseline(&mut conn, head).await?,
         [version] if *version == head => {
-            tracing::debug!(version, "PostgreSQL schema is at the baseline");
+            converge_functions(&mut conn, head).await?;
         }
         [version] if *version > head => {
             return Err(DbError::PostgresMigration {
@@ -102,6 +105,79 @@ pub(crate) async fn run(db: &Database) -> Result<()> {
     Ok(())
 }
 
+/// The recorded baseline checksum for `model`: SHA-384 of this build's
+/// translation of it, joined the way the baseline and the upgrade write it.
+fn baseline_checksum(model: &crate::pg_schema::Schema) -> Vec<u8> {
+    Sha384::digest(crate::pg_schema::translate(model).join(";\n").as_bytes()).to_vec()
+}
+
+/// Converges the helper functions of a database already at `head` onto this
+/// build's translation, and refreshes the recorded baseline checksum to
+/// match, in one writer-locked transaction.
+///
+/// The head match used to be a no-op, so a translator-only change at the
+/// same head (a new or corrected helper function, with no SQLite migration
+/// to bump the recorded version) never reached a database an older build
+/// had baselined, and its stale checksum described a translation the
+/// database no longer had once the functions were replaced. A checksum
+/// mismatch here is therefore refreshed, not refused: refusing it would
+/// brick exactly the databases this convergence exists to heal (the
+/// `PG-06` check after the migrations still refuses a live schema whose
+/// tables or indexes differ from this build's). Building the head model
+/// happens before the transaction, so the writer lock is not held across
+/// it, as in [`baseline`].
+async fn converge_functions(conn: &mut sqlx::PgConnection, head: i64) -> Result<()> {
+    let sqlite = Database::connect_in_memory().await?;
+    Box::pin(sqlite.run_migrations()).await?;
+    let model = crate::pg_schema::read_sqlite(sqlite.pool()).await?;
+    let checksum = baseline_checksum(&model);
+
+    let mut tx = conn.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(crate::executor::WRITER_LOCK_KEY)
+        .execute(&mut *tx)
+        .await?;
+    let recorded: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&mut *tx)
+            .await?;
+    if recorded.as_slice() != [head] {
+        return Err(DbError::PostgresMigration {
+            reason: format!(
+                "the recorded baseline changed while the helper functions were being \
+                 converged ({recorded:?}, expected [{head}]); restart the server"
+            ),
+        });
+    }
+    for statement in crate::pg_schema::translate_functions() {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *tx)
+            .await?;
+    }
+    let stored: Vec<u8> =
+        sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = $1")
+            .bind(head)
+            .fetch_one(&mut *tx)
+            .await?;
+    if stored != checksum {
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = $1 WHERE version = $2")
+            .bind(&checksum)
+            .bind(head)
+            .execute(&mut *tx)
+            .await?;
+        tracing::info!(
+            version = head,
+            "PostgreSQL baseline checksum refreshed for the current translation"
+        );
+    }
+    tx.commit().await?;
+    tracing::debug!(
+        version = head,
+        "PostgreSQL helper functions converged at the baseline"
+    );
+    Ok(())
+}
+
 /// Translates the head SQLite database into an empty PostgreSQL schema and
 /// records the baseline row, in one transaction.
 ///
@@ -119,8 +195,7 @@ async fn baseline(conn: &mut sqlx::PgConnection, head: i64) -> Result<()> {
     // which this in-memory SQLite one is not, and the compiler cannot know.
     Box::pin(sqlite.run_migrations()).await?;
     let model = crate::pg_schema::read_sqlite(sqlite.pool()).await?;
-    let translated = crate::pg_schema::translate(&model).join(";\n");
-    let checksum = Sha384::digest(translated.as_bytes()).to_vec();
+    let checksum = baseline_checksum(&model);
 
     let mut tx = conn.begin().await?;
     // The writer lock first, before any read: a concurrent cold boot queues
@@ -302,7 +377,7 @@ async fn upgrade(conn: &mut sqlx::PgConnection, from: i64, head: i64) -> Result<
     // The recorded checksum describes the translated schema the database now
     // has, like the baseline's did when it was written.
     let target = chain.model().await?;
-    let checksum = Sha384::digest(crate::pg_schema::translate(&target).join(";\n")).to_vec();
+    let checksum = baseline_checksum(&target);
     sqlx::query("UPDATE _sqlx_migrations SET checksum = $1 WHERE version = $2")
         .bind(checksum)
         .bind(head)

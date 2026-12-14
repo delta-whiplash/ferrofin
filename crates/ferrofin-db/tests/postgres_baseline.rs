@@ -312,6 +312,81 @@ async fn pg_05_an_older_baseline_is_upgraded_to_head_with_its_rows_intact() {
 }
 
 #[tokio::test]
+async fn pg_05_a_restart_at_head_converges_the_helper_functions() {
+    let Some(test) = TestSchema::new().await else {
+        return;
+    };
+    let db = test.db().await;
+    db.run_migrations().await.expect("baseline");
+    let pool = db.postgres_pool().expect("pool");
+
+    // Simulate an older build's database at the same head: one helper
+    // dropped, one with a stale body, and a stale recorded checksum.
+    test.execute("DROP FUNCTION ferrofin_upper_invariant(text)")
+        .await;
+    test.execute(
+        "CREATE OR REPLACE FUNCTION ferrofin_lower_invariant(value text) \
+         RETURNS text LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE \
+         AS 'SELECT ''stale'''",
+    )
+    .await;
+    test.execute("UPDATE _sqlx_migrations SET checksum = '\\x00'::bytea")
+        .await;
+    let missing: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_proc p \
+         JOIN pg_namespace n ON n.oid = p.pronamespace \
+         WHERE n.nspname = current_schema() \
+           AND p.proname = 'ferrofin_upper_invariant'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("upper missing");
+    assert_eq!(missing, 0);
+    let stale: String = sqlx::query_scalar("SELECT ferrofin_lower_invariant('AbC')")
+        .fetch_one(pool)
+        .await
+        .expect("stale lower");
+    assert_eq!(stale, "stale");
+
+    // A restart at head converges the functions and refreshes the checksum
+    // instead of treating the unchanged recorded version as a no-op.
+    db.run_migrations().await.expect("converge at head");
+    assert_eq!(versions(&db).await, [schema_head()]);
+    let lowered: String = sqlx::query_scalar("SELECT ferrofin_lower_invariant('AbC')")
+        .fetch_one(pool)
+        .await
+        .expect("lower restored");
+    assert_eq!(lowered, "abc");
+    let uppered: String = sqlx::query_scalar("SELECT ferrofin_upper_invariant('AbC')")
+        .fetch_one(pool)
+        .await
+        .expect("upper restored");
+    assert_eq!(uppered, "ABC");
+    let cleaned: String = sqlx::query_scalar("SELECT ferrofin_clean_value('  Hello,  World! ')")
+        .fetch_one(pool)
+        .await
+        .expect("clean restored");
+    assert_eq!(cleaned, "hello world");
+    let checksum: Vec<u8> = sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations")
+        .fetch_one(pool)
+        .await
+        .expect("checksum refreshed");
+    assert_eq!(checksum.len(), 48, "a SHA-384 baseline checksum");
+    assert_ne!(checksum, vec![0u8], "the stale checksum was kept");
+
+    // And a further restart is still a no-op that keeps them working.
+    db.run_migrations().await.expect("second restart");
+    let lowered: String = sqlx::query_scalar("SELECT ferrofin_lower_invariant('AbC')")
+        .fetch_one(pool)
+        .await
+        .expect("lower still works");
+    assert_eq!(lowered, "abc");
+
+    db.close().await;
+    test.drop().await;
+}
+
+#[tokio::test]
 async fn pg_05_a_newer_baseline_is_refused() {
     let Some(test) = TestSchema::new().await else {
         return;
