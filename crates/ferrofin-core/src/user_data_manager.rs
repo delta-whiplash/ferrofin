@@ -31,9 +31,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
+use ferrofin_db::dialect::{Sql, json_array_values};
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::playback::UserDataEntity;
-use ferrofin_db::store::{guid_to_db, opt_datetime_to_db};
+use ferrofin_db::executor::{DbExec, DbRow, ExecError};
+use ferrofin_db::store::{guid_to_db, opt_datetime_from_db, opt_datetime_to_db};
+use ferrofin_db::transfer::Value as DbValue;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::{UpdateUserItemDataDto, UserItemDataDto};
 use ferrofin_model::entities::UserDataSaveReason;
@@ -81,6 +84,18 @@ const WITH_VERSIONS_SQL: &str = r#"SELECT b."Id" FROM "BaseItems" b
       AND (b."PrimaryVersionId" IS NOT NULL
            OR EXISTS (SELECT 1 FROM "BaseItems" x
                       WHERE x."PrimaryVersionId" = b."Id" AND x."Id" <> b."Id"))"#;
+
+/// [`WITH_VERSIONS_SQL`] on `dialect`: PostgreSQL expands the JSON array with
+/// `jsonb_array_elements_text` instead of `json_each`.
+fn with_versions_sql(dialect: ferrofin_db::backend::DbDialect) -> String {
+    match dialect {
+        ferrofin_db::backend::DbDialect::Sqlite => WITH_VERSIONS_SQL.to_owned(),
+        ferrofin_db::backend::DbDialect::Postgres => WITH_VERSIONS_SQL.replace(
+            "SELECT value FROM json_each(?1)",
+            "SELECT value::text FROM jsonb_array_elements_text(?1::jsonb)",
+        ),
+    }
+}
 
 /// How long saves are gathered before each user's sessions hear one
 /// `UserDataChanged` (`UserDataChangeNotifier.UpdateDuration`). The window
@@ -452,7 +467,7 @@ impl FerrofinUserDataManager {
         item_id: Uuid,
         user_id: Uuid,
     ) -> Result<(Vec<UserDataEntity>, Vec<String>), ServiceError> {
-        let mut conn = self.db.pool().acquire().await.map_err(db_err)?;
+        let mut conn = self.db.acquire().await.map_err(exec_err)?;
         Self::rows_and_keys_on(&mut conn, item_id, user_id).await
     }
 
@@ -478,21 +493,23 @@ impl FerrofinUserDataManager {
     /// [`Self::mutate_row`] exists to prevent. A failed save the caller can
     /// retry beats a save that half-succeeded silently.
     async fn rows_and_keys_on(
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut dyn DbExec,
         item_id: Uuid,
         user_id: Uuid,
     ) -> Result<(Vec<UserDataEntity>, Vec<String>), ServiceError> {
         let keys = crate::user_data_key_repository::load_keys(conn, item_id)
             .await?
             .unwrap_or_else(|| vec![item_id.to_string()]);
-        let rows = sqlx::query_as::<_, UserDataEntity>(
-            r#"SELECT * FROM "UserData" WHERE "ItemId" = ?1 AND "UserId" = ?2"#,
-        )
-        .bind(guid_to_db(item_id))
-        .bind(guid_to_db(user_id))
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(db_err)?;
+        let mut sql = Sql::new(r#"SELECT * FROM "UserData" WHERE "ItemId" = ?1 AND "UserId" = ?2"#);
+        sql.bind(DbValue::Text(guid_to_db(item_id)));
+        sql.bind(DbValue::Text(guid_to_db(user_id)));
+        let rows = conn
+            .fetch_all(&sql)
+            .await
+            .map_err(exec_err)?
+            .iter()
+            .map(user_data_from_row)
+            .collect();
         Ok((rows, keys))
     }
 
@@ -545,14 +562,27 @@ impl FerrofinUserDataManager {
         &self,
         item_id: Uuid,
     ) -> Result<Option<PlayStateItem>, ServiceError> {
-        let row: Option<PlayStateRow> = sqlx::query_as(
+        let mut conn = self.db.acquire().await.map_err(exec_err)?;
+        let mut sql = Sql::new(
             r#"SELECT "RunTimeTicks", "Type", "MediaType", "ExtraType" FROM "BaseItems"
                WHERE "Id" = ?1 LIMIT 1"#,
-        )
-        .bind(guid_to_db(item_id))
-        .fetch_optional(self.db.pool())
-        .await
-        .map_err(db_err)?;
+        );
+        sql.bind(DbValue::Text(guid_to_db(item_id)));
+        let row: Option<PlayStateRow> = conn
+            .fetch_all(&sql)
+            .await
+            .map_err(exec_err)?
+            .into_iter()
+            .next()
+            .map(|row| {
+                (
+                    row.integer("RunTimeTicks"),
+                    row.text("Type").unwrap_or_default().to_owned(),
+                    row.text("MediaType").map(str::to_owned),
+                    row.integer("ExtraType")
+                        .and_then(|value| i32::try_from(value).ok()),
+                )
+            });
 
         Ok(row.map(|(ticks, type_name, media_type, extra_type)| {
             // Unknown stored types default to Folder (a conservative choice that
@@ -600,17 +630,12 @@ impl FerrofinUserDataManager {
         user_id: Uuid,
         mutate: impl FnOnce(&mut UserDataEntity) -> T + Send,
     ) -> Result<(UserDataEntity, T), ServiceError> {
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
-        let (rows, keys) = Self::rows_and_keys_on(&mut tx, item_id, user_id).await?;
+        let mut tx = Box::new(self.db.begin_write().await.map_err(exec_err)?);
+        let (rows, keys) = Self::rows_and_keys_on(&mut *tx, item_id, user_id).await?;
         let mut row = Self::row_or_unwritten(rows, &keys, item_id, user_id);
         let answer = mutate(&mut row);
-        Self::write_row(&mut tx, &row, &keys).await?;
-        tx.commit().await.map_err(db_err)?;
+        Self::write_row(&mut *tx, &row, &keys).await?;
+        tx.commit().await.map_err(exec_err)?;
         Ok((row, answer))
     }
 
@@ -627,19 +652,14 @@ impl FerrofinUserDataManager {
         user_id: Uuid,
         mutate: impl Fn(&mut UserDataEntity) + Send,
     ) -> Result<(), ServiceError> {
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = Box::new(self.db.begin_write().await.map_err(exec_err)?);
         let ids: Vec<String> = item_ids.iter().copied().map(guid_to_db).collect();
         let mut keys: HashMap<String, Vec<String>> =
-            crate::user_data_key_repository::load_keys_for_items(&mut tx, &ids)
+            crate::user_data_key_repository::load_keys_for_items(&mut *tx, &ids)
                 .await?
                 .into_iter()
                 .collect();
-        let mut rows = Self::user_data_rows_on(&mut tx, item_ids, user_id).await?;
+        let mut rows = Self::user_data_rows_on(&mut *tx, item_ids, user_id).await?;
         for (&item_id, id) in item_ids.iter().zip(&ids) {
             // An item with no `BaseItems` row keys by its id alone, as in
             // `rows_and_keys_on`.
@@ -647,16 +667,16 @@ impl FerrofinUserDataManager {
             let stored = rows.remove(&item_id).unwrap_or_default();
             let mut row = Self::row_or_unwritten(stored, &keys, item_id, user_id);
             mutate(&mut row);
-            Self::write_row(&mut tx, &row, &keys).await?;
+            Self::write_row(&mut *tx, &row, &keys).await?;
         }
-        tx.commit().await.map_err(db_err)?;
+        tx.commit().await.map_err(exec_err)?;
         Ok(())
     }
 
     /// `SaveUserData`'s writes: `row` under each of `keys`, then the rows
     /// under keys the item no longer reports brought to it.
     async fn write_row(
-        tx: &mut sqlx::SqliteConnection,
+        tx: &mut dyn DbExec,
         row: &UserDataEntity,
         keys: &[String],
     ) -> Result<(), ServiceError> {
@@ -675,34 +695,33 @@ impl FerrofinUserDataManager {
     /// reads. `RetentionDate` stays untouched: upstream's `ExecuteUpdate` sets
     /// these nine columns alone.
     async fn update_retired(
-        tx: &mut sqlx::SqliteConnection,
+        tx: &mut dyn DbExec,
         row: &UserDataEntity,
         keys: &[String],
     ) -> Result<(), ServiceError> {
         let keys = serde_json::to_string(keys).map_err(|e| ServiceError::backend(e.to_string()))?;
-        sqlx::query(
+        let mut sql = Sql::new(format!(
             r#"UPDATE "UserData" SET
                  "AudioStreamIndex" = ?4, "IsFavorite" = ?5, "LastPlayedDate" = ?6,
                  "Likes" = ?7, "PlayCount" = ?8, "PlaybackPositionTicks" = ?9,
                  "Played" = ?10, "Rating" = ?11, "SubtitleStreamIndex" = ?12
                WHERE "ItemId" = ?1 AND "UserId" = ?2
-                 AND "CustomDataKey" NOT IN (SELECT value FROM json_each(?3))"#,
-        )
-        .bind(&row.item_id)
-        .bind(&row.user_id)
-        .bind(keys)
-        .bind(row.audio_stream_index)
-        .bind(row.is_favorite)
-        .bind(opt_datetime_to_db(row.last_played_date))
-        .bind(row.rating.map(|rating| rating >= MIN_LIKE_VALUE))
-        .bind(row.play_count)
-        .bind(row.playback_position_ticks)
-        .bind(row.played)
-        .bind(row.rating)
-        .bind(row.subtitle_stream_index)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+                 AND "CustomDataKey" NOT IN ({})"#,
+            json_array_values("?3", tx.dialect(), "text")
+        ));
+        sql.bind(DbValue::Text(row.item_id.clone()));
+        sql.bind(DbValue::Text(row.user_id.clone()));
+        sql.bind(DbValue::Text(keys));
+        bind_opt_i32(&mut sql, row.audio_stream_index);
+        bind_bool(&mut sql, row.is_favorite);
+        bind_opt_text(&mut sql, opt_datetime_to_db(row.last_played_date));
+        bind_opt_bool(&mut sql, row.rating.map(|rating| rating >= MIN_LIKE_VALUE));
+        sql.bind(DbValue::Integer(i64::from(row.play_count)));
+        sql.bind(DbValue::Integer(row.playback_position_ticks));
+        bind_bool(&mut sql, row.played);
+        bind_opt_real(&mut sql, row.rating);
+        bind_opt_i32(&mut sql, row.subtitle_stream_index);
+        tx.execute(&sql).await.map_err(exec_err)?;
         Ok(())
     }
 
@@ -718,11 +737,11 @@ impl FerrofinUserDataManager {
     /// maps the data to a fresh `UserData`, which has none, and attaches it as
     /// `Modified` (`UserDataManager.SaveUserData`, `Map`).
     async fn upsert_one(
-        tx: &mut sqlx::SqliteConnection,
+        tx: &mut dyn DbExec,
         row: &UserDataEntity,
         custom_data_key: &str,
     ) -> Result<(), ServiceError> {
-        sqlx::query(
+        let mut sql = Sql::new(
             r#"INSERT INTO "UserData"
                 ("ItemId", "UserId", "CustomDataKey", "AudioStreamIndex",
                  "IsFavorite", "LastPlayedDate", "Likes", "PlayCount",
@@ -739,22 +758,20 @@ impl FerrofinUserDataManager {
                  "Rating" = excluded."Rating",
                  "SubtitleStreamIndex" = excluded."SubtitleStreamIndex",
                  "RetentionDate" = NULL"#,
-        )
-        .bind(&row.item_id)
-        .bind(&row.user_id)
-        .bind(custom_data_key)
-        .bind(row.audio_stream_index)
-        .bind(row.is_favorite)
-        .bind(opt_datetime_to_db(row.last_played_date))
-        .bind(row.rating.map(|rating| rating >= MIN_LIKE_VALUE))
-        .bind(row.play_count)
-        .bind(row.playback_position_ticks)
-        .bind(row.played)
-        .bind(row.rating)
-        .bind(row.subtitle_stream_index)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        );
+        sql.bind(DbValue::Text(row.item_id.clone()));
+        sql.bind(DbValue::Text(row.user_id.clone()));
+        sql.bind(DbValue::Text(custom_data_key.to_owned()));
+        bind_opt_i32(&mut sql, row.audio_stream_index);
+        bind_bool(&mut sql, row.is_favorite);
+        bind_opt_text(&mut sql, opt_datetime_to_db(row.last_played_date));
+        bind_opt_bool(&mut sql, row.rating.map(|rating| rating >= MIN_LIKE_VALUE));
+        sql.bind(DbValue::Integer(i64::from(row.play_count)));
+        sql.bind(DbValue::Integer(row.playback_position_ticks));
+        bind_bool(&mut sql, row.played);
+        bind_opt_real(&mut sql, row.rating);
+        bind_opt_i32(&mut sql, row.subtitle_stream_index);
+        tx.execute(&sql).await.map_err(exec_err)?;
         Ok(())
     }
 
@@ -870,18 +887,18 @@ impl FerrofinUserDataManager {
     }
 
     /// The cheap guard of [`Self::propagate_played_state`] for many items in
-    /// one read ([`WITH_VERSIONS_SQL`]): those of `item_ids` that are a
+    /// one read ([`with_versions_sql`]): those of `item_ids` that are a
     /// version, or that some row names as its primary.
     async fn with_versions(&self, item_ids: &[Uuid]) -> Result<HashSet<Uuid>, ServiceError> {
         let ids: Vec<String> = item_ids.iter().copied().map(guid_to_db).collect();
         let ids = serde_json::to_string(&ids).map_err(|e| ServiceError::backend(e.to_string()))?;
-        let found: Vec<String> = sqlx::query_scalar(WITH_VERSIONS_SQL)
-            .bind(ids)
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)?;
+        let mut conn = self.db.acquire().await.map_err(exec_err)?;
+        let mut sql = Sql::new(with_versions_sql(conn.dialect()));
+        sql.bind(DbValue::Text(ids));
+        let found = conn.fetch_all(&sql).await.map_err(exec_err)?;
         Ok(found
             .iter()
+            .filter_map(|row| row.text("Id"))
             .filter_map(|id| Uuid::parse_str(id).ok())
             .collect())
     }
@@ -1066,19 +1083,18 @@ impl FerrofinUserDataManager {
     /// then agrees with it. Favourite and rating are kept, and a row with no
     /// play state is not written.
     async fn clear_own_play_state(&self, user_id: Uuid, item_id: Uuid) -> Result<(), ServiceError> {
-        sqlx::query(
+        let mut conn = self.db.acquire_writer().await.map_err(exec_err)?;
+        let mut sql = Sql::new(
             r#"UPDATE "UserData"
                SET "Played" = 0, "PlayCount" = 0, "PlaybackPositionTicks" = 0,
                    "LastPlayedDate" = NULL
                WHERE "ItemId" = ?1 AND "UserId" = ?2
-                 AND ("Played" = 1 OR "PlayCount" <> 0 OR "PlaybackPositionTicks" <> 0
+                 AND ("Played" <> 0 OR "PlayCount" <> 0 OR "PlaybackPositionTicks" <> 0
                       OR "LastPlayedDate" IS NOT NULL)"#,
-        )
-        .bind(guid_to_db(item_id))
-        .bind(guid_to_db(user_id))
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
+        );
+        sql.bind(DbValue::Text(guid_to_db(item_id)));
+        sql.bind(DbValue::Text(guid_to_db(user_id)));
+        conn.execute(&sql).await.map_err(exec_err)?;
         Ok(())
     }
 
@@ -1165,14 +1181,22 @@ impl FerrofinUserDataManager {
         if !takes_version_resume(item) {
             return Ok(());
         }
-        let has_versions: bool = sqlx::query_scalar(
+        let mut conn = self.db.acquire().await.map_err(exec_err)?;
+        let mut sql = Sql::new(
             r#"SELECT EXISTS (SELECT 1 FROM "BaseItems" x
-                              WHERE x."PrimaryVersionId" = ?1 AND x."Id" <> ?1)"#,
-        )
-        .bind(guid_to_db(item_id))
-        .fetch_one(self.db.pool())
-        .await
-        .map_err(db_err)?;
+                              WHERE x."PrimaryVersionId" = ?1 AND x."Id" <> ?1) AS "HasVersions""#,
+        );
+        sql.bind(DbValue::Text(guid_to_db(item_id)));
+        let has_versions = conn
+            .fetch_all(&sql)
+            .await
+            .map_err(exec_err)?
+            .first()
+            .and_then(|row| row.integer("HasVersions"))
+            .is_some_and(|value| value != 0);
+        // Release the reader before the version-group reads below acquire
+        // their own (an in-memory pool may hold exactly one connection).
+        drop(conn);
         if !has_versions {
             return Ok(());
         }
@@ -1412,6 +1436,90 @@ impl FerrofinUserDataManager {
         self.propagate_played_state(user_id, item_id, false, true)
             .await?;
         Ok(to_dto(row, item_id))
+    }
+}
+
+/// Maps a neutral execution error onto the trait error, as [`db_err`] did for
+/// the `sqlx` errors these paths raised before the port.
+fn exec_err(error: ExecError) -> ServiceError {
+    db_err(sqlx::Error::from(error))
+}
+
+/// One `UserData` row from a neutral row: booleans read back as `<> 0`, the
+/// datetime text through the shared parser.
+fn user_data_from_row(row: &DbRow) -> UserDataEntity {
+    UserDataEntity {
+        item_id: row.text("ItemId").unwrap_or_default().to_owned(),
+        user_id: row.text("UserId").unwrap_or_default().to_owned(),
+        custom_data_key: row.text("CustomDataKey").unwrap_or_default().to_owned(),
+        audio_stream_index: row
+            .integer("AudioStreamIndex")
+            .and_then(|value| i32::try_from(value).ok()),
+        is_favorite: row.integer("IsFavorite").is_some_and(|value| value != 0),
+        last_played_date: opt_datetime_from_db(row.text("LastPlayedDate")),
+        likes: row.integer("Likes").map(|value| value != 0),
+        play_count: i32::try_from(row.integer("PlayCount").unwrap_or_default()).unwrap_or_default(),
+        playback_position_ticks: row.integer("PlaybackPositionTicks").unwrap_or_default(),
+        played: row.integer("Played").is_some_and(|value| value != 0),
+        rating: match row.get("Rating") {
+            Some(DbValue::Real(value)) => Some(*value),
+            _ => None,
+        },
+        retention_date: opt_datetime_from_db(row.text("RetentionDate")),
+        subtitle_stream_index: row
+            .integer("SubtitleStreamIndex")
+            .and_then(|value| i32::try_from(value).ok()),
+    }
+}
+
+/// Binds an optional integer column (a typed NULL on PostgreSQL).
+fn bind_opt_i32(sql: &mut Sql, value: Option<i32>) {
+    match value {
+        Some(value) => {
+            sql.bind(DbValue::Integer(i64::from(value)));
+        }
+        None => {
+            sql.bind_typed(DbValue::Null, "bigint");
+        }
+    }
+}
+
+/// Binds a boolean column as `0`/`1`, as both backends store it.
+fn bind_bool(sql: &mut Sql, value: bool) {
+    sql.bind(DbValue::Integer(i64::from(value)));
+}
+
+/// Binds an optional boolean column (a typed NULL on PostgreSQL).
+fn bind_opt_bool(sql: &mut Sql, value: Option<bool>) {
+    match value {
+        Some(value) => bind_bool(sql, value),
+        None => {
+            sql.bind_typed(DbValue::Null, "bigint");
+        }
+    }
+}
+
+/// Binds an optional real column (a typed NULL on PostgreSQL).
+fn bind_opt_real(sql: &mut Sql, value: Option<f64>) {
+    match value {
+        Some(value) => {
+            sql.bind(DbValue::Real(value));
+        }
+        None => {
+            sql.bind_typed(DbValue::Null, "double precision");
+        }
+    }
+}
+
+/// Binds an optional text column (a typed NULL on PostgreSQL).
+fn bind_opt_text(sql: &mut Sql, value: Option<String>) {
+    match value {
+        Some(value) => {
+            sql.bind(DbValue::Text(value));
+        }
+        None => {
+            sql.bind_typed(DbValue::Null, "text");
+        }
     }
 }
 
@@ -2107,16 +2215,15 @@ impl UserDataManager for FerrofinUserDataManager {
         user_id: Uuid,
         item_id: Uuid,
     ) -> Result<(), ServiceError> {
-        sqlx::query(
+        let mut conn = self.db.acquire_writer().await.map_err(exec_err)?;
+        let mut sql = Sql::new(
             r#"UPDATE "UserData"
                SET "AudioStreamIndex" = NULL, "SubtitleStreamIndex" = NULL
                WHERE "ItemId" = ?1 AND "UserId" = ?2"#,
-        )
-        .bind(guid_to_db(item_id))
-        .bind(guid_to_db(user_id))
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
+        );
+        sql.bind(DbValue::Text(guid_to_db(item_id)));
+        sql.bind(DbValue::Text(guid_to_db(user_id)));
+        conn.execute(&sql).await.map_err(exec_err)?;
         Ok(())
     }
 
@@ -2285,21 +2392,27 @@ impl FerrofinUserDataManager {
         if ids.is_empty() {
             return Ok(out);
         }
+        let mut conn = self.db.acquire().await.map_err(exec_err)?;
         for chunk in ferrofin_db::padded_in_chunks(ids) {
             let placeholders = ferrofin_db::numbered_placeholders(1..=chunk.len());
-            let sql = format!(
+            let text = format!(
                 r#"SELECT "ItemId", "ProviderId", "ProviderValue" FROM "BaseItemProviders"
                    WHERE "ItemId" IN ({placeholders})"#,
             );
-            let mut query = sqlx::query_as::<_, (String, String, String)>(sqlx::AssertSqlSafe(sql));
+            let mut sql = Sql::new(text);
             for id in chunk {
-                query = query.bind(guid_to_db(*id));
+                sql.bind(DbValue::Text(guid_to_db(*id)));
             }
-            for (item_id, provider, value) in
-                query.fetch_all(self.db.pool()).await.map_err(db_err)?
-            {
-                if let Ok(id) = Uuid::parse_str(&item_id) {
-                    out.entry(id).or_default().push((provider, value));
+            for row in conn.fetch_all(&sql).await.map_err(exec_err)? {
+                if let (Some(item_id), Some(provider), Some(value)) = (
+                    row.text("ItemId"),
+                    row.text("ProviderId"),
+                    row.text("ProviderValue"),
+                ) && let Ok(id) = Uuid::parse_str(item_id)
+                {
+                    out.entry(id)
+                        .or_default()
+                        .push((provider.to_owned(), value.to_owned()));
                 }
             }
         }
@@ -2312,7 +2425,7 @@ impl FerrofinUserDataManager {
         item_ids: &[Uuid],
         user_id: Uuid,
     ) -> Result<HashMap<Uuid, Vec<UserDataEntity>>, ServiceError> {
-        let mut conn = self.db.pool().acquire().await.map_err(db_err)?;
+        let mut conn = self.db.acquire().await.map_err(exec_err)?;
         Self::user_data_rows_on(&mut conn, item_ids, user_id).await
     }
 
@@ -2320,22 +2433,23 @@ impl FerrofinUserDataManager {
     /// transaction of [`Self::mutate_rows`], which reads a chunk of
     /// [`PADDED_LIST_MAX`](ferrofin_db::PADDED_LIST_MAX) in one statement.
     async fn user_data_rows_on(
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut dyn DbExec,
         item_ids: &[Uuid],
         user_id: Uuid,
     ) -> Result<HashMap<Uuid, Vec<UserDataEntity>>, ServiceError> {
         let mut map: HashMap<Uuid, Vec<UserDataEntity>> = HashMap::with_capacity(item_ids.len());
         for chunk in ferrofin_db::padded_in_chunks(item_ids) {
             let placeholders = ferrofin_db::numbered_placeholders(2..=chunk.len() + 1);
-            let sql = format!(
+            let text = format!(
                 r#"SELECT * FROM "UserData" WHERE "UserId" = ?1 AND "ItemId" IN ({placeholders})"#
             );
-            let mut query = sqlx::query_as::<_, UserDataEntity>(sqlx::AssertSqlSafe(sql))
-                .bind(guid_to_db(user_id));
+            let mut sql = Sql::new(text);
+            sql.bind(DbValue::Text(guid_to_db(user_id)));
             for id in chunk {
-                query = query.bind(guid_to_db(*id));
+                sql.bind(DbValue::Text(guid_to_db(*id)));
             }
-            let rows = query.fetch_all(&mut *conn).await.map_err(db_err)?;
+            let fetched = conn.fetch_all(&sql).await.map_err(exec_err)?;
+            let rows = fetched.iter().map(user_data_from_row);
             for row in rows {
                 if let Ok(id) = Uuid::parse_str(&row.item_id) {
                     map.entry(id).or_default().push(row);
@@ -2367,7 +2481,7 @@ impl FerrofinUserDataManager {
         &self,
         ids: &[String],
     ) -> Result<HashMap<String, Vec<String>>, ServiceError> {
-        let mut connection = self.db.pool().acquire().await.map_err(db_err)?;
+        let mut connection = self.db.acquire().await.map_err(exec_err)?;
         Ok(
             crate::user_data_key_repository::load_keys_for_items(&mut connection, ids)
                 .await?
@@ -2404,17 +2518,16 @@ pub(crate) async fn remember_streams(
     audio: Option<i32>,
     subtitle: Option<i32>,
 ) {
-    sqlx::query(
+    let mut conn = db.acquire_writer().await.expect("remember streams");
+    let mut sql = Sql::new(
         r#"UPDATE "UserData" SET "AudioStreamIndex" = ?3, "SubtitleStreamIndex" = ?4
            WHERE "UserId" = ?1 AND "ItemId" = ?2"#,
-    )
-    .bind(guid_to_db(user))
-    .bind(guid_to_db(item))
-    .bind(audio)
-    .bind(subtitle)
-    .execute(db.writer())
-    .await
-    .expect("remember streams");
+    );
+    sql.bind(DbValue::Text(guid_to_db(user)));
+    sql.bind(DbValue::Text(guid_to_db(item)));
+    bind_opt_i32(&mut sql, audio);
+    bind_opt_i32(&mut sql, subtitle);
+    conn.execute(&sql).await.expect("remember streams");
 }
 
 /// Test-only: stores a `UserData` row for `user` on `item` under `key`, as an
@@ -2429,30 +2542,33 @@ pub(crate) async fn seed_keyed_user_data(
     played: bool,
     last_played: Option<chrono::DateTime<chrono::Utc>>,
 ) {
-    sqlx::query(
+    let mut conn = db.acquire_writer().await.expect("insert keyed user data");
+    let mut sql = Sql::new(
         r#"INSERT INTO "UserData"
            ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "LastPlayedDate",
             "PlayCount", "PlaybackPositionTicks", "Played")
            VALUES (?1, ?2, ?3, 0, ?4, ?5, 0, ?5)"#,
-    )
-    .bind(guid_to_db(item))
-    .bind(guid_to_db(user))
-    .bind(key)
-    .bind(opt_datetime_to_db(last_played))
-    .bind(i64::from(played))
-    .execute(db.writer())
-    .await
-    .expect("insert keyed user data");
+    );
+    sql.bind(DbValue::Text(guid_to_db(item)));
+    sql.bind(DbValue::Text(guid_to_db(user)));
+    sql.bind(DbValue::Text(key.to_owned()));
+    bind_opt_text(&mut sql, opt_datetime_to_db(last_played));
+    sql.bind(DbValue::Integer(i64::from(played)));
+    conn.execute(&sql).await.expect("insert keyed user data");
 }
 
 /// Test-only: how many `UserData` rows item `item` holds.
 #[cfg(test)]
 pub(crate) async fn user_data_row_count(db: &Database, item: Uuid) -> i64 {
-    sqlx::query_scalar(r#"SELECT COUNT(*) FROM "UserData" WHERE "ItemId" = ?1"#)
-        .bind(guid_to_db(item))
-        .fetch_one(db.pool())
+    let mut conn = db.acquire().await.expect("count user data");
+    let mut sql = Sql::new(r#"SELECT COUNT(*) AS "N" FROM "UserData" WHERE "ItemId" = ?1"#);
+    sql.bind(DbValue::Text(guid_to_db(item)));
+    conn.fetch_all(&sql)
         .await
         .expect("count user data")
+        .first()
+        .and_then(|row| row.integer("N"))
+        .unwrap_or_default()
 }
 
 /// Test-only: grants `user` the given permission rows and, when `folders` is
@@ -2466,16 +2582,15 @@ pub(crate) async fn seed_content_permissions(
     permissions: &[ferrofin_db::enums::PermissionKind],
     folders: &[Uuid],
 ) {
+    let mut conn = db.acquire_writer().await.expect("seed permission");
     for kind in permissions {
-        sqlx::query(
+        let mut sql = Sql::new(
             r#"INSERT INTO "Permissions" ("Kind", "Value", "UserId", "RowVersion")
                VALUES (?1, 1, ?2, 0)"#,
-        )
-        .bind(i32::from(*kind))
-        .bind(guid_to_db(user))
-        .execute(db.writer())
-        .await
-        .expect("seed permission");
+        );
+        sql.bind(DbValue::Integer(i64::from(i32::from(*kind))));
+        sql.bind(DbValue::Text(guid_to_db(user)));
+        conn.execute(&sql).await.expect("seed permission");
     }
     if !folders.is_empty() {
         let value = folders
@@ -2483,18 +2598,16 @@ pub(crate) async fn seed_content_permissions(
             .map(|f| f.simple().to_string())
             .collect::<Vec<_>>()
             .join(",");
-        sqlx::query(
+        let mut sql = Sql::new(
             r#"INSERT INTO "Preferences" ("Kind", "Value", "UserId", "RowVersion")
                VALUES (?1, ?2, ?3, 0)"#,
-        )
-        .bind(i32::from(
+        );
+        sql.bind(DbValue::Integer(i64::from(i32::from(
             ferrofin_db::enums::PreferenceKind::EnableContentDeletionFromFolders,
-        ))
-        .bind(value)
-        .bind(guid_to_db(user))
-        .execute(db.writer())
-        .await
-        .expect("seed deletion folders");
+        ))));
+        sql.bind(DbValue::Text(value));
+        sql.bind(DbValue::Text(guid_to_db(user)));
+        conn.execute(&sql).await.expect("seed deletion folders");
     }
 }
 
