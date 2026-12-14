@@ -5038,3 +5038,251 @@ async fn transcode_jobs_fence_and_handoff_on_both_backends() {
     exercise(&test.db).await;
     test.cleanup().await;
 }
+
+/// A configuration manager answering the factory default, for the play-state
+/// thresholds `save_play_state` reads.
+struct UserDataFixedConfig;
+
+#[async_trait::async_trait]
+impl ferrofin_traits::configuration::ServerConfigurationManager for UserDataFixedConfig {
+    fn application_paths(
+        &self,
+    ) -> std::sync::Arc<dyn ferrofin_traits::system::ServerApplicationPaths> {
+        unreachable!("not used in this test")
+    }
+
+    async fn configuration(
+        &self,
+    ) -> Result<
+        std::sync::Arc<ferrofin_model::configuration::ServerConfiguration>,
+        ferrofin_traits::error::ServiceError,
+    > {
+        Ok(std::sync::Arc::new(
+            crate::configuration_manager::default_server_configuration(),
+        ))
+    }
+
+    async fn update_configuration(
+        &self,
+        _configuration: &ferrofin_model::configuration::ServerConfiguration,
+    ) -> Result<(), ferrofin_traits::error::ServiceError> {
+        Ok(())
+    }
+
+    async fn get_branding(
+        &self,
+    ) -> Result<ferrofin_model::branding::BrandingOptions, ferrofin_traits::error::ServiceError>
+    {
+        Ok(ferrofin_model::branding::BrandingOptions::default())
+    }
+
+    async fn update_branding(
+        &self,
+        _branding: &ferrofin_model::branding::BrandingOptions,
+    ) -> Result<(), ferrofin_traits::error::ServiceError> {
+        Ok(())
+    }
+}
+
+/// The user-data lifecycle through the manager on either backend: a save
+/// (with a retired-key row brought along), likes, a playback start, a
+/// progress report, played/unplayed marks reaching the version, a
+/// completion report, and the stream-selection reset.
+#[allow(clippy::too_many_lines)] // one linear scenario over the manager
+async fn exercise_user_data(db: &Database) -> (bool, Option<f64>, bool, bool, i32, i64, bool) {
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_model::data::BaseItemKind;
+    use ferrofin_model::dto::UpdateUserItemDataDto;
+    use ferrofin_traits::library::UserDataManager as _;
+
+    use crate::item_type_lookup::stored_type_name;
+    use crate::user_data_manager::{FerrofinUserDataManager, remember_streams};
+
+    let user = uuid::Uuid::from_u128(0xD000);
+    let item = uuid::Uuid::from_u128(0xD001);
+    let version = uuid::Uuid::from_u128(0xD002);
+    // 10 000 seconds, so the half-way report is a resume point, not a finish.
+    let runtime: i64 = 10_000 * 10_000_000;
+
+    let mut connection = db.acquire_writer().await.expect("writer");
+    let mut clear = Sql::new(r#"DELETE FROM "UserData" WHERE "UserId" = ?"#);
+    clear.bind(Value::Text(guid_to_db(user)));
+    connection.execute(&clear).await.expect("clear user data");
+    for id in [item, version] {
+        let mut clear = Sql::new(r#"DELETE FROM "BaseItems" WHERE "Id" = ?"#);
+        clear.bind(Value::Text(guid_to_db(id)));
+        connection.execute(&clear).await.expect("clear item");
+    }
+    seed_user(&mut connection, user).await;
+    for (id, primary) in [(item, None), (version, Some(item))] {
+        let mut insert = Sql::new(
+            r#"INSERT INTO "BaseItems"
+               ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+                "IsSeries", "IsVirtualItem", "Type", "RunTimeTicks", "PrimaryVersionId")
+               VALUES (?, 0, 0, 0, 0, 0, 0, 0, ?, ?, ?)"#,
+        );
+        insert
+            .bind(Value::Text(guid_to_db(id)))
+            .bind(Value::Text(
+                stored_type_name(BaseItemKind::Movie)
+                    .unwrap_or_default()
+                    .to_owned(),
+            ))
+            .bind(Value::Integer(runtime));
+        match primary {
+            Some(primary) => insert.bind(Value::Text(guid_to_db(primary))),
+            None => insert.bind_typed(Value::Null, "text"),
+        };
+        connection.execute(&insert).await.expect("item");
+    }
+    drop(connection);
+
+    let manager =
+        FerrofinUserDataManager::new(db.clone(), std::sync::Arc::new(UserDataFixedConfig));
+    // A stale row under a retired key: a save must bring it along, not leave
+    // the value Jellyfin would read behind.
+    crate::user_data_manager::seed_keyed_user_data(db, user, item, "retired-key", false, None)
+        .await;
+
+    manager
+        .save_user_data(
+            user,
+            item,
+            &UpdateUserItemDataDto {
+                is_favorite: Some(true),
+                rating: Some(8.0),
+                ..UpdateUserItemDataDto::default()
+            },
+        )
+        .await
+        .expect("save");
+
+    let mut conn = db.acquire().await.expect("acquire");
+    let mut retired = Sql::new(
+        r#"SELECT "IsFavorite" FROM "UserData"
+           WHERE "ItemId" = ? AND "CustomDataKey" = 'retired-key'"#,
+    );
+    retired.bind(Value::Text(guid_to_db(item)));
+    let retired_favorite = conn
+        .fetch_all(&retired)
+        .await
+        .expect("retired row")
+        .first()
+        .and_then(|row| row.integer("IsFavorite"))
+        .is_some_and(|value| value != 0);
+    drop(conn);
+
+    let dto = manager
+        .get_user_data_dto(item, user)
+        .await
+        .expect("dto")
+        .expect("dto present");
+    assert!(dto.is_favorite, "the favorite was saved");
+    assert_eq!(dto.rating, Some(8.0));
+
+    let liked = manager
+        .set_likes(user, item, Some(true))
+        .await
+        .expect("likes");
+    assert_eq!(liked.rating, Some(10.0), "a like rates 10");
+
+    manager
+        .record_playback_start(user, item)
+        .await
+        .expect("start");
+    let progressed = manager
+        .update_play_state(user, item, Some(runtime / 2))
+        .await
+        .expect("progress");
+    assert!(!progressed, "half-way is no completion");
+    let dto = manager
+        .get_user_data_dto(item, user)
+        .await
+        .expect("dto")
+        .expect("dto present");
+    assert_eq!(dto.playback_position_ticks, runtime / 2, "resume kept");
+    assert_eq!(dto.play_count, 1, "the start counted once");
+
+    let marked = manager.mark_played(user, item, None).await.expect("mark");
+    assert!(marked.played);
+    let version_dto = manager
+        .get_user_data_dto(version, user)
+        .await
+        .expect("version dto")
+        .expect("version dto present");
+    assert!(version_dto.played, "the played mark reached the version");
+
+    let unmarked = manager.mark_unplayed(user, item).await.expect("unmark");
+    assert!(!unmarked.played);
+    assert_eq!(unmarked.play_count, 0);
+
+    remember_streams(db, user, item, Some(3), Some(4)).await;
+    assert_eq!(
+        manager
+            .get_stream_default_data(item, user)
+            .await
+            .expect("streams"),
+        (Some(3), Some(4))
+    );
+    manager
+        .reset_playback_stream_selections(user, item)
+        .await
+        .expect("reset selections");
+    assert_eq!(
+        manager
+            .get_stream_default_data(item, user)
+            .await
+            .expect("streams"),
+        (None, None)
+    );
+
+    let completed = manager
+        .update_play_state(user, item, Some(runtime))
+        .await
+        .expect("completion");
+    assert!(completed, "the end of the runtime completes the play");
+    let dto = manager
+        .get_user_data_dto(item, user)
+        .await
+        .expect("dto")
+        .expect("dto present");
+    assert!(dto.played);
+    assert_eq!(dto.playback_position_ticks, 0);
+
+    let batch = manager
+        .get_user_data_dtos(&[item, version], user)
+        .await
+        .expect("batch");
+    assert!(batch.contains_key(&item) && batch.contains_key(&version));
+
+    (
+        dto.is_favorite,
+        dto.rating,
+        dto.played,
+        retired_favorite,
+        dto.play_count,
+        dto.playback_position_ticks,
+        batch[&version].played,
+    )
+}
+
+#[tokio::test]
+async fn user_data_lifecycle_runs_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let expected = exercise_user_data(&sqlite).await;
+    assert_eq!(expected.1, Some(10.0), "the like rating survived the saves");
+    assert!(
+        expected.2 && expected.3,
+        "played, retired row brought along"
+    );
+    assert_eq!(expected.5, 0, "completion cleared the resume point");
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let actual = exercise_user_data(&test.db).await;
+    test.cleanup().await;
+    assert_eq!(expected, actual, "the user-data lifecycle agrees");
+}
