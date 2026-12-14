@@ -1236,22 +1236,27 @@ pub(crate) async fn repath_virtual_child(
     saved: chrono::DateTime<chrono::Utc>,
 ) -> Result<(), ServiceError> {
     let (created, modified) = dates;
-    sqlx::query(
+    let mut connection = db
+        .acquire_writer()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut sql = Sql::new(
         r#"UPDATE "BaseItems"
            SET "Path" = ?2, "ParentId" = ?3, "TopParentId" = ?1,
                "DateCreated" = ?4, "DateModified" = ?5, "DateLastSaved" = ?6,
                "DateLastRefreshed" = NULL
            WHERE "Id" = ?1"#,
-    )
-    .bind(guid_to_db(id))
-    .bind(path)
-    .bind(guid_to_db(parent))
-    .bind(ferrofin_db::store::datetime_to_db(created))
-    .bind(ferrofin_db::store::datetime_to_db(modified))
-    .bind(ferrofin_db::store::datetime_to_db(saved))
-    .execute(db.writer())
-    .await
-    .map_err(db_err)?;
+    );
+    sql.bind(Value::Text(guid_to_db(id)));
+    sql.bind(Value::Text(path.to_owned()));
+    sql.bind(Value::Text(guid_to_db(parent)));
+    sql.bind(Value::Text(ferrofin_db::store::datetime_to_db(created)));
+    sql.bind(Value::Text(ferrofin_db::store::datetime_to_db(modified)));
+    sql.bind(Value::Text(ferrofin_db::store::datetime_to_db(saved)));
+    connection
+        .execute(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     db.invalidate_libraries();
     Ok(())
 }
@@ -1264,12 +1269,17 @@ pub(crate) async fn repath_root_folder(
     id: Uuid,
     path: &str,
 ) -> Result<(), ServiceError> {
-    sqlx::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
-        .bind(guid_to_db(id))
-        .bind(path)
-        .execute(db.writer())
+    let mut connection = db
+        .acquire_writer()
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut sql = Sql::new(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#);
+    sql.bind(Value::Text(guid_to_db(id)));
+    sql.bind(Value::Text(path.to_owned()));
+    connection
+        .execute(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     db.invalidate_libraries();
     Ok(())
 }
