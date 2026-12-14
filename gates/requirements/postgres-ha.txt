@@ -1,21 +1,21 @@
 # Requirement -> proof status for docs/investigations/postgres-ha-distributed.md
 # id status   (status: todo | proof; a proof needs a nextest test whose name carries the id as a token, lowercased with _: PG-01 -> pg_01)
 DT-01 todo
-DT-02 todo
+DT-02 proof
 DT-03 todo
-DT-04 todo
+DT-04 proof
 DT-05 todo
-DT-06 todo
-DT-07 todo
+DT-06 proof
+DT-07 proof
 DT-08 todo
 DT-09 todo
-DT-10 todo
+DT-10 proof
 DT-11 todo
 DT-12 todo
 DT-13 todo
 DT-14 todo
 DT-15 todo
-HA-01 todo
+HA-01 proof
 HA-02 todo
 HA-03 proof
 HA-04 proof
@@ -23,7 +23,7 @@ HA-05 proof
 HA-06 proof
 HA-07 proof
 HA-08 todo
-HA-09 todo
+HA-09 proof
 HA-10 proof
 HA-11 proof
 HA-12 todo
