@@ -14,10 +14,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ferrofin_db::Database;
+use ferrofin_db::backend::DbDialect;
+use ferrofin_db::dialect::{Sql, nocase};
 use ferrofin_db::store::{datetime_to_db, guid_to_db, opt_datetime_to_db};
+use ferrofin_db::transfer::Value;
 use ferrofin_util::numeric_collation::invariant_numeric_cmp;
 use ferrofin_util::string_extensions::lower_invariant;
-use sqlx::{QueryBuilder, Row, Sqlite};
+use sqlx::{QueryBuilder, Sqlite};
 use uuid::Uuid;
 
 use ferrofin_db::entities::base_items::{BaseItemEntity, item_values_of};
@@ -52,6 +55,7 @@ use ferrofin_traits::tasks::{ScanCancel, TaskProgress};
 use serde::de::DeserializeOwned;
 
 use crate::dvr::{ActiveRecording, RecorderKind, RecordingInput, TimerRecordingInfo};
+use crate::dvr_repository::exec_err;
 use crate::error::LiveTvError;
 use crate::fetch::SourceFetcher;
 use crate::guide_repository::{PROGRAM_SELECT, UserRestrictions};
@@ -3404,12 +3408,19 @@ impl LiveTvManager for FerrofinLiveTvManager {
     async fn get_tuner_hosts(&self) -> Result<Vec<TunerHostInfo>, ServiceError> {
         // In the order the tuners were added, as upstream's `TunerHosts` array
         // keeps them (`SaveTunerHost` appends or replaces in place): a row's
-        // rowid survives the save's upsert and an id rename.
-        let rows =
-            sqlx::query(r#"SELECT "Id", "Data" FROM "FerrofinLiveTvTunerHosts" ORDER BY rowid"#)
-                .fetch_all(self.db.pool())
-                .await
-                .map_err(db_err)?;
+        // rowid survives the save's upsert and an id rename. PostgreSQL has no
+        // rowid, so the primary key stands in for insertion order (PG-09).
+        let mut connection = self.db.acquire().await.map_err(exec_err)?;
+        let order = match connection.dialect() {
+            DbDialect::Sqlite => "rowid",
+            DbDialect::Postgres => r#""Id""#,
+        };
+        let rows = connection
+            .fetch_all(&Sql::new(format!(
+                r#"SELECT "Id", "Data" FROM "FerrofinLiveTvTunerHosts" ORDER BY {order}"#
+            )))
+            .await
+            .map_err(exec_err)?;
         // Every read refreshes the synchronous flag the "Refresh Guide" task's
         // hidden rule polls (the composition root does one read at boot to seed
         // it). It counts ROWS, not parsed DTOs: one undeserializable `Data`
@@ -3420,8 +3431,8 @@ impl LiveTvManager for FerrofinLiveTvManager {
             .filter_map(|r| {
                 self.parse_stored_row(
                     crate::guide_repository::TUNER_HOSTS_TABLE,
-                    r.get::<String, _>("Id").as_str(),
-                    r.get::<String, _>("Data").as_str(),
+                    r.text("Id")?,
+                    r.text("Data")?,
                 )
             })
             .collect())
@@ -3570,12 +3581,16 @@ impl LiveTvManager for FerrofinLiveTvManager {
         // BINARY-collated TEXT primary key, so the match must say NOCASE or a
         // case-differing id silently deletes nothing. SQLite's NOCASE folds
         // ASCII only, which is exact here: both servers mint this id as
-        // `Guid.NewGuid().ToString("N")`, so the key space is 32 hex digits.
-        sqlx::query(r#"DELETE FROM "FerrofinLiveTvTunerHosts" WHERE "Id" = ?1 COLLATE NOCASE"#)
-            .bind(id)
-            .execute(self.db.writer())
-            .await
-            .map_err(db_err)?;
+        // `Guid.NewGuid().ToString("N")`, so the key space is 32 hex digits,
+        // and `nocase` spells the same ASCII fold on PostgreSQL.
+        let mut connection = self.db.acquire_writer().await.map_err(exec_err)?;
+        let mut sql = Sql::new(format!(
+            r#"DELETE FROM "FerrofinLiveTvTunerHosts" WHERE {} = {}"#,
+            nocase(r#""Id""#, connection.dialect()),
+            nocase("?1", connection.dialect())
+        ));
+        sql.bind(Value::Text(id.to_owned()));
+        connection.execute(&sql).await.map_err(exec_err)?;
         // Only the configuration row goes, as upstream edits only the
         // configuration: the host's channels and airings stay listed until the
         // guide refresh the handler queues prunes them (migration 0046 dropped
@@ -3599,20 +3614,26 @@ impl LiveTvManager for FerrofinLiveTvManager {
 
     async fn get_listing_providers(&self) -> Result<Vec<ListingsProviderInfo>, ServiceError> {
         // In the order they were added, as `get_tuner_hosts`: the order the
-        // guide refresh asks them in.
-        let rows = sqlx::query(
-            r#"SELECT "Id", "Data" FROM "FerrofinLiveTvListingProviders" ORDER BY rowid"#,
-        )
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
+        // guide refresh asks them in. PostgreSQL has no rowid, so the primary
+        // key stands in for insertion order (PG-09).
+        let mut connection = self.db.acquire().await.map_err(exec_err)?;
+        let order = match connection.dialect() {
+            DbDialect::Sqlite => "rowid",
+            DbDialect::Postgres => r#""Id""#,
+        };
+        let rows = connection
+            .fetch_all(&Sql::new(format!(
+                r#"SELECT "Id", "Data" FROM "FerrofinLiveTvListingProviders" ORDER BY {order}"#
+            )))
+            .await
+            .map_err(exec_err)?;
         Ok(rows
             .iter()
             .filter_map(|r| {
                 self.parse_stored_row(
                     crate::guide_repository::LISTING_PROVIDERS_TABLE,
-                    r.get::<String, _>("Id").as_str(),
-                    r.get::<String, _>("Data").as_str(),
+                    r.text("Id")?,
+                    r.text("Data")?,
                 )
             })
             .collect())
@@ -3647,14 +3668,16 @@ impl LiveTvManager for FerrofinLiveTvManager {
     }
 
     async fn delete_listing_provider(&self, id: &str) -> Result<(), ServiceError> {
-        // `ListingsManager.DeleteListingsProvider` filters OrdinalIgnoreCase.
-        sqlx::query(
-            r#"DELETE FROM "FerrofinLiveTvListingProviders" WHERE "Id" = ?1 COLLATE NOCASE"#,
-        )
-        .bind(id)
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
+        // `ListingsManager.DeleteListingsProvider` filters OrdinalIgnoreCase,
+        // so the match folds ASCII on either backend (see `delete_tuner_host`).
+        let mut connection = self.db.acquire_writer().await.map_err(exec_err)?;
+        let mut sql = Sql::new(format!(
+            r#"DELETE FROM "FerrofinLiveTvListingProviders" WHERE {} = {}"#,
+            nocase(r#""Id""#, connection.dialect()),
+            nocase("?1", connection.dialect())
+        ));
+        sql.bind(Value::Text(id.to_owned()));
+        connection.execute(&sql).await.map_err(exec_err)?;
         self.xmltv.invalidate(id).await;
         self.spawn_recording_folders();
         Ok(())
@@ -4665,10 +4688,19 @@ impl LiveTvManager for FerrofinLiveTvManager {
         // (the recording it made points at it, and upstream's timers.json keeps
         // it too); only this view drops it, in the query, so completed rows are
         // never parsed.
+        //
+        // PostgreSQL has no rowid, so the timer id stands in for insertion
+        // order in a tie (PG-09).
+        let order = match self.db.dialect() {
+            DbDialect::Sqlite => "rowid",
+            DbDialect::Postgres => r#""Id""#,
+        };
         self.json_list(
             "FerrofinLiveTvTimers",
-            r#"SELECT "Id", "Data" FROM "FerrofinLiveTvTimers"
-               WHERE "Status" <> 'Completed' ORDER BY "StartDate", rowid"#,
+            &format!(
+                r#"SELECT "Id", "Data" FROM "FerrofinLiveTvTimers"
+                   WHERE "Status" <> 'Completed' ORDER BY "StartDate", {order}"#
+            ),
         )
         .await
     }
@@ -8000,21 +8032,16 @@ impl FerrofinLiveTvManager {
     async fn json_list<T: DeserializeOwned>(
         &self,
         table: &'static str,
-        sql: &'static str,
+        sql: &str,
     ) -> Result<Vec<T>, ServiceError> {
-        let rows = sqlx::query(sql)
-            .fetch_all(self.db.pool())
+        let mut connection = self.db.acquire().await.map_err(exec_err)?;
+        let rows = connection
+            .fetch_all(&Sql::new(sql))
             .await
-            .map_err(db_err)?;
+            .map_err(exec_err)?;
         Ok(rows
             .iter()
-            .filter_map(|r| {
-                self.parse_stored_row(
-                    table,
-                    r.get::<String, _>("Id").as_str(),
-                    r.get::<String, _>("Data").as_str(),
-                )
-            })
+            .filter_map(|r| self.parse_stored_row(table, r.text("Id")?, r.text("Data")?))
             .collect())
     }
 
@@ -8038,11 +8065,13 @@ impl FerrofinLiveTvManager {
         sql: &'static str,
         id: &str,
     ) -> Result<Option<String>, ServiceError> {
-        sqlx::query_scalar(sql)
-            .bind(id)
-            .fetch_optional(self.db.pool())
-            .await
-            .map_err(db_err)
+        let mut connection = self.db.acquire().await.map_err(exec_err)?;
+        let mut statement = Sql::new(sql);
+        statement.bind(Value::Text(id.to_owned()));
+        let rows = connection.fetch_all(&statement).await.map_err(exec_err)?;
+        Ok(rows
+            .first()
+            .and_then(|row| row.text("Data").map(str::to_owned)))
     }
 
     /// Deserializes one stored `Data` blob, reporting a row that does not
@@ -8096,11 +8125,10 @@ impl FerrofinLiveTvManager {
     /// Runs a `DELETE … WHERE "Id" = ?1` statement over a timer or series
     /// timer row, and forgets the in-memory state kept for that row.
     async fn delete_by_id(&self, sql: &'static str, id: &str) -> Result<(), ServiceError> {
-        sqlx::query(sql)
-            .bind(id)
-            .execute(self.db.writer())
-            .await
-            .map_err(db_err)?;
+        let mut connection = self.db.acquire_writer().await.map_err(exec_err)?;
+        let mut statement = Sql::new(sql);
+        statement.bind(Value::Text(id.to_owned()));
+        connection.execute(&statement).await.map_err(exec_err)?;
         self.forget_row_state(id);
         Ok(())
     }
