@@ -22,11 +22,12 @@ use ferrofin_db::Database;
 use ferrofin_db::backend::DbDialect;
 use ferrofin_db::dialect::{Sql, json_array_each, nocase};
 use ferrofin_db::entities::base_items::{BaseItemEntity, BaseItemImageInfoEntity};
+use ferrofin_db::entities::playback::UserDataEntity;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::{ItemValueType, PermissionKind, PreferenceKind};
 use ferrofin_db::executor::{DbExec, DbRow};
 use ferrofin_db::row_cache::LibrarySet;
-use ferrofin_db::store::{datetime_to_db, guid_to_db};
+use ferrofin_db::store::{datetime_from_db, datetime_to_db, guid_to_db};
 use ferrofin_db::transfer::Value;
 use ferrofin_model::data::{BaseItemKind, CollectionType};
 use ferrofin_model::dto::ItemCounts;
@@ -114,6 +115,36 @@ fn base_item_row(row: &DbRow) -> Result<BaseItemEntity, ServiceError> {
         }
     }
     Ok(BaseItemEntity::from_db_row(row))
+}
+
+/// One `UserData` row from the neutral row model, with absent columns at
+/// their defaults: no `from_db_row` exists for this entity yet.
+fn user_data_row(row: &DbRow) -> UserDataEntity {
+    let text = |name: &str| row.text(name).unwrap_or_default().to_owned();
+    let integer = |name: &str| row.integer(name);
+    let boolean = |name: &str| integer(name).is_some_and(|value| value != 0);
+    let date = |name: &str| row.text(name).and_then(datetime_from_db);
+    UserDataEntity {
+        item_id: text("ItemId"),
+        user_id: text("UserId"),
+        custom_data_key: text("CustomDataKey"),
+        audio_stream_index: integer("AudioStreamIndex").and_then(|value| i32::try_from(value).ok()),
+        is_favorite: boolean("IsFavorite"),
+        last_played_date: date("LastPlayedDate"),
+        likes: integer("Likes").map(|value| value != 0),
+        play_count: integer("PlayCount")
+            .and_then(|value| i32::try_from(value).ok())
+            .unwrap_or_default(),
+        playback_position_ticks: integer("PlaybackPositionTicks").unwrap_or_default(),
+        played: boolean("Played"),
+        rating: match row.get("Rating") {
+            Some(Value::Real(rating)) => Some(*rating),
+            _ => None,
+        },
+        retention_date: date("RetentionDate"),
+        subtitle_stream_index: integer("SubtitleStreamIndex")
+            .and_then(|value| i32::try_from(value).ok()),
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -595,15 +626,23 @@ impl FerrofinItemRepository {
         }
         let ids =
             serde_json::to_string(&ids).map_err(|e| ServiceError::BackendSource(Box::new(e)))?;
-        sqlx::query_as::<_, BaseItemEntity>(
-            r#"SELECT * FROM "BaseItems" WHERE "Id" IN (SELECT value FROM json_each(?1))
+        let mut connection = self.db.acquire().await.map_err(exec_err)?;
+        let dialect = connection.dialect();
+        let mut sql = Sql::new(r#"SELECT * FROM "BaseItems" WHERE "Id" IN (SELECT value FROM "#);
+        sql.push(json_array_each("?1", dialect));
+        sql.push(
+            r#")
                ORDER BY "DateCreated" DESC, "Id" DESC"#,
-        )
-        .bind(ids)
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)
-        .map(|rows| self.mapped_rows(rows))
+        );
+        sql.bind(Value::Text(ids));
+        let rows = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(exec_err)?
+            .iter()
+            .map(base_item_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(self.mapped_rows(rows))
     }
 
     /// Creates a repository over the given database and kind-lookup tables.
@@ -774,7 +813,7 @@ impl FerrofinItemRepository {
         // BaseItem.IsVisibleViaTags exempts the immediate children of the user
         // root from the allow-list. Blocked tags still hide a root library.
         children.include_inherited_tags.clear();
-        let mut rows = self.fetch_rows(&children, QueryShape::FullRows).await?;
+        let mut rows = Box::pin(self.fetch_rows(&children, QueryShape::FullRows)).await?;
         // `AddChildrenFromCollection` keeps only `e.IsVisible(user)`
         // (Folder.cs:1414-1417). `Folder.IsVisible` (Folder.cs:231-253) is the
         // blocked-/enabled-folders check, and it applies to `ICollectionFolder
@@ -1186,7 +1225,6 @@ impl FerrofinItemRepository {
         user: Uuid,
     ) -> Result<HashMap<String, ferrofin_db::entities::playback::UserDataEntity>, ServiceError>
     {
-        use ferrofin_db::entities::playback::UserDataEntity;
         // `Video.SourceType` is `LiveTV` while its file is being recorded, which
         // takes the item out of the channel arm below. Asked only when a video
         // could be keyed by its channel, and before the reader below is taken:
@@ -1202,21 +1240,28 @@ impl FerrofinItemRepository {
             std::collections::HashSet::new()
         };
         let ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
-        let mut connection = self.db.pool().acquire().await.map_err(db_err)?;
+        let mut connection = self.db.acquire().await.map_err(exec_err)?;
         let keys: HashMap<_, _> =
             crate::user_data_key_repository::load_keys_for_items(&mut connection, &ids)
                 .await?
                 .into_iter()
                 .collect();
-        let candidates: Vec<UserDataEntity> = sqlx::query_as(
+        let dialect = connection.dialect();
+        let mut candidates_sql = Sql::new(
             r#"SELECT * FROM "UserData" WHERE "UserId" = ?1
-               AND "ItemId" IN (SELECT value FROM json_each(?2)) ORDER BY "CustomDataKey""#,
-        )
-        .bind(guid_to_db(user))
-        .bind(folder_row_ids_json(rows)?)
-        .fetch_all(&mut *connection)
-        .await
-        .map_err(db_err)?;
+               AND "ItemId" IN (SELECT value FROM "#,
+        );
+        candidates_sql.push(json_array_each("?2", dialect));
+        candidates_sql.push(r#") ORDER BY "CustomDataKey""#);
+        candidates_sql.bind(Value::Text(guid_to_db(user)));
+        candidates_sql.bind(Value::Text(folder_row_ids_json(rows)?));
+        let candidates: Vec<UserDataEntity> = connection
+            .fetch_all(&candidates_sql)
+            .await
+            .map_err(exec_err)?
+            .iter()
+            .map(user_data_row)
+            .collect();
         let mut by_item: HashMap<String, Vec<UserDataEntity>> = HashMap::new();
         for candidate in candidates {
             by_item
@@ -3009,23 +3054,41 @@ pub(crate) async fn physical_folders_by_view(
     // Chunked: a count batch passes a whole unpaged page, which can exceed
     // SQLite's bind limit.
     for chunk in ids.chunks(ferrofin_db::PADDED_LIST_MAX) {
-        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
-            // `+"Type"`: the id list is the selective side; see `append_type_filters`.
-            r#"SELECT "Id", "Data" FROM "BaseItems" WHERE "Data" IS NOT NULL AND +"Type" = "#,
-        );
-        qb.push_bind(collection_folder).push(" AND ");
-        push_in_list(&mut qb, r#""Id""#, &to_guid_strings(chunk));
-        let rows: Vec<(String, String)> = qb
-            .build_query_as::<(String, String)>()
-            .fetch_all(db.pool())
-            .await
-            .map_err(db_err)?;
-        by_view.extend(rows.iter().filter_map(|(id, blob)| {
-            let folders = parse_physical_folder_ids(blob);
+        let mut connection = db.acquire().await.map_err(exec_err)?;
+        let dialect = connection.dialect();
+        // `+"Type"` on SQLite: the id list is the selective side; see
+        // `append_type_filters`. PostgreSQL has no unary `+` on text.
+        let type_pin = if dialect == DbDialect::Sqlite {
+            "+"
+        } else {
+            ""
+        };
+        let mut sql = Sql::new(format!(
+            r#"SELECT "Id", "Data" FROM "BaseItems" WHERE "Data" IS NOT NULL AND {type_pin}"Type" = ?"#
+        ));
+        sql.bind(Value::Text(collection_folder.to_owned()));
+        sql.push(" AND ");
+        let guid_strings = to_guid_strings(chunk);
+        let padded = ferrofin_db::padded_in_list(&guid_strings);
+        if padded.is_empty() {
+            sql.push("1 = 0");
+        } else {
+            sql.push(r#""Id" IN ("#);
+            for (index, id) in padded.iter().enumerate() {
+                if index > 0 {
+                    sql.push(", ");
+                }
+                sql.push("?").bind(Value::Text((*id).clone()));
+            }
+            sql.push(")");
+        }
+        let rows = connection.fetch_all(&sql).await.map_err(exec_err)?;
+        by_view.extend(rows.iter().filter_map(|row| {
+            let folders = parse_physical_folder_ids(row.text("Data")?);
             if folders.is_empty() {
                 return None;
             }
-            Some((Uuid::parse_str(id).ok()?, folders))
+            Some((Uuid::parse_str(row.text("Id")?).ok()?, folders))
         }));
     }
     Ok(by_view)
@@ -4401,8 +4464,7 @@ impl ItemRepository for FerrofinItemRepository {
         filter: &InternalItemsQuery,
     ) -> Result<Vec<BaseItemEntity>, ServiceError> {
         let prepared = grouped_by_metadata_key(filter);
-        self.fetch_rows(prepared.as_ref().unwrap_or(filter), QueryShape::FullRows)
-            .await
+        Box::pin(self.fetch_rows(prepared.as_ref().unwrap_or(filter), QueryShape::FullRows)).await
     }
 
     async fn get_episode_order_rows(
@@ -4410,10 +4472,10 @@ impl ItemRepository for FerrofinItemRepository {
         filter: &InternalItemsQuery,
     ) -> Result<Vec<BaseItemEntity>, ServiceError> {
         let prepared = grouped_by_metadata_key(filter);
-        self.fetch_rows(
+        Box::pin(self.fetch_rows(
             prepared.as_ref().unwrap_or(filter),
             QueryShape::EpisodeOrder,
-        )
+        ))
         .await
     }
 
@@ -4459,8 +4521,7 @@ impl ItemRepository for FerrofinItemRepository {
         filter: &InternalItemsQuery,
     ) -> Result<Vec<(String, Option<String>)>, ServiceError> {
         let prepared = grouped_by_metadata_key(filter);
-        self.fetch_id_clean_names(prepared.as_ref().unwrap_or(filter))
-            .await
+        Box::pin(self.fetch_id_clean_names(prepared.as_ref().unwrap_or(filter))).await
     }
 
     async fn get_latest_item_list(
@@ -16286,7 +16347,9 @@ mod tests {
             assert_eq!(result.total_record_count, 0);
             let item_ids = repository.get_item_ids(&explicit).await.unwrap();
             assert!(item_ids.is_empty(), "{item_ids:?}");
-            let names = repository.fetch_id_clean_names(&explicit).await.unwrap();
+            let names = Box::pin(repository.fetch_id_clean_names(&explicit))
+                .await
+                .unwrap();
             assert!(names.is_empty(), "{names:?}");
         }
         let nil_adjacent = repository
