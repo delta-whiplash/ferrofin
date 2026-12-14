@@ -12326,6 +12326,16 @@ mod tests {
     /// item by its key, with every rule on (a maximum rating, a blocked
     /// unrated kind, a blocked tag), and keep every step of the unrestricted
     /// plan: the restriction is a correlated `EXISTS`, never a scan.
+    #[test]
+    fn the_program_upsert_compares_rows_per_dialect() {
+        let sqlite = super::program_upsert_conflict(DbDialect::Sqlite);
+        assert_eq!(sqlite, super::PROGRAM_UPSERT_CONFLICT);
+        assert!(sqlite.contains(" IS NOT ("));
+        let postgres = super::program_upsert_conflict(DbDialect::Postgres);
+        assert!(postgres.contains(" IS DISTINCT FROM ("), "{postgres}");
+        assert!(!postgres.contains(" IS NOT ("), "{postgres}");
+    }
+
     #[tokio::test]
     async fn a_restricted_guide_read_probes_the_programme_item_by_key() {
         use ferrofin_db::enums::PreferenceKind;

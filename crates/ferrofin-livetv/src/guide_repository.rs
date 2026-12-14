@@ -930,13 +930,14 @@ pub async fn channel_external_id(
     db: &Database,
     channel_id: Uuid,
 ) -> Result<Option<String>, ServiceError> {
-    let external: Option<String> =
-        sqlx::query_scalar(r#"SELECT "ExternalId" FROM "FerrofinLiveTvChannels" WHERE "Id" = ?1"#)
-            .bind(guid_to_db(channel_id))
-            .fetch_optional(db.pool())
-            .await
-            .map_err(db_err)?;
-    Ok(external.filter(|e| !e.is_empty()))
+    let mut connection = db.acquire().await.map_err(exec_err)?;
+    let mut sql = Sql::new(r#"SELECT "ExternalId" FROM "FerrofinLiveTvChannels" WHERE "Id" = ?1"#);
+    sql.bind(Value::Text(guid_to_db(channel_id)));
+    Ok(read(&mut connection, &sql)
+        .await?
+        .first()
+        .and_then(|row| row.text("ExternalId").map(str::to_owned))
+        .filter(|e| !e.is_empty()))
 }
 
 /// Whether any tuner host row exists.
@@ -1375,5 +1376,477 @@ pub mod test_support {
             .fetch_all(db.pool())
             .await
             .map_err(db_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use ferrofin_db::Database;
+
+    use super::*;
+
+    /// Names each PostgreSQL schema of this process apart.
+    static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
+
+    /// A PostgreSQL database for one test, with its schema name to clean up.
+    struct PostgresTest {
+        db: Database,
+        schema: String,
+        url: String,
+    }
+
+    impl PostgresTest {
+        /// Opens a PostgreSQL database whose schema is the translation of the
+        /// SQLite chain, or `None` without `FERROFIN_TEST_DATABASE_URL`.
+        async fn new() -> Option<Self> {
+            use sqlx::{AssertSqlSafe, Connection as _};
+
+            let url = std::env::var("FERROFIN_TEST_DATABASE_URL").ok()?;
+            let schema = format!(
+                "guide_{}_{}",
+                std::process::id(),
+                NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed)
+            );
+            let mut admin = sqlx::PgConnection::connect(&url)
+                .await
+                .expect("admin connection");
+            for statement in [
+                format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"),
+                format!("CREATE SCHEMA \"{schema}\""),
+            ] {
+                sqlx::query(AssertSqlSafe(statement))
+                    .execute(&mut admin)
+                    .await
+                    .expect("admin statement");
+            }
+            let db = Database::connect_postgres_in_schema(&url, &schema)
+                .await
+                .expect("postgres database");
+            let sqlite = Database::connect_in_memory().await.expect("sqlite");
+            sqlite.run_migrations().await.expect("migrate");
+            let model = ferrofin_db::pg_schema::read_sqlite(sqlite.pool())
+                .await
+                .expect("read schema");
+            let mut connection = db.acquire().await.expect("acquire");
+            for statement in ferrofin_db::pg_schema::translate(&model) {
+                connection
+                    .execute(&Sql::new(statement))
+                    .await
+                    .expect("apply schema");
+            }
+            Some(Self { db, schema, url })
+        }
+
+        /// Drops the schema.
+        async fn cleanup(self) {
+            use sqlx::{AssertSqlSafe, Connection as _};
+            drop(self.db);
+            let Ok(mut admin) = sqlx::PgConnection::connect(&self.url).await else {
+                return;
+            };
+            sqlx::query(AssertSqlSafe(format!(
+                "DROP SCHEMA \"{}\" CASCADE",
+                self.schema
+            )))
+            .execute(&mut admin)
+            .await
+            .ok();
+        }
+    }
+
+    /// A migrated SQLite database.
+    async fn sqlite() -> Database {
+        let db = Database::connect_in_memory().await.expect("sqlite");
+        db.run_migrations().await.expect("migrate");
+        db
+    }
+
+    /// One labelled observation, so the two backends can be compared.
+    fn note(out: &mut Vec<String>, label: &str, value: impl std::fmt::Debug) {
+        out.push(format!("{label}: {value:?}"));
+    }
+
+    const ONE: &str = "AAAAAAAA-1111-1111-1111-111111111111";
+    const TWO: &str = "BBBBBBBB-2222-2222-2222-222222222222";
+    const USER: &str = "CCCCCCCC-3333-3333-3333-333333333333";
+    const CHANNEL_TYPE: &str = "MediaBrowser.Controller.LiveTv.LiveTvChannel";
+
+    /// Runs one statement on `conn`.
+    async fn exec(conn: &mut dyn DbExec, sql: &str) {
+        conn.execute(&Sql::new(sql))
+            .await
+            .unwrap_or_else(|error| panic!("statement {sql}: {error:?}"));
+    }
+
+    /// Runs the ported functions against `db` and returns what each answered,
+    /// one labelled line each, so the two backends can be compared.
+    #[allow(clippy::too_many_lines)] // one linear scenario over the repository
+    async fn exercise(db: &Database) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut conn = db.acquire_writer().await.expect("writer");
+        for table in [
+            "FerrofinLiveTvPrograms",
+            "UserData",
+            "ItemValuesMap",
+            "ItemValues",
+            "FerrofinLiveTvChannels",
+            "FerrofinLiveTvTunerHosts",
+            "FerrofinLiveTvListingProviders",
+            "BaseItems",
+            "Users",
+        ] {
+            exec(&mut conn, &format!("DELETE FROM \"{table}\"")).await;
+        }
+
+        // Two channels on one tuner; the second's tuner id differs in case.
+        for (id, tuner, name, number, sort) in [
+            (ONE, "tuner-a", "Alpha", Some("1"), 0),
+            (TWO, "TUNER-A", "Beta", None, 1),
+        ] {
+            let mut sql = Sql::new(
+                r#"INSERT INTO "FerrofinLiveTvChannels"
+                   ("Id","TunerHostId","TvgId","Name","Number","ChannelType","StreamUrl",
+                    "SortIndex","ExternalId","IsHd")
+                   VALUES (?,?,?,?,?,?,?,?,?,?)"#,
+            );
+            sql.bind(Value::Text(id.to_owned()))
+                .bind(Value::Text(tuner.to_owned()))
+                .bind(Value::Text(format!("tvg-{name}")))
+                .bind(Value::Text(name.to_owned()));
+            match number {
+                Some(number) => sql.bind(Value::Text(number.to_owned())),
+                None => sql.bind_typed(Value::Null, "text"),
+            };
+            sql.bind(Value::Text("Tv".to_owned()))
+                .bind(Value::Text(format!("http://tuner/{name}")))
+                .bind(Value::Integer(sort))
+                .bind(Value::Text(format!("external-{name}")))
+                .bind_typed(Value::Null, "bigint");
+            conn.execute(&sql).await.expect("channel");
+        }
+
+        // Their channel items, which the listing order reads.
+        for (id, sort_name) in [(ONE, "Alpha sort"), (TWO, "Beta sort")] {
+            let mut sql = Sql::new(
+                r#"INSERT INTO "BaseItems"
+                   ("Id","IsFolder","IsInMixedFolder","IsLocked","IsMovie","IsRepeat",
+                    "IsSeries","IsVirtualItem","Type","Name","SortName")
+                   VALUES (?, 1, 0, 0, 0, 0, 0, 1, ?, ?, ?)"#,
+            );
+            sql.bind(Value::Text(id.to_owned()))
+                .bind(Value::Text(CHANNEL_TYPE.to_owned()))
+                .bind(Value::Text(format!("item-{sort_name}")))
+                .bind(Value::Text(sort_name.to_owned()));
+            conn.execute(&sql).await.expect("channel item");
+        }
+
+        // Three airings: two on ONE (start-ordered), one on TWO.
+        for (id, channel, start, title, kids) in [
+            (
+                "DDDDDDDD-4444-4444-4444-444444444444",
+                ONE,
+                "2026-01-02 10:00:00",
+                "Later",
+                1,
+            ),
+            (
+                "EEEEEEEE-5555-5555-5555-555555555555",
+                ONE,
+                "2026-01-02 08:00:00",
+                "Earlier",
+                0,
+            ),
+            (
+                "FFFFFFFF-6666-6666-6666-666666666666",
+                TWO,
+                "2026-01-02 09:00:00",
+                "Other",
+                0,
+            ),
+        ] {
+            let mut sql = Sql::new(
+                r#"INSERT INTO "FerrofinLiveTvPrograms"
+                   ("Id","ChannelId","StartDate","EndDate","Title","IsKids")
+                   VALUES (?,?,?,?,?,?)"#,
+            );
+            sql.bind(Value::Text(id.to_owned()))
+                .bind(Value::Text(channel.to_owned()))
+                .bind(Value::Text(start.to_owned()))
+                .bind(Value::Text("2026-01-02 11:00:00".to_owned()))
+                .bind(Value::Text(title.to_owned()))
+                .bind(Value::Integer(kids));
+            conn.execute(&sql).await.expect("program");
+        }
+        // The first airing's own item, and a tag value on it only.
+        exec(
+            &mut conn,
+            r#"INSERT INTO "BaseItems"
+            ("Id","IsFolder","IsInMixedFolder","IsLocked","IsMovie","IsRepeat",
+             "IsSeries","IsVirtualItem","Type")
+            VALUES ('DDDDDDDD-4444-4444-4444-444444444444', 0, 0, 0, 0, 0, 0, 1,
+                    'MediaBrowser.Controller.LiveTv.LiveTvProgram')"#,
+        )
+        .await;
+        exec(&mut conn, r#"INSERT INTO "ItemValues" ("ItemValueId","Type","Value","CleanValue") VALUES (1, 4, 'Kids', 'kids')"#).await;
+        exec(&mut conn, r#"INSERT INTO "ItemValuesMap" ("ItemValueId","ItemId") VALUES (1, 'DDDDDDDD-4444-4444-4444-444444444444')"#).await;
+
+        // A user and its channel user data, under the channel's lower-case key.
+        exec(&mut conn, &format!(
+            r#"INSERT INTO "Users"
+               ("Id","AuthenticationProviderId","DisplayCollectionsView","DisplayMissingEpisodes",
+                "EnableAutoLogin","EnableLocalPassword","EnableNextEpisodeAutoPlay",
+                "EnableUserPreferenceAccess","HidePlayedInLatest","InternalId",
+                "InvalidLoginAttemptCount","MaxActiveSessions","MustUpdatePassword",
+                "PasswordResetProviderId","PlayDefaultAudioTrack","RememberAudioSelections",
+                "RememberSubtitleSelections","RowVersion","SubtitleMode","SyncPlayAccess","Username","NormalizedUsername")
+               VALUES ('{USER}', 'Default', 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 'Default', 0, 0, 0, 0, 0, 0, 'qa', 'QA')"#
+        ))
+        .await;
+        let mut sql = Sql::new(
+            r#"INSERT INTO "UserData"
+               ("ItemId","UserId","CustomDataKey","IsFavorite","Likes","Rating","PlayCount",
+                "PlaybackPositionTicks","Played")
+               VALUES (?,?,lower(?),1,1,7.5,3,0,0)"#,
+        );
+        sql.bind(Value::Text(ONE.to_owned()))
+            .bind(Value::Text(USER.to_owned()))
+            .bind(Value::Text(ONE.to_owned()));
+        conn.execute(&sql).await.expect("user data");
+
+        // Tuner and listings configuration rows.
+        exec(&mut conn, r#"INSERT INTO "FerrofinLiveTvTunerHosts" ("Id","Url","Type","Data") VALUES ('tuner-a','http://tuner','m3u','{}')"#).await;
+        exec(&mut conn, r#"INSERT INTO "FerrofinLiveTvListingProviders" ("Id","Type","Path","Data") VALUES ('listings-a','xmltv','/guide.xml','{}')"#).await;
+        drop(conn);
+
+        // --- reads ----------------------------------------------------------
+        let lineup = channel_rows(db, &LiveTvChannelQuery::default(), None, false)
+            .await
+            .expect("lineup");
+        note(
+            &mut out,
+            "lineup",
+            lineup
+                .iter()
+                .map(|row| (row.name.clone(), row.number.clone()))
+                .collect::<Vec<_>>(),
+        );
+
+        let listing = listed_channel_rows(db, &LiveTvChannelQuery::default(), None, true, None)
+            .await
+            .expect("listing");
+        note(
+            &mut out,
+            "listing",
+            listing
+                .iter()
+                .map(|row| row.name.clone())
+                .collect::<Vec<_>>(),
+        );
+
+        note(
+            &mut out,
+            "channel row",
+            channel_row(db, Uuid::parse_str(ONE).expect("uuid"))
+                .await
+                .expect("channel row")
+                .map(|row| (row.name, row.external_id)),
+        );
+        note(
+            &mut out,
+            "channels by ids",
+            channel_rows_by_ids(
+                db,
+                &[
+                    Uuid::parse_str(ONE).expect("uuid"),
+                    Uuid::parse_str(TWO).expect("uuid"),
+                    Uuid::nil(),
+                ],
+            )
+            .await
+            .expect("by ids")
+            .into_iter()
+            .map(|(id, row)| (id.to_string(), row.name))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        );
+
+        note(
+            &mut out,
+            "channel programs",
+            channel_program_rows(db, ONE)
+                .await
+                .expect("programs")
+                .iter()
+                .map(|row| row.title.clone())
+                .collect::<Vec<_>>(),
+        );
+        note(
+            &mut out,
+            "programs by ids",
+            program_rows_by_ids(
+                db,
+                &[
+                    Uuid::parse_str("DDDDDDDD-4444-4444-4444-444444444444").expect("uuid"),
+                    Uuid::parse_str("FFFFFFFF-6666-6666-6666-666666666666").expect("uuid"),
+                ],
+            )
+            .await
+            .expect("by ids")
+            .into_iter()
+            .map(|(id, row)| (id.to_string(), row.channel_name))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        );
+
+        let user = Uuid::parse_str(USER).expect("uuid");
+        note(
+            &mut out,
+            "user data",
+            channel_user_data(db, user)
+                .await
+                .expect("user data")
+                .into_iter()
+                .map(|(id, row)| (id, row.is_favorite, row.rating))
+                .collect::<Vec<_>>(),
+        );
+        note(
+            &mut out,
+            "recommendation data",
+            channel_recommendation_data(db, user)
+                .await
+                .expect("recommendation data")
+                .into_iter()
+                .collect::<std::collections::BTreeMap<_, _>>(),
+        );
+
+        note(
+            &mut out,
+            "tuner lineup",
+            tuner_lineup(db, "TUNER-A")
+                .await
+                .expect("lineup")
+                .iter()
+                .map(|row| (row.name.clone(), row.number.clone()))
+                .collect::<Vec<_>>(),
+        );
+        note(
+            &mut out,
+            "all channel ids",
+            all_channel_ids(db).await.expect("channel ids"),
+        );
+        note(
+            &mut out,
+            "all program ids",
+            all_program_ids(db).await.expect("program ids"),
+        );
+        note(
+            &mut out,
+            "tagged",
+            programs_with_tag_values(
+                db,
+                &[Uuid::parse_str("DDDDDDDD-4444-4444-4444-444444444444").expect("uuid")],
+            )
+            .await
+            .expect("tagged")
+            .len(),
+        );
+
+        note(
+            &mut out,
+            "existing tuner id",
+            existing_config_id(db, TUNER_HOSTS_TABLE, "TUNER-A")
+                .await
+                .expect("existing"),
+        );
+        store_tuner_host(
+            db,
+            Some("tuner-a"),
+            "TUNER-B",
+            "http://renamed",
+            "m3u",
+            "{}",
+        )
+        .await
+        .expect("store tuner");
+        note(
+            &mut out,
+            "renamed tuner hosts",
+            channel_rows(db, &LiveTvChannelQuery::default(), None, false)
+                .await
+                .expect("lineup")
+                .len(),
+        );
+        store_listing_provider(db, None, "listings-b", "xmltv", "/other.xml", "{}")
+            .await
+            .expect("store listings");
+        note(
+            &mut out,
+            "existing listings id",
+            existing_config_id(db, LISTING_PROVIDERS_TABLE, "LISTINGS-B")
+                .await
+                .expect("existing"),
+        );
+
+        note(
+            &mut out,
+            "external id",
+            channel_external_id(db, Uuid::parse_str(TWO).expect("uuid"))
+                .await
+                .expect("external"),
+        );
+        note(
+            &mut out,
+            "stream source",
+            channel_stream_source(db, Uuid::parse_str(ONE).expect("uuid"))
+                .await
+                .expect("stream")
+                .map(|(channel, tuner)| (channel.path, channel.is_hd, tuner)),
+        );
+
+        // --- deletes --------------------------------------------------------
+        delete_programs(db, &["EEEEEEEE-5555-5555-5555-555555555555".to_owned()])
+            .await
+            .expect("delete programs");
+        note(
+            &mut out,
+            "program ids after delete",
+            all_program_ids(db).await.expect("program ids"),
+        );
+        delete_channels(db, &[TWO.to_owned()])
+            .await
+            .expect("delete channels");
+        note(
+            &mut out,
+            "channel ids after delete",
+            all_channel_ids(db).await.expect("channel ids"),
+        );
+        out
+    }
+
+    #[tokio::test]
+    async fn guide_rows_round_trip_on_both_backends() {
+        let sqlite = sqlite().await;
+        let expected = exercise(&sqlite).await;
+        assert!(
+            expected.contains(&"tagged: 1".to_owned()),
+            "the tag value is found: {expected:?}"
+        );
+        assert!(
+            expected
+                .iter()
+                .any(|line| line.starts_with("tuner lineup:") && line.contains("Alpha")),
+            "NOCASE matches the tuner id: {expected:?}"
+        );
+
+        let Some(test) = PostgresTest::new().await else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        let actual = exercise(&test.db).await;
+        test.cleanup().await;
+        assert_eq!(
+            expected, actual,
+            "the guide repository answers the same on both"
+        );
     }
 }
