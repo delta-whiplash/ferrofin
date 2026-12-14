@@ -1411,6 +1411,26 @@ mod tests {
             .unwrap_or_else(|error| panic!("statement {sql}: {error:?}"));
     }
 
+    /// A fixed parental restriction: only the channel item stored as
+    /// `item-Alpha sort` is listable, a bound comparison like the real
+    /// predicate's.
+    struct NameRestriction;
+
+    #[async_trait::async_trait]
+    impl ParentalRestrictions for NameRestriction {
+        async fn resolve(
+            &self,
+            _query: &InternalItemsQuery,
+        ) -> Result<Option<InternalItemsQuery>, ServiceError> {
+            Ok(None)
+        }
+
+        fn push_restrictions(&self, qb: &mut Sql, _query: &InternalItemsQuery, alias: &str) {
+            qb.push(format!(r#" AND {alias}."Name" = ?"#));
+            qb.bind(Value::Text("item-Alpha sort".to_owned()));
+        }
+    }
+
     /// Runs the ported functions against `db` and returns what each answered,
     /// one labelled line each, so the two backends can be compared.
     #[allow(clippy::too_many_lines)] // one linear scenario over the repository
@@ -1561,6 +1581,21 @@ mod tests {
             lineup
                 .iter()
                 .map(|row| (row.name.clone(), row.number.clone()))
+                .collect::<Vec<_>>(),
+        );
+
+        let restriction = NameRestriction;
+        let restricted_query = InternalItemsQuery::default();
+        let pair = (&restriction as &dyn ParentalRestrictions, restricted_query);
+        let restricted = channel_rows(db, &LiveTvChannelQuery::default(), Some(&pair), true)
+            .await
+            .expect("restricted");
+        note(
+            &mut out,
+            "restricted lineup",
+            restricted
+                .iter()
+                .map(|row| row.name.clone())
                 .collect::<Vec<_>>(),
         );
 
@@ -1767,6 +1802,10 @@ mod tests {
                 .iter()
                 .any(|line| line.starts_with("tuner lineup:") && line.contains("Alpha")),
             "NOCASE matches the tuner id: {expected:?}"
+        );
+        assert!(
+            expected.contains(&r#"restricted lineup: ["Alpha"]"#.to_owned()),
+            "the parental predicate keeps one channel: {expected:?}"
         );
 
         let Some(test) = PostgresTest::new().await else {
