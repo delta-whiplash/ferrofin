@@ -2066,22 +2066,15 @@ async fn exercise_item_counts(
         user: Some(std::sync::Arc::new(user)),
         ..InternalItemsQuery::default()
     };
-    // The per-item entry reaches `LINKED_DESCENDANT_IDS` in
-    // `translate_query.rs` (its `json_each` is not dialect-branched and
-    // `QuerySink` carries no dialect), so on PostgreSQL it still fails
-    // `function json_each(text) does not exist` there. Recorded as `None`
-    // on that backend only; the SQLite leg must succeed.
-    let per_item_service = match service
+    // The per-item entry reaches the linked descendant set in
+    // `translate_query.rs`, whose JSON expansion follows the sink's
+    // dialect: `json_each` on SQLite, `jsonb_array_elements_text` on
+    // PostgreSQL.
+    let per_item_counts = service
         .get_played_and_total_count(&user_filter, series)
         .await
-    {
-        Ok(counts) => Some((counts.played, counts.total)),
-        Err(error) if !db.is_sqlite() => {
-            eprintln!("per-item played/total blocked on PostgreSQL: {error}");
-            None
-        }
-        Err(error) => panic!("service per-item played/total: {error}"),
-    };
+        .expect("service per-item played/total");
+    let per_item_service = Some((per_item_counts.played, per_item_counts.total));
 
     (
         batch_rows,
@@ -2144,9 +2137,7 @@ async fn item_counts_run_on_both_backends() {
     };
     let actual = exercise_item_counts(&test.db).await;
     test.cleanup().await;
-    // Every field but the per-item count (.11, blocked in
-    // `translate_query.rs` on PostgreSQL, see `exercise_item_counts`)
-    // must match the SQLite leg exactly.
+    // Every field must match the SQLite leg exactly.
     assert_eq!(expected.0, actual.0, "batch builder rows");
     assert_eq!(expected.1, actual.1, "whole-server played/total");
     assert_eq!(expected.2, actual.2, "linked rows");
@@ -2158,7 +2149,7 @@ async fn item_counts_run_on_both_backends() {
     assert_eq!(expected.8, actual.8, "service child counts (user)");
     assert_eq!(expected.9, actual.9, "service child counts (no user)");
     assert_eq!(expected.10, actual.10, "service linked counts");
-    assert_eq!(actual.11, None, "per-item blocked in translate_query.rs");
+    assert_eq!(actual.11, Some((1, 3)), "per-item series played/total");
 }
 
 #[tokio::test]
