@@ -107,11 +107,37 @@ pub(crate) fn push_access_filter<S: QuerySink>(
     top_parents: &[Uuid],
     term: TopParentTerm,
 ) {
+    push_access_filter_with_dialect(
+        sink,
+        filter,
+        top_parents,
+        term,
+        ferrofin_db::backend::DbDialect::Sqlite,
+    );
+}
+
+/// [`push_access_filter`] for a statement whose backend is known: the
+/// residual scope's `+` is SQLite's plan pin, and PostgreSQL has no unary
+/// `+` on the text `TopParentId`, so only SQLite gets it (as in
+/// `tagged_series_episodes_query`'s `Type` pin).
+pub(crate) fn push_access_filter_with_dialect<S: QuerySink>(
+    sink: &mut S,
+    filter: &InternalItemsQuery,
+    top_parents: &[Uuid],
+    term: TopParentTerm,
+    dialect: ferrofin_db::backend::DbDialect,
+) {
     if !top_parents.is_empty() {
         sink.push(" AND ");
         let column = match term {
             TopParentTerm::Seek => r#"bi."TopParentId""#,
-            TopParentTerm::Residual => r#"+bi."TopParentId""#,
+            TopParentTerm::Residual => {
+                if dialect == ferrofin_db::backend::DbDialect::Sqlite {
+                    r#"+bi."TopParentId""#
+                } else {
+                    r#"bi."TopParentId""#
+                }
+            }
         };
         push_string_in_list(sink, column, &to_guid_strings(top_parents));
     }
@@ -916,6 +942,13 @@ pub(crate) trait QuerySink {
     fn push_bind_bool(&mut self, value: bool) -> &mut Self;
     /// Appends a placeholder and binds a float.
     fn push_bind_f64(&mut self, value: f64) -> &mut Self;
+    /// The `+` plan pin for a text column: SQLite keeps it, so its planner
+    /// cannot serve the term from a column-led index. A neutral [`Sql`] gets
+    /// none: it may execute on PostgreSQL, which has no unary `+` on text.
+    /// The pin is a perf hint only, so dropping it changes no rows.
+    fn text_pin(&self) -> &'static str {
+        "+"
+    }
 }
 
 impl QuerySink for QueryBuilder<Sqlite> {
@@ -962,6 +995,9 @@ impl QuerySink for Sql {
     fn push_bind_f64(&mut self, value: f64) -> &mut Self {
         self.push("?");
         self.bind(Value::Real(value))
+    }
+    fn text_pin(&self) -> &'static str {
+        ""
     }
 }
 
@@ -1717,11 +1753,15 @@ fn append_resolution_predicate<S: QuerySink>(sink: &mut S, filter: &InternalItem
 fn append_type_filters<S: QuerySink>(sink: &mut S, filter: &InternalItemsQuery) {
     let credits_listed =
         non_blank(filter.person.as_ref()).is_some() || !filter.person_ids.is_empty();
-    let column = if filter.item_ids.is_empty() && !credits_listed {
-        r#"bi."Type""#
+    // The pin's presence follows the sink ([`QuerySink::text_pin`]): a
+    // SQLite builder keeps it, a neutral `Sql` (which may run on PostgreSQL,
+    // with no unary `+` on text) gets none.
+    let pin = if filter.item_ids.is_empty() && !credits_listed {
+        ""
     } else {
-        r#"+bi."Type""#
+        sink.text_pin()
     };
+    let column = format!(r#"{pin}bi."Type""#);
     if filter.include_item_types.is_empty() {
         let excludes: Vec<String> = filter
             .exclude_item_types
@@ -1731,7 +1771,7 @@ fn append_type_filters<S: QuerySink>(sink: &mut S, filter: &InternalItemsQuery) 
             .collect();
         if !excludes.is_empty() {
             sink.push(" AND NOT ");
-            push_string_in_list(sink, column, &excludes);
+            push_string_in_list(sink, &column, &excludes);
         }
     } else {
         let includes: Vec<String> = filter
@@ -1741,7 +1781,7 @@ fn append_type_filters<S: QuerySink>(sink: &mut S, filter: &InternalItemsQuery) 
             .map(ToOwned::to_owned)
             .collect();
         sink.push(" AND ");
-        push_string_in_list(sink, column, &includes);
+        push_string_in_list(sink, &column, &includes);
     }
 }
 

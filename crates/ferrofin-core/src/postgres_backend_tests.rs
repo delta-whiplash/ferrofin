@@ -1642,6 +1642,401 @@ async fn allowed_ids_runs_on_both_backends() {
     assert_eq!(expected, actual);
 }
 
+/// The item-count aggregates that used to emit SQLite-only constructs
+/// (`CROSS JOIN … ON`, `json_each`, `+text` pins) into neutral `Sql`:
+/// the played/total batch and its whole-server arm, the child/linked
+/// counts, the per-item played/total (through `append_predicates`), and
+/// the person counts under a library scope (`+TopParentId`). Seeded rows,
+/// identical results on either backend.
+#[allow(clippy::too_many_lines, clippy::type_complexity)]
+async fn exercise_item_counts(
+    db: &Database,
+) -> (
+    Vec<(String, i64, i64)>,
+    (i64, i64),
+    Vec<(String, i64)>,
+    Vec<(String, i64)>,
+    Vec<(String, i64)>,
+    (i64, i64),
+    i32,
+) {
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_model::data::BaseItemKind;
+    use ferrofin_traits::options::InternalItemsQuery;
+    use ferrofin_traits::persistence::{ItemCountService as _, NameItemRow};
+
+    use crate::aggregate_folder::RootFolderIds;
+    use crate::item_count_service::{
+        ChildOf, FerrofinItemCountService, WHOLE_SERVER_TOTAL_COUNT_SQL, child_count_sql,
+        folder_leaf_count_sql, folder_played_count_query_sql, linked_count_sql,
+        whole_server_played_count_sql,
+    };
+
+    let user_id = uuid::Uuid::from_u128(0xF500);
+    let aggregate = uuid::Uuid::from_u128(0xF501);
+    let user_root = uuid::Uuid::from_u128(0xF502);
+    let library = uuid::Uuid::from_u128(0xF503);
+    let series = uuid::Uuid::from_u128(0xF510);
+    let box_set = uuid::Uuid::from_u128(0xF511);
+    let season = uuid::Uuid::from_u128(0xF512);
+    let leaf_played = uuid::Uuid::from_u128(0xF520);
+    let leaf_unplayed = uuid::Uuid::from_u128(0xF521);
+    let episode = uuid::Uuid::from_u128(0xF522);
+    let person_item = uuid::Uuid::from_u128(0xF530);
+
+    let mut connection = db.acquire_writer().await.expect("writer");
+    // Clear leftovers from an earlier run in this database, in FK-safe order.
+    for table in [
+        ("UserData", "UserId"),
+        ("LinkedChildren", "ParentId"),
+        ("AncestorIds", "ParentItemId"),
+        ("PeopleBaseItemMap", "ItemId"),
+    ] {
+        let mut clear = Sql::new(format!(
+            r#"DELETE FROM "{}" WHERE "{}" IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+            table.0, table.1
+        ));
+        for id in [
+            user_id,
+            library,
+            series,
+            box_set,
+            season,
+            leaf_played,
+            leaf_unplayed,
+            episode,
+            aggregate,
+            user_root,
+            person_item,
+        ] {
+            clear.bind(Value::Text(guid_to_db(id)));
+        }
+        connection.execute(&clear).await.expect("clear");
+    }
+    seed_user(&mut connection, user_id).await;
+
+    // (id, type, is_folder, parent, season, top_parent)
+    let items: [(
+        uuid::Uuid,
+        &str,
+        i64,
+        Option<uuid::Uuid>,
+        Option<uuid::Uuid>,
+        Option<uuid::Uuid>,
+    ); 11] = [
+        (aggregate, "AggregateFolder", 1, None, None, None),
+        (user_root, "UserRootFolder", 1, None, None, None),
+        (library, "CollectionFolder", 1, Some(user_root), None, None),
+        (series, "Series", 1, Some(library), None, Some(library)),
+        (box_set, "BoxSet", 1, Some(library), None, Some(library)),
+        (season, "Season", 1, Some(series), None, Some(library)),
+        (leaf_played, "Movie", 0, Some(series), None, Some(library)),
+        (leaf_unplayed, "Movie", 0, Some(series), None, Some(library)),
+        (
+            episode,
+            "Episode",
+            0,
+            Some(series),
+            Some(season),
+            Some(library),
+        ),
+        (person_item, "Person", 0, None, None, None),
+        (
+            uuid::Uuid::from_u128(0xF531),
+            "Movie",
+            0,
+            Some(series),
+            None,
+            Some(library),
+        ),
+    ];
+    for (id, kind, is_folder, parent, season_id, top_parent) in items {
+        // The counted kinds compare against stored (fully-qualified) names.
+        let kind = match kind {
+            "Movie" => {
+                crate::item_type_lookup::stored_type_name(BaseItemKind::Movie).unwrap_or("Movie")
+            }
+            "Episode" => crate::item_type_lookup::stored_type_name(BaseItemKind::Episode)
+                .unwrap_or("Episode"),
+            other => other,
+        };
+        let mut insert = Sql::new(
+            r#"INSERT INTO "BaseItems"
+               ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+                "IsSeries", "IsVirtualItem", "Type", "ParentId", "SeasonId", "TopParentId")
+               VALUES (?, ?, 0, 0, 0, 0, 0, 0, ?, ?, ?, ?)"#,
+        );
+        insert
+            .bind(Value::Text(guid_to_db(id)))
+            .bind(Value::Integer(is_folder))
+            .bind(Value::Text(kind.to_owned()));
+        for column in [parent, season_id, top_parent] {
+            match column {
+                Some(v) => {
+                    insert.bind(Value::Text(guid_to_db(v)));
+                }
+                None => {
+                    insert.bind_typed(Value::Null, "text");
+                }
+            }
+        }
+        connection.execute(&insert).await.expect("item");
+    }
+    // Closures: every leaf under the series, its library and the aggregate.
+    for leaf in [leaf_played, leaf_unplayed, episode] {
+        for ancestor in [series, library, aggregate] {
+            let mut edge =
+                Sql::new(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?, ?)"#);
+            edge.bind(Value::Text(guid_to_db(leaf)))
+                .bind(Value::Text(guid_to_db(ancestor)));
+            connection.execute(&edge).await.expect("ancestor");
+        }
+    }
+    // The box set links the unplayed leaf.
+    let mut link = Sql::new(
+        r#"INSERT INTO "LinkedChildren" ("ParentId", "ChildId", "ChildType", "SortOrder")
+           VALUES (?, ?, 1, 0)"#,
+    );
+    link.bind(Value::Text(guid_to_db(box_set)))
+        .bind(Value::Text(guid_to_db(leaf_unplayed)));
+    connection.execute(&link).await.expect("link");
+    // Played state: the first leaf played, the second not.
+    for (leaf, played) in [(leaf_played, 1), (leaf_unplayed, 0)] {
+        let mut data = Sql::new(
+            r#"INSERT INTO "UserData"
+               ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
+                "PlaybackPositionTicks", "Played", "LastPlayedDate")
+               VALUES (?, ?, ?, 0, 0, 0, ?, '2024-01-01 00:00:00')"#,
+        );
+        data.bind(Value::Text(guid_to_db(leaf)))
+            .bind(Value::Text(guid_to_db(user_id)))
+            .bind(Value::Text(leaf.to_string()))
+            .bind(Value::Integer(played));
+        connection.execute(&data).await.expect("user data");
+    }
+    // One credit for the person-count leg.
+    let people_id = uuid::Uuid::from_u128(0xF540);
+    let mut person = Sql::new(
+        r#"INSERT INTO "Peoples" ("Id", "Name", "PersonType") VALUES (?, 'QA Person', ?)"#,
+    );
+    person
+        .bind(Value::Text(guid_to_db(people_id)))
+        .bind(Value::Integer(0));
+    connection.execute(&person).await.expect("person");
+    let mut credit = Sql::new(
+        r#"INSERT INTO "PeopleBaseItemMap" ("ItemId", "PeopleId", "Role", "ListOrder", "SortOrder")
+           VALUES (?, ?, '', 0, 0)"#,
+    );
+    credit
+        .bind(Value::Text(guid_to_db(leaf_played)))
+        .bind(Value::Text(guid_to_db(people_id)));
+    connection.execute(&credit).await.expect("credit");
+    drop(connection);
+
+    let service = FerrofinItemCountService::new(db.clone()).with_root_ids(RootFolderIds {
+        user_root,
+        aggregate,
+    });
+
+    // The batch/whole/linked/child builders, executed as the service
+    // executes them (neutral `Sql` on a `DbExec` connection). The service
+    // entry points themselves resolve the user's preferences through
+    // `Database::user_policy`, which still reads the SQLite pool directly
+    // and so cannot run on PostgreSQL yet; the statements are the same.
+    let dialect = db.dialect();
+    let page =
+        serde_json::to_string(&[guid_to_db(series), guid_to_db(box_set)]).expect("page json");
+    let mut connection = db.acquire().await.expect("acquire");
+    let mut total_sql = Sql::new(folder_leaf_count_sql(dialect));
+    total_sql.bind(Value::Text(page.clone()));
+    let totals: Vec<(String, i64)> = connection
+        .fetch_all(&total_sql)
+        .await
+        .expect("folder leaf total")
+        .iter()
+        .filter_map(|row| match (row.at(0), row.at(1)) {
+            (Some(Value::Text(id)), Some(Value::Integer(count))) => Some((id.clone(), *count)),
+            _ => None,
+        })
+        .collect();
+    let played_sql =
+        folder_played_count_query_sql(&page, &guid_to_db(user_id), dialect).expect("played arm");
+    let played_by_parent: std::collections::HashMap<String, i64> = connection
+        .fetch_all(&played_sql)
+        .await
+        .expect("folder leaf played")
+        .iter()
+        .filter_map(|row| match (row.at(0), row.at(1)) {
+            (Some(Value::Text(id)), Some(Value::Integer(count))) => Some((id.clone(), *count)),
+            _ => None,
+        })
+        .collect();
+    drop(connection);
+    let mut batch_rows: Vec<(String, i64, i64)> = totals
+        .iter()
+        .map(|(id, total)| {
+            (
+                id.clone(),
+                played_by_parent.get(id).copied().unwrap_or_default(),
+                *total,
+            )
+        })
+        .collect();
+    batch_rows.sort();
+
+    let fetch_pairs = |sql: Sql| async move {
+        let mut connection = db.acquire().await.expect("acquire");
+        let rows = connection.fetch_all(&sql).await.expect("count rows");
+        rows.iter()
+            .filter_map(|row| match (row.at(0), row.at(1)) {
+                (Some(Value::Text(id)), Some(Value::Integer(count))) => Some((id.clone(), *count)),
+                _ => None,
+            })
+            .collect::<Vec<(String, i64)>>()
+    };
+    let mut linked_sql = Sql::new(linked_count_sql(2, false, dialect));
+    for parent in [box_set, series] {
+        linked_sql.bind(Value::Text(guid_to_db(parent)));
+    }
+    let mut linked_rows = fetch_pairs(linked_sql).await;
+    linked_rows.sort();
+
+    let mut parent_sql = Sql::new(child_count_sql(ChildOf::Parent, 2, false, false, dialect));
+    for parent in [series, season] {
+        parent_sql.bind(Value::Text(guid_to_db(parent)));
+    }
+    let mut parent_rows = fetch_pairs(parent_sql).await;
+    parent_rows.sort();
+
+    let mut season_sql = Sql::new(child_count_sql(ChildOf::Season, 2, false, false, dialect));
+    for parent in [season, series] {
+        season_sql.bind(Value::Text(guid_to_db(parent)));
+    }
+    let mut season_rows = fetch_pairs(season_sql).await;
+    season_rows.sort();
+
+    let mut whole_played = Sql::new(whole_server_played_count_sql(dialect));
+    for bind in [aggregate, user_root, user_id, user_id] {
+        whole_played.bind(Value::Text(guid_to_db(bind)));
+    }
+    let mut whole_total = Sql::new(WHOLE_SERVER_TOTAL_COUNT_SQL);
+    for bind in [aggregate, user_root] {
+        whole_total.bind(Value::Text(guid_to_db(bind)));
+    }
+    let mut connection = db.acquire().await.expect("acquire");
+    let whole_played_count = connection
+        .fetch_all(&whole_played)
+        .await
+        .expect("whole played")
+        .first()
+        .and_then(|row| match row.at(0) {
+            Some(Value::Integer(count)) => Some(*count),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let whole_total_count = connection
+        .fetch_all(&whole_total)
+        .await
+        .expect("whole total")
+        .first()
+        .and_then(|row| match row.at(0) {
+            Some(Value::Integer(count)) => Some(*count),
+            _ => None,
+        })
+        .unwrap_or_default();
+    drop(connection);
+
+    // The `+Type` pin site: `append_predicates` over a neutral `Sql` with
+    // an `Ids` list, as `build_leaf_played_and_total_query_into` runs it.
+    // (The per-item service entry reaches this through descendant
+    // resolution, whose `json_each` is not yet dialect-branched.)
+    let mut typed_sql = Sql::new(
+        r#"SELECT COUNT(*) FROM "BaseItems" AS bi WHERE bi."Id" <> '00000000-0000-0000-0000-000000000000'"#,
+    );
+    let typed_filter = InternalItemsQuery {
+        item_ids: vec![leaf_played, leaf_unplayed],
+        include_item_types: vec![BaseItemKind::Movie],
+        ..InternalItemsQuery::default()
+    };
+    crate::translate_query::append_predicates(&mut typed_sql, &typed_filter);
+    let mut connection = db.acquire().await.expect("acquire");
+    let typed_count = connection
+        .fetch_all(&typed_sql)
+        .await
+        .expect("typed count")
+        .first()
+        .and_then(|row| match row.at(0) {
+            Some(Value::Integer(count)) => Some(*count),
+            _ => None,
+        })
+        .unwrap_or_default();
+    drop(connection);
+    let per_item = (typed_count, typed_count);
+
+    let scoped = InternalItemsQuery {
+        top_parent_ids: vec![library],
+        ..InternalItemsQuery::default()
+    };
+    let person_counts = service
+        .get_item_counts_for_name_items(
+            BaseItemKind::Person,
+            &[NameItemRow {
+                id: person_item,
+                name: Some("QA Person"),
+                clean_name: None,
+            }],
+            &[BaseItemKind::Movie],
+            &scoped,
+        )
+        .await
+        .expect("person counts");
+    let credited = person_counts
+        .get(&person_item)
+        .map_or(0, |counts| counts.movie_count);
+
+    (
+        batch_rows,
+        (whole_played_count, whole_total_count),
+        linked_rows,
+        parent_rows,
+        season_rows,
+        per_item,
+        credited,
+    )
+}
+
+#[tokio::test]
+async fn item_counts_run_on_both_backends() {
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let expected = exercise_item_counts(&sqlite).await;
+    // The batch: the series' three leaves (one played) and the box set's
+    // one linked leaf; the whole server counts the same three in its roots.
+    assert_eq!(expected.0.len(), 2, "batch rows: {:?}", expected.0);
+    assert!(
+        expected
+            .0
+            .iter()
+            .any(|(_, played, total)| *played == 1 && *total == 3),
+        "one series row played 1 of 3: {:?}",
+        expected.0
+    );
+    assert_eq!(expected.1, (1, 3), "whole-server played/total");
+    assert_eq!(expected.2.len(), 1, "linked rows: {:?}", expected.2);
+    assert_eq!(expected.3.len(), 1, "parent-arm rows: {:?}", expected.3);
+    assert_eq!(expected.4.len(), 1, "season-arm rows: {:?}", expected.4);
+    assert_eq!(expected.5, (2, 2), "typed ids count: {:?}", expected.5);
+    assert_eq!(expected.6, 1, "one credited movie in the library scope");
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let actual = exercise_item_counts(&test.db).await;
+    test.cleanup().await;
+    assert_eq!(expected, actual);
+}
+
 #[tokio::test]
 async fn count_children_runs_on_both_backends() {
     let sqlite = Database::connect_in_memory().await.expect("sqlite");

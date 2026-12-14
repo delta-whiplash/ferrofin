@@ -41,9 +41,12 @@ use crate::item_type_lookup::stored_type_name;
 use crate::translate_query::append_parental_restrictions;
 #[cfg(test)]
 use crate::translate_query::build_leaf_played_and_total_query;
+#[cfg(test)]
+use crate::translate_query::push_access_filter;
 use crate::translate_query::{
     ALTERNATE_VERSION_HIDDEN, QueryShape, QuerySink, TopParentTerm, alternate_version_hidden,
-    build_leaf_played_and_total_query_into, build_query, push_access_filter, push_is_played_by,
+    build_leaf_played_and_total_query_into, build_query, push_access_filter_with_dialect,
+    push_is_played_by,
 };
 
 /// Re-opens a bound aggregate and lets `push` add predicates before its
@@ -178,13 +181,15 @@ fn restrict_count_query_sql(
 fn access_filtered_count_query_sql(
     sql: Sql,
     filter: &InternalItemsQuery,
+    dialect: ferrofin_db::backend::DbDialect,
 ) -> Result<Sql, ServiceError> {
     before_group_by_sql(sql, |sink| {
-        push_access_filter(
+        push_access_filter_with_dialect(
             sink,
             filter,
             &filter.top_parent_ids,
             TopParentTerm::Residual,
+            dialect,
         );
     })
 }
@@ -241,7 +246,7 @@ fn accessible_item(has_user: bool) -> String {
 /// Which column ties a child to the parent it is counted under in
 /// `GetChildCountBatch`.
 #[derive(Clone, Copy)]
-enum ChildOf {
+pub(crate) enum ChildOf {
     /// Its `ParentId`, for every row not tied to a season.
     Parent,
     /// Its `SeasonId`: an episode is a child of its season even when it is
@@ -254,9 +259,21 @@ impl ChildOf {
     /// arms apart. The `+` pins the grouped column's own index: `"SeasonId"
     /// IS NULL` holds for most rows, so an index on it would walk nearly the
     /// whole table, and no later index or statistics may choose one.
-    fn column_and_term(self) -> (&'static str, &'static str) {
+    fn column_and_term(
+        self,
+        dialect: ferrofin_db::backend::DbDialect,
+    ) -> (&'static str, &'static str) {
         match self {
-            Self::Parent => ("ParentId", r#" AND +bi."SeasonId" IS NULL"#),
+            // The `+` is SQLite's plan pin on the text `SeasonId`; PostgreSQL
+            // has no unary `+` on text, so only SQLite gets it.
+            Self::Parent => (
+                "ParentId",
+                if dialect == ferrofin_db::backend::DbDialect::Sqlite {
+                    r#" AND +bi."SeasonId" IS NULL"#
+                } else {
+                    r#" AND bi."SeasonId" IS NULL"#
+                },
+            ),
             Self::Season => ("SeasonId", ""),
         }
     }
@@ -277,8 +294,14 @@ fn virtual_term(include_virtual: bool) -> &'static str {
 /// column. Merged alternates do not count (a season's `ChildCount` is its
 /// distinct episodes, not every version), nor does a stacked part or local
 /// version, which belongs to its owner.
-fn child_count_sql(child_of: ChildOf, n: usize, has_user: bool, include_virtual: bool) -> String {
-    let (column, term) = child_of.column_and_term();
+pub(crate) fn child_count_sql(
+    child_of: ChildOf,
+    n: usize,
+    has_user: bool,
+    include_virtual: bool,
+    dialect: ferrofin_db::backend::DbDialect,
+) -> String {
+    let (column, term) = child_of.column_and_term(dialect);
     format!(
         r#"SELECT bi."{column}", COUNT(*) FROM "BaseItems" bi
            WHERE {access}{term}{virtual} AND bi."{column}" IN ({})
@@ -292,17 +315,32 @@ fn child_count_sql(child_of: ChildOf, n: usize, has_user: bool, include_virtual:
 /// `GetChildCountBatch`'s `linkedCounts`: the `LinkedChildren` rows of `n`
 /// parents whose child is an [`accessible_item`] ("a linked child counts
 /// only when the item it points at is one the user may open").
-fn linked_count_sql(n: usize, has_user: bool) -> String {
-    format!(
-        // `CROSS JOIN` keeps the page's links as the outer loop, so each
-        // child is one primary-key probe.
-        r#"SELECT lc."ParentId", COUNT(*) FROM "LinkedChildren" lc
+pub(crate) fn linked_count_sql(
+    n: usize,
+    has_user: bool,
+    dialect: ferrofin_db::backend::DbDialect,
+) -> String {
+    match dialect {
+        ferrofin_db::backend::DbDialect::Sqlite => format!(
+            // `CROSS JOIN` keeps the page's links as the outer loop, so each
+            // child is one primary-key probe.
+            r#"SELECT lc."ParentId", COUNT(*) FROM "LinkedChildren" lc
            CROSS JOIN "BaseItems" bi ON bi."Id" = lc."ChildId"
            WHERE {access} AND lc."ParentId" IN ({})
            GROUP BY lc."ParentId""#,
-        placeholders(n),
-        access = accessible_item(has_user),
-    )
+            placeholders(n),
+            access = accessible_item(has_user),
+        ),
+        // PostgreSQL: CROSS JOIN takes no ON.
+        ferrofin_db::backend::DbDialect::Postgres => format!(
+            r#"SELECT lc."ParentId", COUNT(*) FROM "LinkedChildren" lc
+               CROSS JOIN "BaseItems" bi
+               WHERE bi."Id" = lc."ChildId" AND {access} AND lc."ParentId" IN ({})
+               GROUP BY lc."ParentId""#,
+            placeholders(n),
+            access = accessible_item(has_user),
+        ),
+    }
 }
 
 /// `GetMergedChildCounts`' child rows for `n` merged folders: the parent each
@@ -312,8 +350,9 @@ fn merged_children_sql(
     n: usize,
     has_user: bool,
     include_virtual: bool,
+    dialect: ferrofin_db::backend::DbDialect,
 ) -> String {
-    let (column, term) = child_of.column_and_term();
+    let (column, term) = child_of.column_and_term(dialect);
     format!(
         r#"SELECT bi."{column}", bi."Id", bi."PresentationUniqueKey" FROM "BaseItems" bi
            WHERE {access}{term}{virtual} AND bi."{column}" IN ({})"#,
@@ -562,7 +601,8 @@ impl FerrofinItemCountService {
             for t in &type_names {
                 statement.bind(DbValue::Text((*t).to_owned()));
             }
-            let restricted = access_filtered_count_query_sql(statement, access_filter)?;
+            let restricted =
+                access_filtered_count_query_sql(statement, access_filter, connection.dialect())?;
             for row in connection
                 .fetch_all(&restricted)
                 .await
@@ -638,7 +678,8 @@ impl FerrofinItemCountService {
             for t in &type_names {
                 statement.bind(DbValue::Text((*t).to_owned()));
             }
-            let restricted = access_filtered_count_query_sql(statement, access_filter)?;
+            let restricted =
+                access_filtered_count_query_sql(statement, access_filter, connection.dialect())?;
             for row in connection
                 .fetch_all(&restricted)
                 .await
@@ -804,11 +845,12 @@ fn tagged_series_episodes_query(
         sink.push(")");
     }
     sink.push(r#" AND bi."Type" = "#).push_bind_str(series);
-    push_access_filter(
+    push_access_filter_with_dialect(
         &mut sink,
         access_filter,
         &access_filter.top_parent_ids,
         TopParentTerm::Residual,
+        dialect,
     );
     sink.push(format!(
         r#") ts
@@ -816,11 +858,12 @@ fn tagged_series_episodes_query(
            WHERE bi."SeriesId" = ts."SeriesId" AND {type_pin}bi."Type" = "#
     ))
     .push_bind_str(episode);
-    push_access_filter(
+    push_access_filter_with_dialect(
         &mut sink,
         access_filter,
         &access_filter.top_parent_ids,
         TopParentTerm::Residual,
+        dialect,
     );
     sink.push(r#" GROUP BY ts."CleanValue""#);
     sink
@@ -1074,7 +1117,8 @@ impl ItemCountService for FerrofinItemCountService {
             for t in &type_names {
                 statement.bind(DbValue::Text((*t).to_owned()));
             }
-            let restricted = access_filtered_count_query_sql(statement, access_filter)?;
+            let restricted =
+                access_filtered_count_query_sql(statement, access_filter, connection.dialect())?;
             for row in connection
                 .fetch_all(&restricted)
                 .await
@@ -1240,7 +1284,7 @@ impl ItemCountService for FerrofinItemCountService {
         let ids: Vec<String> = members.iter().copied().map(guid_to_db).collect();
         let page = serde_json::to_string(&ids).map_err(ServiceError::backend_source)?;
 
-        let mut total_statement = Sql::new(folder_leaf_count_sql());
+        let mut total_statement = Sql::new(folder_leaf_count_sql(self.db.dialect()));
         total_statement.bind(DbValue::Text(page.clone()));
         let mut access_filter = InternalItemsQuery::default();
         access_filter.set_user(Arc::new(user.clone()));
@@ -1251,7 +1295,7 @@ impl ItemCountService for FerrofinItemCountService {
 
         // Played subset: the same branches, each leaf tested as played
         // (`folder_played_count_query`).
-        let played_statement = folder_played_count_query_sql(&page, &user.id)?;
+        let played_statement = folder_played_count_query_sql(&page, &user.id, self.db.dialect())?;
         let played_restricted =
             restrict_count_query_sql(played_statement, &access_filter, Some(r#"a."ItemId""#))?;
 
@@ -1421,14 +1465,29 @@ impl ItemCountService for FerrofinItemCountService {
             let n = chunk.len();
             for (sql, into) in [
                 (
-                    child_count_sql(ChildOf::Parent, n, has_user, include_virtual),
+                    child_count_sql(
+                        ChildOf::Parent,
+                        n,
+                        has_user,
+                        include_virtual,
+                        self.db.dialect(),
+                    ),
                     &mut hierarchical,
                 ),
                 (
-                    child_count_sql(ChildOf::Season, n, has_user, include_virtual),
+                    child_count_sql(
+                        ChildOf::Season,
+                        n,
+                        has_user,
+                        include_virtual,
+                        self.db.dialect(),
+                    ),
                     &mut seasons,
                 ),
-                (linked_count_sql(n, has_user), &mut linked),
+                (
+                    linked_count_sql(n, has_user, self.db.dialect()),
+                    &mut linked,
+                ),
             ] {
                 let mut statement = Sql::new(sql);
                 for id in &chunk {
@@ -1578,6 +1637,7 @@ impl FerrofinItemCountService {
                     chunk.len(),
                     access_filter.user.is_some(),
                     include_virtual,
+                    self.db.dialect(),
                 );
                 let mut statement = Sql::new(sql);
                 for id in &chunk {
@@ -1642,7 +1702,7 @@ impl FerrofinItemCountService {
     /// libraries hold 12,659.
     ///
     /// The total arm is [`WHOLE_SERVER_TOTAL_COUNT_SQL`], the played arm
-    /// [`WHOLE_SERVER_PLAYED_COUNT_SQL`]; read the latter's doc for why that
+    /// [`whole_server_played_count_sql`]; read the latter's doc for why that
     /// count is `DISTINCT` and drives from `UserData`.
     async fn whole_server_leaf_counts(
         &self,
@@ -1660,7 +1720,7 @@ impl FerrofinItemCountService {
         let total_restricted =
             restrict_count_query_sql(total_statement, &filter, Some(r#"anc."ItemId""#))?;
 
-        let mut played_statement = Sql::new(WHOLE_SERVER_PLAYED_COUNT_SQL);
+        let mut played_statement = Sql::new(whole_server_played_count_sql(self.db.dialect()));
         played_statement.bind(DbValue::Text(aggregate.clone()));
         played_statement.bind(DbValue::Text(user_root.clone()));
         played_statement.bind(DbValue::Text(user.id.clone()));
@@ -1781,7 +1841,8 @@ fn presentation_key_groups_sql(dialect: ferrofin_db::backend::DbDialect) -> Stri
                WHERE r."PresentationUniqueKey" <> '' AND +m."IsFolder""#
                 .to_owned()
         }
-        // PostgreSQL: the ids expand as text, and CROSS JOIN takes no ON.
+        // PostgreSQL: the ids expand as text, CROSS JOIN takes no ON, and
+        // the `+` pin is bigint, not boolean, after AND.
         ferrofin_db::backend::DbDialect::Postgres => {
             r#"SELECT r."Id" AS "FolderId", m."Id" AS "MemberId"
                FROM jsonb_array_elements_text(?1::jsonb) AS page(value)
@@ -1789,7 +1850,7 @@ fn presentation_key_groups_sql(dialect: ferrofin_db::backend::DbDialect) -> Stri
                CROSS JOIN "BaseItems" m
                WHERE r."Id" = page.value
                  AND m."PresentationUniqueKey" = r."PresentationUniqueKey"
-                 AND r."PresentationUniqueKey" <> '' AND +m."IsFolder""#
+                 AND r."PresentationUniqueKey" <> '' AND m."IsFolder" <> 0"#
                 .to_owned()
         }
     }
@@ -1888,9 +1949,9 @@ fn presentation_key_groups_sql(dialect: ferrofin_db::backend::DbDialect) -> Stri
 /// (`whole_server_leaf_counts`, the `AggregateFolder`'s counts) carried it,
 /// which meant a page holding both an ordinary folder and the aggregate counted
 /// them by two different rules.
-fn folder_leaf_count_sql() -> String {
+pub(crate) fn folder_leaf_count_sql(dialect: ferrofin_db::backend::DbDialect) -> String {
     format!(
-        r#"WITH page("Id") AS (SELECT value FROM json_each(?))
+        r#"WITH page("Id") AS (SELECT value FROM {})
            SELECT a."ParentItemId", COUNT(DISTINCT a."ItemId")
            FROM (SELECT anc."ParentItemId", anc."ItemId" FROM "AncestorIds" anc
                   WHERE anc."ParentItemId" IN (SELECT "Id" FROM page)
@@ -1908,7 +1969,8 @@ fn folder_leaf_count_sql() -> String {
                            AND bi."IsFolder" = 0
                            AND bi."IsVirtualItem" = 0{ALTERNATE_VERSION_HIDDEN}
                            AND (bi."OwnerId" IS NULL OR bi."ExtraType" IS NOT NULL))
-           GROUP BY a."ParentItemId""#
+           GROUP BY a."ParentItemId""#,
+        ferrofin_db::dialect::json_array_each("?", dialect)
     )
 }
 
@@ -1922,7 +1984,10 @@ fn folder_played_count_query(
     user_id: &str,
 ) -> Result<QueryBuilder<Sqlite>, ServiceError> {
     before_group_by(
-        sqlx::query(sqlx::AssertSqlSafe(folder_leaf_count_sql())).bind(page.to_owned()),
+        sqlx::query(sqlx::AssertSqlSafe(folder_leaf_count_sql(
+            ferrofin_db::backend::DbDialect::Sqlite,
+        )))
+        .bind(page.to_owned()),
         |qb| {
             qb.push(" AND ");
             push_is_played_by(qb, r#"a."ItemId""#, user_id);
@@ -1940,8 +2005,12 @@ fn folder_played_count_query(
 ///
 /// The head of both whole-server statements.
 /// [`folder_played_count_query`] over a neutral [`Sql`].
-fn folder_played_count_query_sql(page: &str, user_id: &str) -> Result<Sql, ServiceError> {
-    let mut sql = Sql::new(folder_leaf_count_sql());
+pub(crate) fn folder_played_count_query_sql(
+    page: &str,
+    user_id: &str,
+    dialect: ferrofin_db::backend::DbDialect,
+) -> Result<Sql, ServiceError> {
+    let mut sql = Sql::new(folder_leaf_count_sql(dialect));
     sql.bind(DbValue::Text(page.to_owned()));
     before_group_by_sql(sql, |sink| {
         sink.push(" AND ");
@@ -2007,9 +2076,11 @@ macro_rules! whole_server_roots {
 /// its own library ([`ALTERNATE_VERSION_HIDDEN`], as for any folder), and in
 /// the closure of one of the `whole_server_roots!`: one `AncestorIds`
 /// primary-key probe per played row, which leaves the driving side alone.
-const WHOLE_SERVER_PLAYED_COUNT_SQL: &str = concat!(
-    whole_server_roots!(),
-    r#",
+pub(crate) fn whole_server_played_count_sql(dialect: ferrofin_db::backend::DbDialect) -> String {
+    match dialect {
+        ferrofin_db::backend::DbDialect::Sqlite => concat!(
+            whole_server_roots!(),
+            r#",
    played("Id") AS (SELECT ud."ItemId" FROM "UserData" ud
                      WHERE ud."UserId" = ? AND ud."Played" = 1
                     UNION ALL
@@ -2021,12 +2092,38 @@ const WHOLE_SERVER_PLAYED_COUNT_SQL: &str = concat!(
    SELECT COUNT(DISTINCT bi."Id") FROM played
    CROSS JOIN "BaseItems" bi ON bi."Id" = played."Id"
    WHERE bi."IsFolder" = 0"#,
-    alternate_version_hidden!(),
-    r#"
+            alternate_version_hidden!(),
+            r#"
      AND bi."OwnerId" IS NULL AND bi."IsVirtualItem" = 0
      AND EXISTS (SELECT 1 FROM "AncestorIds" anc
                  WHERE anc."ItemId" = bi."Id" AND anc."ParentItemId" IN (SELECT "Id" FROM roots))"#
-);
+        )
+        .to_owned(),
+        // PostgreSQL: CROSS JOIN takes no ON.
+        ferrofin_db::backend::DbDialect::Postgres => concat!(
+            whole_server_roots!(),
+            r#",
+   played("Id") AS (SELECT ud."ItemId" FROM "UserData" ud
+                     WHERE ud."UserId" = ? AND ud."Played" = 1
+                    UNION ALL
+                    SELECT vl."ParentId" FROM "UserData" ud
+                      CROSS JOIN "LinkedChildren" vl
+                     WHERE vl."ChildId" = ud."ItemId"
+                       AND ud."UserId" = ? AND ud."Played" = 1
+                       AND vl."ChildType" IN (2, 3) -- LocalAlternateVersion, LinkedAlternateVersion
+                   )
+   SELECT COUNT(DISTINCT bi."Id") FROM played
+   CROSS JOIN "BaseItems" bi
+   WHERE bi."Id" = played."Id" AND bi."IsFolder" = 0"#,
+            alternate_version_hidden!(),
+            r#"
+     AND bi."OwnerId" IS NULL AND bi."IsVirtualItem" = 0
+     AND EXISTS (SELECT 1 FROM "AncestorIds" anc
+                 WHERE anc."ItemId" = bi."Id" AND anc."ParentItemId" IN (SELECT "Id" FROM roots))"#
+        )
+        .to_owned(),
+    }
+}
 
 /// The whole-server leaf count, the `AggregateFolder`'s total arm: the
 /// distinct countable leaves in the closures of the `whole_server_roots!`,
@@ -2035,7 +2132,7 @@ const WHOLE_SERVER_PLAYED_COUNT_SQL: &str = concat!(
 /// leaf by primary key, the `EXISTS` keeping `BaseItems."IsFolder"` from
 /// driving, as in [`folder_leaf_count_sql`]; `whole_server_leaf_counts_seek_from_the_roots`
 /// pins it.
-const WHOLE_SERVER_TOTAL_COUNT_SQL: &str = concat!(
+pub(crate) const WHOLE_SERVER_TOTAL_COUNT_SQL: &str = concat!(
     whole_server_roots!(),
     r#"
    SELECT COUNT(DISTINCT anc."ItemId") FROM "AncestorIds" anc
@@ -4823,11 +4920,23 @@ mod tests {
                     ] {
                         for (sql, index) in [
                             (
-                                child_count_sql(child_of, n, has_user, include_virtual),
+                                child_count_sql(
+                                    child_of,
+                                    n,
+                                    has_user,
+                                    include_virtual,
+                                    ferrofin_db::backend::DbDialect::Sqlite,
+                                ),
                                 count_index,
                             ),
                             (
-                                merged_children_sql(child_of, n, has_user, include_virtual),
+                                merged_children_sql(
+                                    child_of,
+                                    n,
+                                    has_user,
+                                    include_virtual,
+                                    ferrofin_db::backend::DbDialect::Sqlite,
+                                ),
                                 merged_index,
                             ),
                         ] {
@@ -4843,7 +4952,12 @@ mod tests {
                         }
                     }
                 }
-                let plan = query_plan(&db, &linked_count_sql(n, has_user), n).await;
+                let plan = query_plan(
+                    &db,
+                    &linked_count_sql(n, has_user, ferrofin_db::backend::DbDialect::Sqlite),
+                    n,
+                )
+                .await;
                 assert!(plan[0].starts_with("SEARCH lc USING"), "{plan:?}");
                 assert!(plan[0].ends_with("(ParentId=?)"), "{plan:?}");
                 assert_eq!(plan[1], format!("SEARCH bi {by_key}"), "{plan:?}");
@@ -4869,10 +4983,28 @@ mod tests {
         };
         assert!(crate::translate_query::has_parental_restrictions(&filter));
         for sql in [
-            child_count_sql(ChildOf::Parent, 2, true, false),
-            child_count_sql(ChildOf::Season, 2, true, false),
-            linked_count_sql(2, true),
-            merged_children_sql(ChildOf::Season, 2, true, false),
+            child_count_sql(
+                ChildOf::Parent,
+                2,
+                true,
+                false,
+                ferrofin_db::backend::DbDialect::Sqlite,
+            ),
+            child_count_sql(
+                ChildOf::Season,
+                2,
+                true,
+                false,
+                ferrofin_db::backend::DbDialect::Sqlite,
+            ),
+            linked_count_sql(2, true, ferrofin_db::backend::DbDialect::Sqlite),
+            merged_children_sql(
+                ChildOf::Season,
+                2,
+                true,
+                false,
+                ferrofin_db::backend::DbDialect::Sqlite,
+            ),
         ] {
             let mut query = sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(sql.clone()));
             for id in ["a", "b"] {
@@ -5169,7 +5301,12 @@ mod tests {
 
         for label in ["total", "played"] {
             let plan = if label == "total" {
-                query_plan(&db, &folder_leaf_count_sql(), 1).await
+                query_plan(
+                    &db,
+                    &folder_leaf_count_sql(ferrofin_db::backend::DbDialect::Sqlite),
+                    1,
+                )
+                .await
             } else {
                 built_plan(&db, folder_played_count_query("[]", "x").unwrap()).await
             };
@@ -6096,7 +6233,12 @@ mod tests {
     #[tokio::test]
     async fn whole_server_leaf_counts_seek_from_the_user() {
         let db = test_db().await;
-        let plan = query_plan(&db, WHOLE_SERVER_PLAYED_COUNT_SQL, 4).await;
+        let plan = query_plan(
+            &db,
+            &whole_server_played_count_sql(ferrofin_db::backend::DbDialect::Sqlite),
+            4,
+        )
+        .await;
         assert!(
             plan.iter().any(
                 |s| s.starts_with("SEARCH anc ") && s.contains("(ItemId=? AND ParentItemId=?)")
@@ -6139,7 +6281,8 @@ mod tests {
             i32::from(ferrofin_db::enums::LinkedChildType::LinkedAlternateVersion)
         );
         assert!(
-            WHOLE_SERVER_PLAYED_COUNT_SQL.contains(&version_types),
+            whole_server_played_count_sql(ferrofin_db::backend::DbDialect::Sqlite)
+                .contains(&version_types),
             "the version link types are LinkedChildType's"
         );
     }
