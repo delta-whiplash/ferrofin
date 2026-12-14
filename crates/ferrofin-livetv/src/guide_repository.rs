@@ -1350,6 +1350,17 @@ pub mod test_support {
             .map_err(db_err)
     }
 
+    /// [`total_changes`] on a guide write's neutral transaction: `0` on
+    /// PostgreSQL, which has no `total_changes()`.
+    pub async fn transaction_total_changes(
+        tx: &mut ferrofin_db::executor::DbTransaction,
+    ) -> Result<i64, ServiceError> {
+        match tx {
+            ferrofin_db::executor::DbTransaction::Sqlite(tx) => total_changes(tx).await,
+            ferrofin_db::executor::DbTransaction::Postgres(_) => Ok(0),
+        }
+    }
+
     /// Every channel's stored `DateCreated`.
     pub async fn channel_dates(db: &Database) -> Result<Vec<String>, ServiceError> {
         sqlx::query_scalar(r#"SELECT "DateCreated" FROM "FerrofinLiveTvChannels""#)

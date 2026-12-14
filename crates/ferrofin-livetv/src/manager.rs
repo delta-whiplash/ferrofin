@@ -16,12 +16,11 @@ use chrono::{DateTime, Utc};
 use ferrofin_db::Database;
 use ferrofin_db::backend::DbDialect;
 use ferrofin_db::dialect::{Sql, json_array_each, nocase};
-use ferrofin_db::executor::{DbExec, DbRow};
+use ferrofin_db::executor::{DbExec, DbRow, DbTransaction};
 use ferrofin_db::store::{datetime_to_db, guid_to_db, opt_datetime_to_db};
 use ferrofin_db::transfer::Value;
 use ferrofin_util::numeric_collation::invariant_numeric_cmp;
 use ferrofin_util::string_extensions::lower_invariant;
-use sqlx::{QueryBuilder, Sqlite};
 use uuid::Uuid;
 
 use ferrofin_db::entities::base_items::{BaseItemEntity, item_values_of};
@@ -42,7 +41,7 @@ use ferrofin_model::media_info::MediaProtocol;
 use ferrofin_model::querying::{ItemFields, QueryResult};
 use ferrofin_traits::drawing::ImageProcessor;
 use ferrofin_traits::dto::DtoService;
-use ferrofin_traits::error::{ServiceError, db_err};
+use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::{RecordingLibrary, SelfWrite, SelfWriteGuard, UserViewManager};
 use ferrofin_traits::media_encoding::MediaEncoder;
 use ferrofin_traits::options::{DtoOptions, InternalItemsQuery, ItemImageInfo};
@@ -415,6 +414,17 @@ const PROGRAM_UPSERT_CONFLICT: &str = r#" ON CONFLICT("Id") DO UPDATE SET
                        excluded."EpisodeNumber",excluded."ShowId",excluded."Etag",
                        excluded."Audio",excluded."IsHD",excluded."OriginalAirDate",
                        excluded."SeriesZap2It")"#;
+
+/// [`PROGRAM_UPSERT_CONFLICT`] as `dialect` spells it.
+///
+/// SQLite compares two row values NULL-safely with `IS NOT`; PostgreSQL's
+/// spelling of the same test is `IS DISTINCT FROM`.
+fn program_upsert_conflict(dialect: DbDialect) -> String {
+    match dialect {
+        DbDialect::Sqlite => PROGRAM_UPSERT_CONFLICT.to_owned(),
+        DbDialect::Postgres => PROGRAM_UPSERT_CONFLICT.replace(" IS NOT (", " IS DISTINCT FROM ("),
+    }
+}
 
 /// The on-disk locations the Live TV engine reads and writes.
 ///
@@ -2458,7 +2468,7 @@ impl FerrofinLiveTvManager {
         tuner_id: &str,
         channels: &[crate::tuner_host::TunerChannel],
     ) -> Result<Vec<String>, ServiceError> {
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.begin_write().await.map_err(exec_err)?;
 
         // `DateCreated` is bound for every row, but only a NEW channel keeps
         // it: the upsert's COALESCE holds an existing channel's first-seen
@@ -2471,12 +2481,19 @@ impl FerrofinLiveTvManager {
         // per channel.
         let rows_per_statement = ferrofin_db::BATCH_BIND_CHUNK / 14;
         for (chunk_index, chunk) in channels.chunks(rows_per_statement).enumerate() {
-            let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            let mut sql = Sql::new(
                 r#"INSERT INTO "FerrofinLiveTvChannels"
-                   ("Id","TunerHostId","TvgId","Name","Number","ImageUrl","ChannelType","StreamUrl","SortIndex","DateCreated","ExternalId","IsHd","VideoCodec","AudioCodec") "#,
+                   ("Id","TunerHostId","TvgId","Name","Number","ImageUrl","ChannelType","StreamUrl","SortIndex","DateCreated","ExternalId","IsHd","VideoCodec","AudioCodec") VALUES "#,
             );
+            for index in 0..chunk.len() {
+                if index > 0 {
+                    sql.push(",");
+                }
+                sql.push("(?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+            }
+            sql.push(CHANNEL_UPSERT_CONFLICT);
             let base = chunk_index * rows_per_statement;
-            qb.push_values(chunk.iter().enumerate(), |mut b, (offset, ch)| {
+            for (offset, ch) in chunk.iter().enumerate() {
                 // `GuideManager.GetChannel` stores the item under
                 // `GetInternalChannelId(serviceName, channelInfo.Id)`, where
                 // `channelInfo.Id` is the tuner's external id — a pure function
@@ -2486,28 +2503,28 @@ impl FerrofinLiveTvManager {
                 // favourites attached.
                 let id = guid_to_db(internal_channel_id(&ch.external_id));
                 let channel_type = if ch.is_radio { "Radio" } else { "Tv" };
-                let date_created = now.clone();
                 written.push(id.clone());
-                b.push_bind(id)
-                    .push_bind(tuner_id)
-                    .push_bind(&ch.guide_key)
-                    .push_bind(&ch.name)
-                    .push_bind(&ch.number)
-                    .push_bind(&ch.image_url)
-                    .push_bind(channel_type)
-                    .push_bind(&ch.url)
-                    .push_bind(i64::try_from(base + offset).unwrap_or(i64::MAX))
-                    .push_bind(date_created)
-                    .push_bind(&ch.external_id)
-                    .push_bind(ch.is_hd.map(i64::from))
-                    .push_bind(&ch.video_codec)
-                    .push_bind(&ch.audio_codec);
-            });
-            qb.push(CHANNEL_UPSERT_CONFLICT);
-            qb.build().execute(&mut *tx).await.map_err(db_err)?;
+                sql.bind(Value::Text(id))
+                    .bind(Value::Text(tuner_id.to_owned()))
+                    .bind(Value::Text(ch.guide_key.clone()))
+                    .bind(Value::Text(ch.name.clone()));
+                bind_optional_text(&mut sql, ch.number.as_deref());
+                bind_optional_text(&mut sql, ch.image_url.as_deref());
+                sql.bind(Value::Text(channel_type.to_owned()))
+                    .bind(Value::Text(ch.url.clone()))
+                    .bind(Value::Integer(
+                        i64::try_from(base + offset).unwrap_or(i64::MAX),
+                    ))
+                    .bind(Value::Text(now.clone()))
+                    .bind(Value::Text(ch.external_id.clone()));
+                bind_optional_int(&mut sql, ch.is_hd.map(i64::from));
+                bind_optional_text(&mut sql, ch.video_codec.as_deref());
+                bind_optional_text(&mut sql, ch.audio_codec.as_deref());
+            }
+            tx.execute(&sql).await.map_err(exec_err)?;
         }
 
-        tx.commit().await.map_err(db_err)?;
+        tx.commit().await.map_err(exec_err)?;
         Ok(written)
     }
 
@@ -3259,7 +3276,7 @@ const PROGRAM_ROWS_PER_STATEMENT: usize = ferrofin_db::BATCH_BIND_CHUNK / PROGRA
 /// Dropped without [`GuideWrite::finish`], the transaction rolls back: a
 /// provider whose airings could not all be read writes nothing.
 struct GuideWrite {
-    tx: sqlx::Transaction<'static, Sqlite>,
+    tx: DbTransaction,
     /// The instant a NEW airing is stamped with.
     now: String,
     /// Every airing written so far, with its listing's artwork. An id written
@@ -3271,12 +3288,9 @@ impl GuideWrite {
     /// Starts the write's transaction on the database's writer.
     async fn begin(db: &Database) -> Result<Self, ServiceError> {
         Ok(Self {
-            // Reads before it writes: lock first (see `Database::writer`).
-            tx: db
-                .writer()
-                .begin_with("BEGIN IMMEDIATE")
-                .await
-                .map_err(db_err)?,
+            // Reads before it writes: lock first where the backend has a
+            // single writer (`Database::begin_write`).
+            tx: db.begin_write().await.map_err(exec_err)?,
             now: datetime_to_db(Utc::now()),
             written: HashMap::new(),
         })
@@ -3287,56 +3301,61 @@ impl GuideWrite {
     async fn upsert(&mut self, rows: &mut Vec<ProgramRow<'_>>) -> Result<(), ServiceError> {
         while !rows.is_empty() {
             let take = rows.len().min(PROGRAM_ROWS_PER_STATEMENT);
-            let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            let mut sql = Sql::new(
                 r#"INSERT INTO "FerrofinLiveTvPrograms"
                    ("Id","ChannelId","StartDate","EndDate","Title","EpisodeTitle","Overview",
                     "Genres","ImageUrl","ProductionYear","EpisodeNum","IsNew","IsPremiere",
                     "IsRepeat","OfficialRating","IsMovie","IsSeries","IsNews","IsKids",
                     "IsSports","IsLive","ExternalId","ExternalSeriesId","SeasonNumber",
                     "EpisodeNumber","DateCreated","ShowId","Etag","Audio","IsHD",
-                    "OriginalAirDate","SeriesZap2It") "#,
+                    "OriginalAirDate","SeriesZap2It") VALUES "#,
             );
+            for index in 0..take {
+                if index > 0 {
+                    sql.push(",");
+                }
+                sql.push("(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+            }
+            sql.push(program_upsert_conflict(self.tx.dialect()));
             // Every row is stamped now; on a conflict the stored instant wins.
             let now = &self.now;
-            qb.push_values(&rows[..take], |mut b, row| {
+            for row in &rows[..take] {
                 let prog = &row.fields;
                 let class = &row.class;
-                let id = guid_to_db(row.id);
-                b.push_bind(&id)
-                    .push_bind(row.channel_id)
-                    .push_bind(&row.start)
-                    .push_bind(&row.end)
-                    .push_bind(prog.title)
-                    .push_bind(class.episode_title.as_deref())
-                    .push_bind(prog.overview)
-                    .push_bind(&row.genres)
-                    .push_bind(prog.image_url)
-                    .push_bind(prog.production_year)
-                    .push_bind(prog.episode_num)
-                    .push_bind(i32::from(prog.is_new))
-                    .push_bind(i32::from(prog.is_premiere))
-                    .push_bind(i32::from(class.is_repeat))
-                    .push_bind(prog.official_rating)
-                    .push_bind(i32::from(class.is_movie))
-                    .push_bind(i32::from(class.is_series))
-                    .push_bind(i32::from(class.is_news))
-                    .push_bind(i32::from(class.is_kids))
-                    .push_bind(i32::from(class.is_sports))
-                    .push_bind(i32::from(prog.is_live))
-                    .push_bind(&row.external_id)
-                    .push_bind(&class.external_series_id)
-                    .push_bind(class.season_number)
-                    .push_bind(class.episode_number)
-                    .push_bind(now)
-                    .push_bind(&class.show_id)
-                    .push_bind(&row.listing.etag)
-                    .push_bind(row.listing.audio)
-                    .push_bind(row.listing.is_hd.map(i32::from))
-                    .push_bind(&row.listing.original_air_date)
-                    .push_bind(&row.listing.series_zap2it);
-            });
-            qb.push(PROGRAM_UPSERT_CONFLICT);
-            qb.build().execute(&mut *self.tx).await.map_err(db_err)?;
+                sql.bind(Value::Text(guid_to_db(row.id)))
+                    .bind(Value::Text(row.channel_id.clone()))
+                    .bind(Value::Text(row.start.clone()));
+                bind_optional_text(&mut sql, row.end.as_deref());
+                sql.bind(Value::Text(prog.title.to_owned()));
+                bind_optional_text(&mut sql, class.episode_title.as_deref());
+                bind_optional_text(&mut sql, prog.overview);
+                bind_optional_text(&mut sql, row.genres.as_deref());
+                bind_optional_text(&mut sql, prog.image_url);
+                bind_optional_int(&mut sql, prog.production_year.map(i64::from));
+                bind_optional_text(&mut sql, prog.episode_num);
+                sql.bind(Value::Integer(i64::from(i32::from(prog.is_new))))
+                    .bind(Value::Integer(i64::from(i32::from(prog.is_premiere))))
+                    .bind(Value::Integer(i64::from(i32::from(class.is_repeat))));
+                bind_optional_text(&mut sql, prog.official_rating);
+                sql.bind(Value::Integer(i64::from(i32::from(class.is_movie))))
+                    .bind(Value::Integer(i64::from(i32::from(class.is_series))))
+                    .bind(Value::Integer(i64::from(i32::from(class.is_news))))
+                    .bind(Value::Integer(i64::from(i32::from(class.is_kids))))
+                    .bind(Value::Integer(i64::from(i32::from(class.is_sports))))
+                    .bind(Value::Integer(i64::from(i32::from(prog.is_live))));
+                bind_optional_text(&mut sql, row.external_id.as_deref());
+                bind_optional_text(&mut sql, class.external_series_id.as_deref());
+                bind_optional_int(&mut sql, class.season_number.map(i64::from));
+                bind_optional_int(&mut sql, class.episode_number.map(i64::from));
+                sql.bind(Value::Text(now.clone()))
+                    .bind(Value::Text(class.show_id.clone()));
+                bind_optional_text(&mut sql, row.listing.etag.as_deref());
+                bind_optional_int(&mut sql, row.listing.audio.map(i64::from));
+                bind_optional_int(&mut sql, row.listing.is_hd.map(i64::from));
+                bind_optional_text(&mut sql, row.listing.original_air_date.as_deref());
+                bind_optional_text(&mut sql, row.listing.series_zap2it.as_deref());
+            }
+            self.tx.execute(&sql).await.map_err(exec_err)?;
             self.written
                 .extend(rows.drain(..take).map(|row| (row.id, row.images)));
         }
@@ -3364,7 +3383,7 @@ impl GuideWrite {
             }
             crate::guide_repository::delete_programs_in(&mut self.tx, &left).await?;
         }
-        self.tx.commit().await.map_err(db_err)?;
+        self.tx.commit().await.map_err(exec_err)?;
         Ok(self.written)
     }
 }
@@ -8260,6 +8279,22 @@ impl SqlBind for Sql {
         self.push("?");
         self.bind(value.into_bind())
     }
+}
+
+/// Binds a nullable text value, naming its type on PostgreSQL.
+fn bind_optional_text(sql: &mut Sql, value: Option<&str>) {
+    match value {
+        Some(value) => sql.bind(Value::Text(value.to_owned())),
+        None => sql.bind_typed(Value::Null, "text"),
+    };
+}
+
+/// Binds a nullable integer value, naming its type on PostgreSQL.
+fn bind_optional_int(sql: &mut Sql, value: Option<i64>) {
+    match value {
+        Some(value) => sql.bind(Value::Integer(value)),
+        None => sql.bind_typed(Value::Null, "bigint"),
+    };
 }
 
 /// Emits `WHERE` for the first predicate of a query and `AND` for each one
@@ -16506,7 +16541,7 @@ mod tests {
     async fn a_guide_write_rewrites_only_the_airings_that_changed() {
         use super::{CategoryClasses, GuideWrite, XmltvProgramme, xmltv_program_rows};
         use crate::guide_repository::test_support::{
-            channel_ids, pin_program_dates, program_dates, program_rows, total_changes,
+            channel_ids, pin_program_dates, program_dates, program_rows, transaction_total_changes,
         };
 
         /// Writes `airing` in a guide write of its own, answering how many
@@ -16518,10 +16553,15 @@ mod tests {
         ) -> i64 {
             let classes = CategoryClasses::from_provider(&ListingsProviderInfo::default());
             let mut write = GuideWrite::begin(&mgr.db).await.expect("begin");
-            let before = total_changes(&mut write.tx).await.expect("changes");
+            let before = transaction_total_changes(&mut write.tx)
+                .await
+                .expect("changes");
             let mut rows: Vec<_> = xmltv_program_rows(airing, by_epg_channel, &classes).collect();
             write.upsert(&mut rows).await.expect("upsert");
-            let changed = total_changes(&mut write.tx).await.expect("changes") - before;
+            let changed = transaction_total_changes(&mut write.tx)
+                .await
+                .expect("changes")
+                - before;
             write
                 .finish(&[], &mut std::collections::HashSet::new())
                 .await
