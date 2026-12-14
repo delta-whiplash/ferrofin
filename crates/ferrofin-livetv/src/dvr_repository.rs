@@ -779,3 +779,594 @@ pub mod test_support {
         Ok(())
     }
 }
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use chrono::TimeZone as _;
+    use ferrofin_model::live_tv::BaseTimerInfoDto;
+
+    use super::*;
+
+    /// Names each PostgreSQL schema of this process apart.
+    static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
+
+    /// A PostgreSQL database for one test, with its schema name to clean up.
+    struct PostgresTest {
+        db: Database,
+        schema: String,
+        url: String,
+    }
+
+    impl PostgresTest {
+        /// Opens a PostgreSQL database whose schema is the translation of the
+        /// SQLite chain, or `None` without `FERROFIN_TEST_DATABASE_URL`.
+        async fn new() -> Option<Self> {
+            use sqlx::{AssertSqlSafe, Connection as _};
+
+            let url = std::env::var("FERROFIN_TEST_DATABASE_URL").ok()?;
+            let schema = format!(
+                "livetv_{}_{}",
+                std::process::id(),
+                NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed)
+            );
+            let mut admin = sqlx::PgConnection::connect(&url)
+                .await
+                .expect("admin connection");
+            for statement in [
+                format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"),
+                format!("CREATE SCHEMA \"{schema}\""),
+            ] {
+                sqlx::query(AssertSqlSafe(statement))
+                    .execute(&mut admin)
+                    .await
+                    .expect("admin statement");
+            }
+            let db = Database::connect_postgres_in_schema(&url, &schema)
+                .await
+                .expect("postgres database");
+            let sqlite = Database::connect_in_memory().await.expect("sqlite");
+            sqlite.run_migrations().await.expect("migrate");
+            let model = ferrofin_db::pg_schema::read_sqlite(sqlite.pool())
+                .await
+                .expect("read schema");
+            let mut connection = db.acquire().await.expect("acquire");
+            for statement in ferrofin_db::pg_schema::translate(&model) {
+                connection
+                    .execute(&Sql::new(statement))
+                    .await
+                    .expect("apply schema");
+            }
+            Some(Self { db, schema, url })
+        }
+
+        /// Drops the schema.
+        async fn cleanup(self) {
+            use sqlx::{AssertSqlSafe, Connection as _};
+            drop(self.db);
+            let Ok(mut admin) = sqlx::PgConnection::connect(&self.url).await else {
+                return;
+            };
+            sqlx::query(AssertSqlSafe(format!(
+                "DROP SCHEMA \"{}\" CASCADE",
+                self.schema
+            )))
+            .execute(&mut admin)
+            .await
+            .ok();
+        }
+    }
+
+    /// A migrated SQLite database.
+    async fn sqlite() -> Database {
+        let db = Database::connect_in_memory().await.expect("sqlite");
+        db.run_migrations().await.expect("migrate");
+        db
+    }
+
+    /// An instant on a fixed day, so both backends store the same text.
+    fn at(hour: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 1, 2, hour, 0, 0)
+            .single()
+            .expect("a valid instant")
+    }
+
+    /// A timer DTO with the fields the repository promotes.
+    fn timer(id: &str, program: Option<&str>, start: DateTime<Utc>) -> TimerInfoDto {
+        TimerInfoDto {
+            base: BaseTimerInfoDto {
+                id: Some(id.to_owned()),
+                channel_id: Uuid::from_u128(7),
+                program_id: program.map(str::to_owned),
+                name: Some(format!("name-{id}")),
+                start_date: start,
+                end_date: start + chrono::Duration::hours(1),
+                pre_padding_seconds: 5,
+                post_padding_seconds: 6,
+                ..BaseTimerInfoDto::default()
+            },
+            ..TimerInfoDto::default()
+        }
+    }
+
+    /// A series timer DTO.
+    fn series(id: &str) -> SeriesTimerInfoDto {
+        SeriesTimerInfoDto {
+            base: BaseTimerInfoDto {
+                id: Some(id.to_owned()),
+                channel_id: Uuid::from_u128(7),
+                program_id: Some(format!("program-{id}")),
+                name: Some(format!("series-{id}")),
+                ..BaseTimerInfoDto::default()
+            },
+            ..SeriesTimerInfoDto::default()
+        }
+    }
+
+    /// One labelled observation, so the two backends can be compared.
+    fn note(out: &mut Vec<String>, label: &str, value: impl std::fmt::Debug) {
+        out.push(format!("{label}: {value:?}"));
+    }
+
+    /// Runs the ported functions against `db` and returns what each answered,
+    /// one labelled line each, so the two backends can be compared.
+    #[allow(clippy::too_many_lines)] // one linear scenario over the repository
+    async fn exercise(db: &Database) -> Vec<String> {
+        let mut out = Vec::new();
+
+        // --- timers ---------------------------------------------------------
+        upsert_timer(db, &timer("timer-1", Some("Program-A"), at(1)), false)
+            .await
+            .expect("timer 1");
+        // The manual flag is sticky-true across updates.
+        upsert_timer(db, &timer("timer-1", Some("Program-A"), at(1)), true)
+            .await
+            .expect("timer 1 manual");
+        upsert_timer(db, &timer("timer-1", Some("Program-A"), at(1)), false)
+            .await
+            .expect("timer 1 again");
+        note(
+            &mut out,
+            "manual",
+            timer_is_manual(db, "timer-1").await.expect("manual"),
+        );
+        note(
+            &mut out,
+            "not-manual",
+            timer_is_manual(db, "timer-absent").await.expect("absent"),
+        );
+
+        // A second timer on another channel, scheduled by a series timer.
+        let mut second = timer("timer-2", Some("program-b"), at(2));
+        second.base.channel_id = Uuid::from_u128(8);
+        second.series_timer_id = Some("series-1".to_owned());
+        upsert_timer(db, &second, false).await.expect("timer 2");
+        // A third at the first one's start, also from the series timer.
+        let mut third = timer("timer-3", Some("program-c"), at(1));
+        third.series_timer_id = Some("series-1".to_owned());
+        upsert_timer(db, &third, false).await.expect("timer 3");
+
+        // Re-keying moves the row and its DTO, keeping the other columns.
+        rekey_timer(db, "timer-2", &timer("timer-2b", Some("program-b"), at(2)))
+            .await
+            .expect("rekey");
+        let mut ids = timer_ids_for_series(db, "series-1")
+            .await
+            .expect("series timers");
+        ids.sort();
+        note(&mut out, "series timer ids", ids);
+
+        let mut at_start = series_timers_at(db, "series-1", Uuid::from_u128(7), at(1))
+            .await
+            .expect("at");
+        at_start.sort();
+        note(&mut out, "series at", at_start);
+
+        // `timers_for_program` folds ASCII case, on either spelling.
+        let mut by_program = timers_for_program(db, "PROGRAM-A", Some("external-a"))
+            .await
+            .expect("program");
+        by_program.sort();
+        note(&mut out, "by program", by_program);
+        let mut by_external = timers_for_program(db, "nothing", Some("PROGRAM-B"))
+            .await
+            .expect("external");
+        by_external.sort();
+        note(&mut out, "by external", by_external);
+
+        // `scheduled_timers_for_programs` expands the JSON array bind and
+        // keeps StartDate order first.
+        let mut scheduled =
+            scheduled_timers_for_programs(db, &["PROGRAM-A".to_owned(), "program-b".to_owned()])
+                .await
+                .expect("scheduled");
+        note(
+            &mut out,
+            "scheduled first",
+            scheduled.first().map(|(id, _)| id.clone()),
+        );
+        scheduled.sort();
+        note(&mut out, "scheduled", scheduled);
+
+        // A completed timer leaves the scheduled list.
+        let mut completed = timer("timer-4", Some("program-a"), at(3));
+        completed.status = RecordingStatus::Completed;
+        upsert_timer(db, &completed, false).await.expect("timer 4");
+        note(
+            &mut out,
+            "scheduled after completion",
+            scheduled_timers_for_programs(db, &["program-a".to_owned()])
+                .await
+                .expect("scheduled again"),
+        );
+
+        // --- series timers --------------------------------------------------
+        upsert_series_timer(db, &series("series-1"), "external-1", Some("listing-1"))
+            .await
+            .expect("series 1");
+        note(
+            &mut out,
+            "series row",
+            series_timer_row(db, "series-1").await.expect("row"),
+        );
+        note(
+            &mut out,
+            "series absent",
+            series_timer_row(db, "series-x").await.expect("absent"),
+        );
+        let mut all = series_timer_rows(db).await.expect("rows");
+        all.sort();
+        note(&mut out, "series rows", all);
+        let mut listed = series_timer_series_ids(db).await.expect("ids");
+        listed.sort();
+        note(&mut out, "series ids", listed);
+        // An update without a series id drops it from that list.
+        upsert_series_timer(db, &series("series-1"), "external-1", None)
+            .await
+            .expect("series 1 again");
+        note(
+            &mut out,
+            "series ids after",
+            series_timer_series_ids(db).await.expect("ids again"),
+        );
+
+        // --- recordings -----------------------------------------------------
+        // A channel row, so the recording read's join finds a name.
+        let channel = Uuid::from_u128(7);
+        let mut channel_insert = Sql::new(
+            r#"INSERT INTO "FerrofinLiveTvChannels"
+               ("Id","TunerHostId","Name","StreamUrl") VALUES (?, ?, ?, ?)"#,
+        );
+        channel_insert
+            .bind(Value::Text(guid_to_db(channel)))
+            .bind(Value::Text("tuner-1".to_owned()))
+            .bind(Value::Text("Channel Seven".to_owned()))
+            .bind(Value::Text("http://tuner/7".to_owned()));
+        let mut connection = db.acquire_writer().await.expect("writer");
+        connection.execute(&channel_insert).await.expect("channel");
+        connection
+            .execute(&Sql::new(r#"DELETE FROM "FerrofinLiveTvRecordings""#))
+            .await
+            .expect("clear recordings");
+        drop(connection);
+
+        let recording = Uuid::from_u128(0xabc);
+        let mut info = crate::dvr::TimerRecordingInfo::from_timer(&timer("timer-1", None, at(1)));
+        info.is_movie = true;
+        info.overview = Some("A film".to_owned());
+        info.production_year = Some(1999);
+        info.season_number = Some(2);
+        info.episode_number = Some(3);
+        insert_recording(
+            db,
+            recording,
+            &info,
+            std::path::Path::new("/media/shows/a.ts"),
+            at(4),
+        )
+        .await
+        .expect("recording");
+        let row = recording_row(db, recording)
+            .await
+            .expect("row")
+            .expect("some");
+        note(
+            &mut out,
+            "recording",
+            (
+                row.id.clone(),
+                row.name.clone(),
+                row.status.clone(),
+                row.channel_name.clone(),
+                row.production_year,
+                row.season_number,
+                row.episode_number,
+                row.is_movie,
+            ),
+        );
+        note(
+            &mut out,
+            "recording absent",
+            recording_row(db, Uuid::from_u128(0))
+                .await
+                .expect("absent")
+                .is_some(),
+        );
+        let ids = |rows: Vec<RecordingRow>| {
+            let mut ids: Vec<String> = rows.into_iter().map(|row| row.id).collect();
+            ids.sort();
+            ids
+        };
+        note(
+            &mut out,
+            "in progress",
+            ids(recording_rows(
+                db,
+                &RecordingQuery {
+                    is_in_progress: Some(true),
+                    ..RecordingQuery::default()
+                },
+            )
+            .await
+            .expect("in progress")),
+        );
+        note(
+            &mut out,
+            "completed",
+            ids(recording_rows(
+                db,
+                &RecordingQuery {
+                    is_in_progress: Some(false),
+                    ..RecordingQuery::default()
+                },
+            )
+            .await
+            .expect("completed")),
+        );
+        note(
+            &mut out,
+            "by status",
+            ids(recording_rows(
+                db,
+                &RecordingQuery {
+                    status: Some(RecordingStatus::InProgress),
+                    ..RecordingQuery::default()
+                },
+            )
+            .await
+            .expect("status")),
+        );
+        note(
+            &mut out,
+            "by channel",
+            ids(recording_rows(
+                db,
+                &RecordingQuery {
+                    channel_id: Some(channel.to_string()),
+                    ..RecordingQuery::default()
+                },
+            )
+            .await
+            .expect("channel")),
+        );
+        note(
+            &mut out,
+            "by series timer",
+            ids(recording_rows(
+                db,
+                &RecordingQuery {
+                    series_timer_id: Some("series-1".to_owned()),
+                    ..RecordingQuery::default()
+                },
+            )
+            .await
+            .expect("series")),
+        );
+        note(
+            &mut out,
+            "by movie",
+            ids(recording_rows(
+                db,
+                &RecordingQuery {
+                    is_movie: Some(true),
+                    ..RecordingQuery::default()
+                },
+            )
+            .await
+            .expect("movie")),
+        );
+        note(
+            &mut out,
+            "by kids",
+            ids(recording_rows(
+                db,
+                &RecordingQuery {
+                    is_kids: Some(true),
+                    ..RecordingQuery::default()
+                },
+            )
+            .await
+            .expect("kids")),
+        );
+
+        // A second recording, then the ordered list (newest capture first).
+        let second_recording = Uuid::from_u128(0xabd);
+        let mut later =
+            crate::dvr::TimerRecordingInfo::from_timer(&timer("timer-3", Some("program-c"), at(2)));
+        later.is_program_series = true;
+        insert_recording(
+            db,
+            second_recording,
+            &later,
+            std::path::Path::new("/media/shows/b.ts"),
+            at(5),
+        )
+        .await
+        .expect("second recording");
+        note(
+            &mut out,
+            "newest first",
+            recording_rows(db, &RecordingQuery::default())
+                .await
+                .expect("all")
+                .iter()
+                .map(|row| row.id.clone())
+                .collect::<Vec<_>>(),
+        );
+
+        // Finishing one moves it out of progress and stores its path.
+        finish_recording(
+            db,
+            recording,
+            RecordingStatus::Completed,
+            Some("/media/shows/a.ts"),
+        )
+        .await
+        .expect("finish");
+        let finished = recording_row(db, recording)
+            .await
+            .expect("finished")
+            .expect("some");
+        note(
+            &mut out,
+            "finished",
+            (finished.status.clone(), finished.path.clone()),
+        );
+
+        // Deleting by path takes the finished one and leaves the capture.
+        delete_recordings_at(db, "/media/shows/a.ts/")
+            .await
+            .expect("delete at");
+        note(
+            &mut out,
+            "left after path delete",
+            ids(recording_rows(db, &RecordingQuery::default())
+                .await
+                .expect("left")),
+        );
+        delete_timer_recordings(db, "timer-3")
+            .await
+            .expect("delete timer recordings");
+        note(
+            &mut out,
+            "left after timer delete",
+            recording_rows(db, &RecordingQuery::default())
+                .await
+                .expect("left again")
+                .len(),
+        );
+        insert_recording(db, recording, &info, std::path::Path::new("/x"), at(6))
+            .await
+            .expect("re-insert");
+        delete_recording(db, recording).await.expect("delete");
+        note(
+            &mut out,
+            "left after id delete",
+            recording_rows(db, &RecordingQuery::default())
+                .await
+                .expect("empty")
+                .len(),
+        );
+
+        // --- tuner recount ---------------------------------------------------
+        note(
+            &mut out,
+            "tuner hosts before",
+            crate::guide_repository::tuner_hosts_exist(db)
+                .await
+                .expect("tuner hosts"),
+        );
+        let mut tuner = Sql::new(
+            r#"INSERT INTO "FerrofinLiveTvTunerHosts" ("Id","Url","Type","Data")
+               VALUES (?, ?, ?, ?)"#,
+        );
+        tuner
+            .bind(Value::Text("tuner-1".to_owned()))
+            .bind(Value::Text("http://tuner".to_owned()))
+            .bind(Value::Text("m3u".to_owned()))
+            .bind(Value::Text("{}".to_owned()));
+        let mut connection = db.acquire_writer().await.expect("writer");
+        connection.execute(&tuner).await.expect("tuner");
+        drop(connection);
+        note(
+            &mut out,
+            "tuner hosts after",
+            crate::guide_repository::tuner_hosts_exist(db)
+                .await
+                .expect("tuner hosts again"),
+        );
+
+        // --- fault injection -------------------------------------------------
+        // A corrupted stored row is still returned unparsed by the readers.
+        upsert_series_timer(db, &series("series-2"), "external-2", Some("listing-2"))
+            .await
+            .expect("series 2");
+        test_support::corrupt_series_timer_data(db, "series-2")
+            .await
+            .expect("corrupt series");
+        test_support::corrupt_timer_data(db, "timer-3")
+            .await
+            .expect("corrupt timer");
+        note(
+            &mut out,
+            "corrupt series",
+            series_timer_row(db, "series-2").await.expect("row"),
+        );
+        note(
+            &mut out,
+            "corrupt timer",
+            series_timers_at(db, "series-1", channel, at(1))
+                .await
+                .expect("at again"),
+        );
+        // Hiding the table makes a timer read fail; then it is restored.
+        test_support::set_timers_table_hidden(db, true)
+            .await
+            .expect("hide");
+        note(
+            &mut out,
+            "hidden is an error",
+            timer_is_manual(db, "timer-1").await.is_err(),
+        );
+        test_support::set_timers_table_hidden(db, false)
+            .await
+            .expect("restore");
+        note(
+            &mut out,
+            "restored",
+            timer_is_manual(db, "timer-1").await.expect("read again"),
+        );
+
+        out
+    }
+
+    #[tokio::test]
+    async fn dvr_rows_round_trip_on_both_backends() {
+        let sqlite = sqlite().await;
+        let expected = exercise(&sqlite).await;
+        assert!(
+            expected.contains(&"manual: true".to_owned()),
+            "the manual flag is sticky: {expected:?}"
+        );
+        assert!(
+            expected.contains(&"not-manual: false".to_owned()),
+            "{expected:?}"
+        );
+        assert!(
+            expected.contains(&"hidden is an error: true".to_owned()),
+            "{expected:?}"
+        );
+        assert!(
+            expected.contains(&"tuner hosts after: true".to_owned()),
+            "{expected:?}"
+        );
+
+        let Some(test) = PostgresTest::new().await else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        let actual = exercise(&test.db).await;
+        test.cleanup().await;
+        assert_eq!(expected, actual, "the DVR store answers the same on both");
+    }
+}
