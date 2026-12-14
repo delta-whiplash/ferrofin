@@ -41,7 +41,7 @@ PG-04 todo
 PG-05 todo
 PG-06 todo
 PG-07 todo
-PG-08 todo
+PG-08 proof
 PG-09 todo
 PG-10 todo
 PG-11 todo

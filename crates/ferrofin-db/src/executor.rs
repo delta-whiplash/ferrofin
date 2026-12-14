@@ -102,6 +102,18 @@ impl DbRow {
     }
 }
 
+/// The PostgreSQL advisory-lock key every [`Database::begin_write`]
+/// transaction takes first, standing in for SQLite's single writer under
+/// `BEGIN IMMEDIATE` (`PG-08`).
+///
+/// One fixed constant for the whole database, not a hash of anything: the lock
+/// is the writer itself, shared by every connection and every process that
+/// opens the database. `0x4645_5252_4f46_494e` is ASCII "FERROFIN", so a
+/// `pg_locks` dump is recognizable. It must never change: a rolling update
+/// runs the old and the new binary against one database, and a different key
+/// would let them write concurrently.
+const WRITER_LOCK_KEY: i64 = 0x4645_5252_4f46_494e;
+
 /// A pooled connection to either backend.
 #[derive(Debug)]
 pub enum DbConnection {
@@ -191,12 +203,23 @@ impl Database {
     /// read-then-write that must not race another writer.
     ///
     /// SQLite uses `BEGIN IMMEDIATE`, exactly as the request paths always
-    /// have. PostgreSQL takes a plain transaction for now: mapping
-    /// `BEGIN IMMEDIATE` onto its advisory lock is `PG-08`
-    /// (`docs/investigations/postgres-ha-distributed.md`), not in place yet.
+    /// have: it takes the database's write lock before the first read, so a
+    /// transaction that reads and then writes cannot fail its first write on
+    /// a snapshot another writer moved on (`SQLITE_BUSY_SNAPSHOT`).
+    ///
+    /// PostgreSQL has no `BEGIN IMMEDIATE`, so the same exclusivity is the
+    /// transaction-scoped advisory lock [`WRITER_LOCK_KEY`] taken as the
+    /// transaction's first statement (`PG-08`,
+    /// `docs/investigations/postgres-ha-distributed.md`): every
+    /// read-then-write transaction queues behind the one before it, on this
+    /// connection or another process's, and the lock is released at commit or
+    /// rollback (even when the process dies). Taking it before the first read
+    /// is what matters: under the default `READ COMMITTED`, each statement
+    /// reads the latest committed state, so once the lock is granted the
+    /// reads that follow see every earlier writer's commit.
     ///
     /// # Errors
-    /// A pool error.
+    /// A pool error, or an error taking the advisory lock.
     ///
     /// # Panics
     /// Only if the backend reported PostgreSQL but held no PostgreSQL pool,
@@ -206,12 +229,21 @@ impl Database {
             crate::backend::DatabaseBackend::Sqlite => Ok(DbTransaction::Sqlite(
                 self.writer().begin_with("BEGIN IMMEDIATE").await?,
             )),
-            crate::backend::DatabaseBackend::Postgres => Ok(DbTransaction::Postgres(
-                self.postgres_pool()
+            crate::backend::DatabaseBackend::Postgres => {
+                let mut transaction = self
+                    .postgres_pool()
                     .expect("backend said postgres")
                     .begin()
-                    .await?,
-            )),
+                    .await?;
+                // `BEGIN IMMEDIATE`'s write lock, as PostgreSQL's
+                // transaction-scoped advisory lock. It is the first statement,
+                // before any read, and it is held until commit or rollback.
+                sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                    .bind(WRITER_LOCK_KEY)
+                    .execute(&mut *transaction)
+                    .await?;
+                Ok(DbTransaction::Postgres(transaction))
+            }
         }
     }
 }
@@ -620,6 +652,134 @@ mod tests {
             .expect("postgres");
         exercise(&db).await;
         drop(db);
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+            .execute(&mut admin)
+            .await
+            .ok();
+    }
+
+    /// Reads the counter row inside `tx`.
+    async fn counter(tx: &mut DbTransaction) -> i64 {
+        let rows = tx
+            .fetch_all(&Sql::new(r#"SELECT "Value" FROM "Counter" WHERE "Id" = 1"#))
+            .await
+            .expect("read counter");
+        rows[0].integer("Value").expect("Value")
+    }
+
+    /// Writes the counter row inside `tx`.
+    async fn set_counter(tx: &mut DbTransaction, value: i64) {
+        let mut sql = Sql::new(r#"UPDATE "Counter" SET "Value" = ? WHERE "Id" = 1"#);
+        sql.bind(Value::Integer(value));
+        tx.execute(&sql).await.expect("write counter");
+    }
+
+    /// `PG-08`: on PostgreSQL, `begin_write` takes the writer advisory lock as
+    /// the transaction's first statement, so two read-then-write transactions
+    /// serialise. The second waits for the first to commit, then reads what the
+    /// first wrote (no lost update); a rollback releases the lock as a commit
+    /// does.
+    #[tokio::test]
+    async fn pg_08_begin_write_serializes_read_then_write() {
+        let Ok(url) = std::env::var("FERROFIN_TEST_DATABASE_URL") else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        let schema = format!("pg08_{}", std::process::id());
+        let mut admin = PgConnection::connect(&url).await.expect("admin");
+        for statement in [
+            format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"),
+            format!("CREATE SCHEMA \"{schema}\""),
+        ] {
+            sqlx::query(AssertSqlSafe(statement))
+                .execute(&mut admin)
+                .await
+                .expect("admin statement");
+        }
+        let first_db = Database::connect_postgres_in_schema(&url, &schema)
+            .await
+            .expect("postgres");
+        // A second handle is a second pool, like a second pod on one database.
+        let second_db = Database::connect_postgres_in_schema(&url, &schema)
+            .await
+            .expect("postgres");
+
+        let mut conn = first_db.acquire().await.expect("acquire");
+        conn.execute(&Sql::new(
+            r#"CREATE TABLE "Counter" ("Id" BIGINT PRIMARY KEY, "Value" BIGINT NOT NULL)"#,
+        ))
+        .await
+        .expect("create");
+        conn.execute(&Sql::new(
+            r#"INSERT INTO "Counter" ("Id", "Value") VALUES (1, 0)"#,
+        ))
+        .await
+        .expect("seed");
+        drop(conn);
+
+        // The first read-then-write transaction holds the writer lock across
+        // its read, as `BEGIN IMMEDIATE` holds SQLite's write lock.
+        let mut first = first_db.begin_write().await.expect("first begins");
+        assert_eq!(counter(&mut first).await, 0);
+
+        let (started, started_rx) = tokio::sync::oneshot::channel();
+        let mut second = tokio::spawn(async move {
+            started.send(()).expect("started signal");
+            let mut tx = second_db.begin_write().await.expect("second begins");
+            let seen = counter(&mut tx).await;
+            set_counter(&mut tx, seen + 1).await;
+            tx.commit().await.expect("second commits");
+            seen
+        });
+        started_rx.await.expect("second task started");
+
+        // The lock is held, so the second `begin_write` cannot return: no
+        // second writer runs beside the first (it would read 0 without it).
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut second)
+                .await
+                .is_err(),
+            "the second begin_write returned while the first held the writer lock"
+        );
+
+        set_counter(&mut first, 1).await;
+        first.commit().await.expect("first commits");
+
+        let seen_by_second = tokio::time::timeout(std::time::Duration::from_secs(30), second)
+            .await
+            .expect("the second finishes after the first commits")
+            .expect("second task");
+        assert_eq!(
+            seen_by_second, 1,
+            "the second read after the first committed"
+        );
+
+        let mut conn = first_db.acquire().await.expect("acquire");
+        let rows = conn
+            .fetch_all(&Sql::new(r#"SELECT "Value" FROM "Counter" WHERE "Id" = 1"#))
+            .await
+            .expect("read");
+        assert_eq!(rows[0].integer("Value"), Some(2), "both increments landed");
+        drop(conn);
+
+        // A rollback releases the lock too: the next begin_write would hang
+        // here if it did not.
+        first_db
+            .begin_write()
+            .await
+            .expect("third begins")
+            .rollback()
+            .await
+            .expect("third rolls back");
+        tokio::time::timeout(std::time::Duration::from_secs(30), first_db.begin_write())
+            .await
+            .expect("the rollback released the writer lock")
+            .expect("fourth begins")
+            .commit()
+            .await
+            .expect("fourth commits");
+
+        drop(first_db);
         sqlx::query(AssertSqlSafe(format!("DROP SCHEMA \"{schema}\" CASCADE")))
             .execute(&mut admin)
             .await
