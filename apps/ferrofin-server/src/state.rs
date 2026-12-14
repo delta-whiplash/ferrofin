@@ -416,13 +416,11 @@ impl ferrofin_core::system_manager::LibraryStorageProvider for VirtualFolderStor
 /// Whether the boot steps that still read through the single SQLite writer
 /// run on this database.
 ///
-/// They are the one-shot data repairs and the Live TV tuner seed. The repairs
-/// rewrite rows older builds wrote (a Jellyfin `CleanName`, a 10.11 sort key,
-/// a pre-unification person id); a PostgreSQL database is created fresh at
-/// this build's translated baseline or copied from an already-repaired SQLite
-/// one (`db-migrate`), so it holds no such rows. The Live TV store itself is
-/// not ported to PostgreSQL yet, so its read is skipped (the Refresh Guide
-/// task is then shown rather than hidden).
+/// They are the one-shot data repairs. The repairs rewrite rows older builds
+/// wrote (a Jellyfin `CleanName`, a 10.11 sort key, a pre-unification person
+/// id); a PostgreSQL database is created fresh at this build's translated
+/// baseline or copied from an already-repaired SQLite one (`db-migrate`), so
+/// it holds no such rows.
 fn runs_sqlite_boot_steps(db: &Database) -> bool {
     db.backend() == ferrofin_db::backend::DatabaseBackend::Sqlite
 }
@@ -2871,11 +2869,7 @@ pub async fn build_app_state(
         // "Refresh Guide" (Live TV category): the 24 h guide re-fetch, hidden
         // while no tuner host exists. One tuner-host read seeds the flag its
         // hidden rule polls, so the dashboard is right from the first paint.
-        // The Live TV store still reads through the SQLite pool, so on
-        // PostgreSQL the read is skipped and the task is shown.
-        if runs_sqlite_boot_steps(db)
-            && let Err(err) = live_tv.get_tuner_hosts().await
-        {
+        if let Err(err) = live_tv.get_tuner_hosts().await {
             // Only the task's hidden state depends on this; boot continues.
             tracing::warn!(%err, "could not seed the Live TV tuner-host flag");
         }
@@ -3026,24 +3020,18 @@ pub async fn build_app_state(
     live_tv_impl.set_dto(Arc::clone(&dto));
     // Re-arm every persisted recording timer (C# `TimerManager.RestartTimers`),
     // so a restart mid-schedule still records. Failing here must not stop the
-    // server: everything else about Live TV still works. The Live TV store
-    // still reads through the SQLite pool, so on PostgreSQL neither this nor
-    // the recordings folders run.
-    if runs_sqlite_boot_steps(db)
-        && let Err(err) = live_tv.start_dvr().await
-    {
+    // server: everything else about Live TV still works.
+    if let Err(err) = live_tv.start_dvr().await {
         tracing::warn!(%err, "could not restart the Live TV recording timers");
     }
     // `RecordingsHost.StartAsync`'s other half. A folder it adds becomes a
     // library (written to disk, the library monitor's restart asked for, a
     // scan queued), none of which boot waits for.
-    if runs_sqlite_boot_steps(db) {
-        let recordings = Arc::clone(&live_tv);
-        background.push(tokio::spawn(tracing::Instrument::instrument(
-            async move { recordings.create_recording_folders().await },
-            tracing::info_span!(parent: None, "recording_folders", trigger = "startup"),
-        )));
-    }
+    let recordings = Arc::clone(&live_tv);
+    background.push(tokio::spawn(tracing::Instrument::instrument(
+        async move { recordings.create_recording_folders().await },
+        tracing::info_span!(parent: None, "recording_folders", trigger = "startup"),
+    )));
 
     // ---- sessions + tv_series (consume dto) -------------------------------
     // The session message bus is created here (not with SyncPlay below) because
