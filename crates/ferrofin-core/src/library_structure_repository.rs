@@ -156,7 +156,7 @@ pub(crate) async fn preserve_children(
 /// parent, with no parent when the aggregate root is not there yet. An existing
 /// row stays as it is. `dates` are its `DateCreated` and `DateModified`.
 async fn ensure_location(
-    connection: &mut sqlx::SqliteConnection,
+    connection: &mut dyn DbExec,
     id: Uuid,
     aggregate: Option<&str>,
     location: &str,
@@ -167,38 +167,59 @@ async fn ensure_location(
         .file_name()
         .and_then(|v| v.to_str())
         .unwrap_or(location);
-    sqlx::query(
-            concat!(
-                r#"INSERT INTO "BaseItems" (
+    let mut sql = Sql::new(concat!(
+        r#"INSERT INTO "BaseItems" (
                 "Id", "Type", "Name", "SortName", "CleanName", "Path", "ParentId", "TopParentId",
                 "PresentationUniqueKey", "DateCreated", "DateModified", "DateLastSaved",
                 "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem",
                 "UnratedType", "#,
-                crate::item_persistence_service::unset_columns!(),
-                r#"
+        crate::item_persistence_service::unset_columns!(),
+        r#"
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?1, ?8, ?9, ?10, ?11, 1, 0, 0, 0, 0, 0, 0, ?12, "#,
-                crate::item_persistence_service::unset_values!(),
-                r#")
+        crate::item_persistence_service::unset_values!(),
+        r#")
             ON CONFLICT("Id") DO NOTHING"#
-            ),
-        ).bind(&folder).bind(stored_type_name(BaseItemKind::Folder).unwrap_or_default())
-            .bind(name)
-            .bind(crate::kinds::saved_sort_name(BaseItemKind::Folder, name, None))
-            .bind(crate::text_util::get_clean_value(name))
-            .bind(location).bind(aggregate).bind(id.simple().to_string())
-            .bind(datetime_to_db(dates.0)).bind(datetime_to_db(dates.1))
-            .bind(datetime_to_db(Utc::now()))
-            .bind(crate::item_persistence_service::unrated_type_name(BaseItemKind::Folder))
-            .execute(&mut *connection).await.map_err(db_err)?;
-    if let Some(aggregate) = aggregate {
-        sqlx::query(
-            r#"INSERT OR IGNORE INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?, ?)"#,
-        )
-        .bind(&folder)
-        .bind(aggregate)
-        .execute(&mut *connection)
+    ));
+    sql.bind(Value::Text(folder.clone()));
+    sql.bind(Value::Text(
+        stored_type_name(BaseItemKind::Folder)
+            .unwrap_or_default()
+            .to_owned(),
+    ));
+    sql.bind(Value::Text(name.to_owned()));
+    sql.bind(Value::Text(crate::kinds::saved_sort_name(
+        BaseItemKind::Folder,
+        name,
+        None,
+    )));
+    sql.bind(Value::Text(crate::text_util::get_clean_value(name)));
+    sql.bind(Value::Text(location.to_owned()));
+    match aggregate {
+        Some(aggregate) => sql.bind(Value::Text(aggregate.to_owned())),
+        None => sql.bind_typed(Value::Null, "text"),
+    };
+    sql.bind(Value::Text(id.simple().to_string()));
+    sql.bind(Value::Text(datetime_to_db(dates.0)));
+    sql.bind(Value::Text(datetime_to_db(dates.1)));
+    sql.bind(Value::Text(datetime_to_db(Utc::now())));
+    sql.bind(Value::Text(
+        crate::item_persistence_service::unrated_type_name(BaseItemKind::Folder),
+    ));
+    connection
+        .execute(&sql)
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    if let Some(aggregate) = aggregate {
+        let mut sql = Sql::new(insert_or_ignore(
+            r#"INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?, ?)"#,
+            connection.dialect(),
+        ));
+        sql.bind(Value::Text(folder));
+        sql.bind(Value::Text(aggregate.to_owned()));
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
     }
     Ok(())
 }
@@ -214,9 +235,14 @@ pub(crate) async fn insert_location_folder(
     dates: (DateTime<Utc>, DateTime<Utc>),
 ) -> Result<(), ServiceError> {
     let aggregate = aggregate.map(guid_to_db);
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db
+        .begin()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     ensure_location(&mut tx, id, aggregate.as_deref(), location, dates).await?;
-    tx.commit().await.map_err(db_err)
+    tx.commit()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))
 }
 
 /// A folder row as a library lookup needs it.
