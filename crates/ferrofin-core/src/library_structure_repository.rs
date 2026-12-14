@@ -701,6 +701,9 @@ pub(crate) async fn user_data_row(db: &Database, item: Uuid) -> (String, bool, b
 
 #[cfg(test)]
 mod tests {
+    use chrono::TimeZone as _;
+    use ferrofin_db::executor::DbConnection;
+
     use super::*;
     use crate::test_support::{fetch_item, save_item, seed_named_item, test_db};
 
@@ -747,6 +750,501 @@ mod tests {
         assert_eq!(
             fetch_item(&db, folder).await.path.as_deref(),
             Some("%AppDataPath%/livetv/recordings")
+        );
+    }
+
+    /// Seeds one minimal `BaseItems` row through the neutral executor.
+    #[allow(clippy::too_many_arguments)] // one argument per stored column read back
+    async fn seed_item(
+        connection: &mut DbConnection,
+        id: Uuid,
+        kind: BaseItemKind,
+        is_folder: bool,
+        name: Option<&str>,
+        sort_name: Option<&str>,
+        path: Option<&str>,
+        parent: Option<Uuid>,
+        top_parent: Option<Uuid>,
+        data: Option<&str>,
+    ) {
+        let mut insert = Sql::new(
+            r#"INSERT INTO "BaseItems"
+               ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+                "IsSeries", "IsVirtualItem", "Type", "Name", "SortName", "Path",
+                "ParentId", "TopParentId", "Data")
+               VALUES (?, ?, 0, 0, 0, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?)"#,
+        );
+        insert.bind(Value::Text(guid_to_db(id)));
+        insert.bind(Value::Integer(i64::from(i32::from(is_folder))));
+        insert.bind(Value::Text(
+            stored_type_name(kind).unwrap_or_default().to_owned(),
+        ));
+        for value in [name, sort_name, path] {
+            match value {
+                Some(value) => insert.bind(Value::Text(value.to_owned())),
+                None => insert.bind_typed(Value::Null, "text"),
+            };
+        }
+        for value in [parent, top_parent] {
+            match value {
+                Some(value) => insert.bind(Value::Text(guid_to_db(value))),
+                None => insert.bind_typed(Value::Null, "text"),
+            };
+        }
+        match data {
+            Some(data) => insert.bind(Value::Text(data.to_owned())),
+            None => insert.bind_typed(Value::Null, "text"),
+        };
+        connection.execute(&insert).await.expect("seed item");
+    }
+
+    /// `(ParentId, TopParentId, Path)` of `id`, if its row is there.
+    async fn read_item(
+        connection: &mut DbConnection,
+        id: Uuid,
+    ) -> Option<(Option<String>, Option<String>, Option<String>)> {
+        let mut select =
+            Sql::new(r#"SELECT "ParentId", "TopParentId", "Path" FROM "BaseItems" WHERE "Id" = ?"#);
+        select.bind(Value::Text(guid_to_db(id)));
+        let rows = connection.fetch_all(&select).await.expect("read item");
+        rows.first().map(|row| {
+            (
+                row.text("ParentId").map(str::to_owned),
+                row.text("TopParentId").map(str::to_owned),
+                row.text("Path").map(str::to_owned),
+            )
+        })
+    }
+
+    /// The ancestors stored for `id`, sorted.
+    async fn read_ancestors(connection: &mut DbConnection, id: Uuid) -> Vec<String> {
+        let mut select =
+            Sql::new(r#"SELECT "ParentItemId" FROM "AncestorIds" WHERE "ItemId" = ? ORDER BY 1"#);
+        select.bind(Value::Text(guid_to_db(id)));
+        connection
+            .fetch_all(&select)
+            .await
+            .expect("read ancestors")
+            .iter()
+            .filter_map(|row| row.text("ParentItemId").map(str::to_owned))
+            .collect()
+    }
+
+    /// Runs every ported function against `db` and returns labelled
+    /// observations, so the two backends can be compared.
+    #[allow(clippy::too_many_lines)] // one linear scenario over the repository
+    async fn exercise_library_structure(db: &Database) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut note = |label: &str, value: String| out.push(format!("{label}: {value}"));
+        let (agg, f1, f2, cf_root, movie) = (
+            Uuid::from_u128(0x1001),
+            Uuid::from_u128(0x1002),
+            Uuid::from_u128(0x1003),
+            Uuid::from_u128(0x1004),
+            Uuid::from_u128(0x1005),
+        );
+        let mut connection = db.acquire_writer().await.expect("writer");
+        seed_item(
+            &mut connection,
+            agg,
+            BaseItemKind::AggregateFolder,
+            true,
+            Some("root"),
+            Some("root"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        seed_item(
+            &mut connection,
+            f1,
+            BaseItemKind::Folder,
+            true,
+            Some("B"),
+            Some("b"),
+            Some("/media/b"),
+            Some(agg),
+            Some(agg),
+            None,
+        )
+        .await;
+        seed_item(
+            &mut connection,
+            f2,
+            BaseItemKind::Folder,
+            true,
+            Some("A"),
+            Some("a"),
+            Some("/media/a"),
+            Some(agg),
+            Some(agg),
+            None,
+        )
+        .await;
+        seed_item(
+            &mut connection,
+            cf_root,
+            BaseItemKind::CollectionFolder,
+            true,
+            Some("C"),
+            Some("c"),
+            Some("/media/c"),
+            Some(agg),
+            Some(agg),
+            None,
+        )
+        .await;
+        seed_item(
+            &mut connection,
+            movie,
+            BaseItemKind::Movie,
+            false,
+            Some("M"),
+            Some("m"),
+            Some("/media/m"),
+            Some(agg),
+            Some(agg),
+            None,
+        )
+        .await;
+        drop(connection);
+
+        // Folder lookups: the collection folder and the movie are no root
+        // child folders, and SortName order is kept.
+        let roots = root_child_folders(db, agg).await.expect("root folders");
+        note(
+            "root folders",
+            format!(
+                "{:?}",
+                roots
+                    .iter()
+                    .map(|row| (row.id.clone(), row.path.clone(), row.name.clone()))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        let by_kind = folder_of_kind(db, f1, BaseItemKind::Folder)
+            .await
+            .expect("folder of kind");
+        note("folder of kind", format!("{by_kind:?}"));
+        let wrong_kind = folder_of_kind(db, f1, BaseItemKind::Movie)
+            .await
+            .expect("wrong kind");
+        note("wrong kind is none", format!("{}", wrong_kind.is_none()));
+        let at_token = folder_at(db, BaseItemKind::Folder, "/nope", "/media/b")
+            .await
+            .expect("folder at token");
+        note(
+            "folder at token",
+            format!("{}", at_token.is_some_and(|row| row.id == guid_to_db(f1))),
+        );
+
+        // Location folders: an existing row stays, with or without a parent.
+        let (loc1, loc2) = (Uuid::from_u128(0x1010), Uuid::from_u128(0x1011));
+        let dates = (
+            Utc.with_ymd_and_hms(2026, 1, 2, 3, 0, 0)
+                .single()
+                .expect("a valid instant"),
+            Utc.with_ymd_and_hms(2026, 1, 2, 4, 0, 0)
+                .single()
+                .expect("a valid instant"),
+        );
+        for _ in 0..2 {
+            insert_location_folder(db, loc1, Some(agg), "/media/lib1", dates)
+                .await
+                .expect("insert location");
+        }
+        insert_location_folder(db, loc2, None, "/media/lib2", dates)
+            .await
+            .expect("insert orphan location");
+        let mut connection = db.acquire().await.expect("acquire");
+        note(
+            "loc1 fields",
+            format!("{:?}", read_item(&mut connection, loc1).await),
+        );
+        note(
+            "loc2 fields",
+            format!("{:?}", read_item(&mut connection, loc2).await),
+        );
+        note(
+            "loc1 ancestors",
+            format!("{:?}", read_ancestors(&mut connection, loc1).await),
+        );
+        note(
+            "loc2 ancestors",
+            format!("{:?}", read_ancestors(&mut connection, loc2).await),
+        );
+        drop(connection);
+
+        // Preservation: a library child and its grandchild move under the
+        // folder derived from their location, ancestors included.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = crate::app_paths::test_paths(tmp.path());
+        let expander =
+            crate::virtual_paths::VirtualPathExpander::from_paths(std::sync::Arc::clone(&paths));
+        let (library, child, grandchild) = (
+            Uuid::from_u128(0x1020),
+            Uuid::from_u128(0x1021),
+            Uuid::from_u128(0x1022),
+        );
+        let location = "/media/recordings-libstruct";
+        let data = serde_json::json!({ "PhysicalLocationsList": [location] }).to_string();
+        let mut connection = db.acquire_writer().await.expect("writer");
+        seed_item(
+            &mut connection,
+            library,
+            BaseItemKind::CollectionFolder,
+            true,
+            Some("Recs"),
+            Some("recs"),
+            None,
+            Some(agg),
+            Some(agg),
+            Some(&data),
+        )
+        .await;
+        seed_item(
+            &mut connection,
+            child,
+            BaseItemKind::Movie,
+            false,
+            Some("Rec"),
+            Some("rec"),
+            Some("/media/recordings-libstruct/Rec/Rec.ts"),
+            Some(library),
+            Some(library),
+            None,
+        )
+        .await;
+        seed_item(
+            &mut connection,
+            grandchild,
+            BaseItemKind::Movie,
+            false,
+            Some("Sub"),
+            Some("sub"),
+            None,
+            Some(child),
+            Some(library),
+            None,
+        )
+        .await;
+        drop(connection);
+        let mode = IdDerivation::LegacyLowercase;
+        preserve_children(db, library, agg, &mode, &expander)
+            .await
+            .expect("preserved");
+        let folder = derive_item_id_with(&mode, BaseItemKind::Folder, location).expect("id");
+        let mut connection = db.acquire().await.expect("acquire");
+        note(
+            "child fields",
+            format!("{:?}", read_item(&mut connection, child).await),
+        );
+        note(
+            "grandchild fields",
+            format!("{:?}", read_item(&mut connection, grandchild).await),
+        );
+        note(
+            "folder fields",
+            format!("{:?}", read_item(&mut connection, folder).await),
+        );
+        note(
+            "child ancestors",
+            format!("{:?}", read_ancestors(&mut connection, child).await),
+        );
+        drop(connection);
+
+        // The merge: the retired container's child, user data and one image
+        // move; an image type the library already has does not.
+        let (old, fold, lib, mchild, user) = (
+            Uuid::from_u128(0x1030),
+            Uuid::from_u128(0x1031),
+            Uuid::from_u128(0x1032),
+            Uuid::from_u128(0x1033),
+            Uuid::from_u128(0x1034),
+        );
+        let mut connection = db.acquire_writer().await.expect("writer");
+        seed_item(
+            &mut connection,
+            old,
+            BaseItemKind::Folder,
+            true,
+            Some("Old"),
+            Some("old"),
+            None,
+            Some(agg),
+            Some(agg),
+            None,
+        )
+        .await;
+        seed_item(
+            &mut connection,
+            fold,
+            BaseItemKind::Folder,
+            true,
+            Some("Fold"),
+            Some("fold"),
+            Some("/media/fold"),
+            Some(agg),
+            Some(agg),
+            None,
+        )
+        .await;
+        seed_item(
+            &mut connection,
+            lib,
+            BaseItemKind::CollectionFolder,
+            true,
+            Some("Lib"),
+            Some("lib"),
+            None,
+            Some(agg),
+            Some(agg),
+            None,
+        )
+        .await;
+        seed_item(
+            &mut connection,
+            mchild,
+            BaseItemKind::Movie,
+            false,
+            Some("Kid"),
+            Some("kid"),
+            Some("/media/kid"),
+            Some(old),
+            Some(old),
+            None,
+        )
+        .await;
+        let mut insert_user = Sql::new(
+            r#"INSERT INTO "Users"
+               ("Id", "AuthenticationProviderId", "DisplayCollectionsView", "DisplayMissingEpisodes",
+                "EnableAutoLogin", "EnableLocalPassword", "EnableNextEpisodeAutoPlay",
+                "EnableUserPreferenceAccess", "HidePlayedInLatest", "InternalId",
+                "InvalidLoginAttemptCount", "MaxActiveSessions", "MustUpdatePassword",
+                "PasswordResetProviderId", "PlayDefaultAudioTrack", "RememberAudioSelections",
+                "RememberSubtitleSelections", "RowVersion", "SubtitleMode", "SyncPlayAccess", "Username", "NormalizedUsername")
+               VALUES (?, 'Default', 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 'Default', 0, 0, 0, 0, 0, 0, ?, ?)"#,
+        );
+        insert_user.bind(Value::Text(guid_to_db(user)));
+        insert_user.bind(Value::Text("qa-libstruct".to_owned()));
+        insert_user.bind(Value::Text("qa-libstruct".to_owned()));
+        connection.execute(&insert_user).await.expect("user");
+        let mut insert_data = Sql::new(
+            r#"INSERT INTO "UserData"
+               ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
+                "PlaybackPositionTicks", "Played")
+               VALUES (?, ?, 'customkey', 0, 0, 0, 0)"#,
+        );
+        insert_data.bind(Value::Text(guid_to_db(old)));
+        insert_data.bind(Value::Text(guid_to_db(user)));
+        connection.execute(&insert_data).await.expect("user data");
+        for (image_id, item, image_type) in [
+            ("img-old-1", old, 1_i64),
+            ("img-old-2", old, 2),
+            ("img-lib-2", lib, 2),
+        ] {
+            let mut insert_image = Sql::new(
+                r#"INSERT INTO "BaseItemImageInfos"
+                   ("Id", "Height", "ImageType", "ItemId", "Path", "Width")
+                   VALUES (?, 1, ?, ?, '/img.png', 1)"#,
+            );
+            insert_image.bind(Value::Text(image_id.to_owned()));
+            insert_image.bind(Value::Integer(image_type));
+            insert_image.bind(Value::Text(guid_to_db(item)));
+            connection.execute(&insert_image).await.expect("image");
+        }
+        drop(connection);
+
+        let moved = merge_into_location(
+            db,
+            old,
+            LocationTarget {
+                folder: fold,
+                aggregate: agg,
+                library: lib,
+            },
+        )
+        .await
+        .expect("merged");
+        note("moved", format!("{moved}"));
+        let mut connection = db.acquire().await.expect("acquire");
+        note(
+            "merged child fields",
+            format!("{:?}", read_item(&mut connection, mchild).await),
+        );
+        note(
+            "old is gone",
+            format!("{}", read_item(&mut connection, old).await.is_none()),
+        );
+        note(
+            "merged child ancestors",
+            format!("{:?}", read_ancestors(&mut connection, mchild).await),
+        );
+        note(
+            "old ancestors",
+            format!("{:?}", read_ancestors(&mut connection, old).await),
+        );
+        let mut select = Sql::new(
+            r#"SELECT "ItemId", "CustomDataKey" FROM "UserData" WHERE "UserId" = ? ORDER BY 1"#,
+        );
+        select.bind(Value::Text(guid_to_db(user)));
+        let user_data: Vec<(Option<String>, Option<String>)> = connection
+            .fetch_all(&select)
+            .await
+            .expect("read user data")
+            .iter()
+            .map(|row| {
+                (
+                    row.text("ItemId").map(str::to_owned),
+                    row.text("CustomDataKey").map(str::to_owned),
+                )
+            })
+            .collect();
+        note("moved user data", format!("{user_data:?}"));
+        let mut select = Sql::new(
+            r#"SELECT "ImageType" FROM "BaseItemImageInfos" WHERE "ItemId" = ? ORDER BY "ImageType""#,
+        );
+        select.bind(Value::Text(guid_to_db(lib)));
+        let image_types: Vec<Option<i64>> = connection
+            .fetch_all(&select)
+            .await
+            .expect("read images")
+            .iter()
+            .map(|row| row.integer("ImageType"))
+            .collect();
+        note("library image types", format!("{image_types:?}"));
+
+        out
+    }
+
+    /// The ported repository answers the same on SQLite and PostgreSQL. The
+    /// PostgreSQL leg runs only when `FERROFIN_TEST_DATABASE_URL` is set.
+    #[tokio::test]
+    async fn library_structure_runs_on_both_backends() {
+        let sqlite = test_db().await;
+        let expected = exercise_library_structure(&sqlite).await;
+        assert!(
+            expected
+                .iter()
+                .any(|line| line.starts_with("root folders: [(")),
+            "the root folders were read: {expected:?}"
+        );
+        assert!(
+            expected.contains(&"moved: 1".to_owned()),
+            "the merge moved the child: {expected:?}"
+        );
+
+        let Some(test) = crate::postgres_backend_tests::PostgresTest::new().await else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        let actual = exercise_library_structure(&test.db).await;
+        test.cleanup().await;
+        assert_eq!(
+            expected, actual,
+            "the structure store answers the same on both"
         );
     }
 }
