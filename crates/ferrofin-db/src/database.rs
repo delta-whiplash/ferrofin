@@ -119,8 +119,15 @@ pub struct Database {
     /// than read an empty one.
     postgres: Option<sqlx::PgPool>,
     /// The PostgreSQL connection URL, when this handle is a PostgreSQL
-    /// database: [`Database::snapshot_to`] hands it to `pg_dump`.
+    /// database: [`Database::snapshot_to`] hands it to `pg_dump` (split
+    /// into argv and environment there, so its password is never in argv).
     postgres_url: Option<String>,
+    /// The schema this handle's pooled connections search first
+    /// (`connect_postgres_in_schema`'s `schema`; `public` for
+    /// `connect_postgres`): [`Database::snapshot_to`] restricts its
+    /// `pg_dump` to it, so a snapshot holds this handle's app schema and
+    /// no other schema sharing the database.
+    postgres_schema: Option<String>,
     /// What the writer's WAL hook, the checkpoint task and
     /// [`Database::truncate_wal`] share.
     pub(crate) checkpoints: Arc<crate::wal_checkpoints::WalCheckpoints>,
@@ -175,6 +182,17 @@ pub(crate) fn writer_pool_options(
             released.released();
             Box::pin(std::future::ready(Ok(true)))
         })
+}
+
+/// The `pg_dump --schema=` argument restricting a dump to `schema`.
+///
+/// The name is double-quoted inside the pattern, which `pg_dump` reads as
+/// a literal (case-sensitive) name rather than a `LIKE` pattern — an
+/// unquoted `_` would match any single character, so one test schema's
+/// dump could swallow a neighbour whose name differs only there. A
+/// double quote inside the name is doubled, as `pg_dump` reads it.
+fn pg_dump_schema_arg(schema: &str) -> String {
+    format!("--schema=\"{}\"", schema.replace('"', "\"\""))
 }
 
 impl Database {
@@ -353,6 +371,7 @@ impl Database {
             invalidation: Arc::default(),
             postgres: None,
             postgres_url: None,
+            postgres_schema: None,
             file_path: None,
         })
     }
@@ -399,6 +418,7 @@ impl Database {
         let mut database = Self::connect_in_memory().await?;
         database.postgres = Some(pool);
         database.postgres_url = Some(url.to_owned());
+        database.postgres_schema = Some(schema.to_owned());
         Ok(database)
     }
 
@@ -474,6 +494,7 @@ impl Database {
             invalidation: Arc::default(),
             postgres: None,
             postgres_url: None,
+            postgres_schema: None,
             file_path,
         })
     }
@@ -1492,10 +1513,26 @@ impl Database {
             let url = self.postgres_url.as_deref().ok_or_else(|| {
                 sqlx::Error::Configuration("the PostgreSQL handle has no URL".into())
             })?;
-            let output = tokio::process::Command::new("pg_dump")
-                .arg("--dbname")
-                .arg(url)
+            // The URL's password goes to the child's environment, never
+            // its argv, where any local user could read it from /proc
+            // while the dump runs (`pg_backup::pg_tool_connection`).
+            let connection = crate::pg_backup::pg_tool_connection(url)?;
+            let mut command = tokio::process::Command::new("pg_dump");
+            command
+                .args(&connection.args)
                 .arg("--format=custom")
+                .envs(connection.env);
+            // Restrict the dump to this handle's app schema: a backup
+            // holds the schema the handle serves (`public` in production,
+            // which `pg_backup::restore` drops and recreates — PG-07 —
+            // and a per-test schema otherwise), not every schema sharing
+            // the database. Nothing Ferrofin creates lives outside it:
+            // the migrations create their objects unqualified under the
+            // handle's `search_path`.
+            if let Some(schema) = self.postgres_schema.as_deref() {
+                command.arg(pg_dump_schema_arg(schema));
+            }
+            let output = command
                 .arg("--file")
                 .arg(dest)
                 .output()
@@ -3565,6 +3602,16 @@ mod tests {
 
     use super::*;
     use sqlx::Row as _;
+
+    /// The dump restriction names the handle's schema literally: quoted,
+    /// so an `_` in a test schema name cannot match a neighbour's, with
+    /// an embedded quote doubled as `pg_dump` reads it.
+    #[test]
+    fn the_dump_schema_arg_names_the_schema_literally() {
+        assert_eq!(pg_dump_schema_arg("public"), "--schema=\"public\"");
+        assert_eq!(pg_dump_schema_arg("pool_123"), "--schema=\"pool_123\"");
+        assert_eq!(pg_dump_schema_arg("we\"ird"), "--schema=\"we\"\"ird\"");
+    }
 
     /// The 31 head tables the migration must create.
     const EXPECTED_TABLES: &[&str] = &[

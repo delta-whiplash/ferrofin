@@ -61,6 +61,175 @@ pub fn database_entry(path: &Path) -> std::io::Result<DatabaseEntry> {
     Ok(DatabaseEntry::of_header(&header[..read]))
 }
 
+/// How a libpq command-line tool reaches the database a URL names: the
+/// non-secret connection details as `--host`/`--port`/`--user`/`--dbname`
+/// argument pairs, and everything else — the password above all — as
+/// environment variables libpq reads (`PGPASSWORD`, `PGSSLMODE`, …).
+///
+/// The password never appears in `args`: a child's argv is world-readable
+/// through `/proc/<pid>/cmdline` for as long as the tool runs, while its
+/// environment is not. Host, port, user and database stay in argv because
+/// they are not secret and seeing them there helps survive a stuck dump.
+pub(crate) struct PgToolConnection {
+    /// `--host`/`--port`/`--user`/`--dbname` argument pairs, in that order,
+    /// each included only when the URL's parsed options carry it.
+    pub(crate) args: Vec<String>,
+    /// `(name, value)` environment pairs for the child process, in the
+    /// order they should be set.
+    pub(crate) env: Vec<(String, String)>,
+}
+
+/// Splits the PostgreSQL `url` into the argv/env pieces of a libpq tool
+/// invocation ([`PgToolConnection`]).
+///
+/// [`sqlx::postgres::PgConnectOptions`] parses the URL — it percent-decodes
+/// the user, host and database and resolves `host`/`port`/`user`/`dbname`
+/// query parameters — but sqlx 0.9 exposes no password getter, so the
+/// password is taken from the URL text itself (userinfo, or the `password`
+/// query parameter sqlx also accepts), mirroring sqlx's own precedence and
+/// decoding. A URL with no password sets no `PGPASSWORD`: the child simply
+/// inherits this process's environment and `~/.pgpass`, exactly as libpq
+/// would have with the URL.
+///
+/// # Errors
+/// [`sqlx::Error::Configuration`] when `url` is not a parseable PostgreSQL
+/// URL (the message names no part of the URL).
+pub(crate) fn pg_tool_connection(url: &str) -> std::result::Result<PgToolConnection, sqlx::Error> {
+    use std::str::FromStr as _;
+
+    let options = sqlx::postgres::PgConnectOptions::from_str(url)?;
+    let host = options.get_socket().map_or_else(
+        || options.get_host().to_owned(),
+        |socket| socket.to_string_lossy().into_owned(),
+    );
+
+    let mut args = Vec::new();
+    if !host.is_empty() {
+        args.push("--host".to_owned());
+        args.push(host);
+    }
+    args.push("--port".to_owned());
+    args.push(options.get_port().to_string());
+    if !options.get_username().is_empty() {
+        args.push("--user".to_owned());
+        args.push(options.get_username().to_owned());
+    }
+    if let Some(database) = options.get_database() {
+        args.push("--dbname".to_owned());
+        args.push(database.to_owned());
+    }
+
+    let mut env: Vec<(String, String)> = Vec::new();
+    if let Some(password) = url_password(url) {
+        env.push(("PGPASSWORD".to_owned(), password));
+    }
+    // The parsed mode already reflects the URL and this process's
+    // environment, so stating it keeps an explicit `sslmode=` in the URL
+    // effective for the tool.
+    env.push((
+        "PGSSLMODE".to_owned(),
+        match options.get_ssl_mode() {
+            sqlx::postgres::PgSslMode::Disable => "disable",
+            sqlx::postgres::PgSslMode::Allow => "allow",
+            sqlx::postgres::PgSslMode::Prefer => "prefer",
+            sqlx::postgres::PgSslMode::Require => "require",
+            sqlx::postgres::PgSslMode::VerifyCa => "verify-ca",
+            sqlx::postgres::PgSslMode::VerifyFull => "verify-full",
+        }
+        .to_owned(),
+    ));
+    if let Some(application_name) = options.get_application_name() {
+        env.push(("PGAPPNAME".to_owned(), application_name.to_owned()));
+    }
+    if let Some(ssl_root_cert) = query_value(url, &["sslrootcert", "ssl-root-cert", "ssl-ca"]) {
+        env.push(("PGSSLROOTCERT".to_owned(), ssl_root_cert));
+    }
+    if let Some(ssl_cert) = query_value(url, &["sslcert", "ssl-cert"]) {
+        env.push(("PGSSLCERT".to_owned(), ssl_cert));
+    }
+    if let Some(ssl_key) = query_value(url, &["sslkey", "ssl-key"]) {
+        env.push(("PGSSLKEY".to_owned(), ssl_key));
+    }
+    if let Some(tool_options) = options.get_options() {
+        env.push(("PGOPTIONS".to_owned(), tool_options.to_owned()));
+    }
+
+    Ok(PgToolConnection { args, env })
+}
+
+/// The password `url` carries, percent-decoded: the `password` query
+/// parameter when there is one (sqlx applies query parameters after the
+/// userinfo, so it wins), else the userinfo password before the last `@`
+/// of the authority, as the `url` crate reads it.
+fn url_password(url: &str) -> Option<String> {
+    if let Some(password) = query_value(url, &["password"]) {
+        return Some(password);
+    }
+    let rest = url.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let userinfo = authority.rsplit_once('@')?.0;
+    let password = userinfo.split_once(':')?.1;
+    Some(percent_decode(password, false))
+}
+
+/// The last value query parameter `keys` names in `url`, form-decoded
+/// (`+` is a space, as in a query string), mirroring sqlx's scan.
+fn query_value(url: &str, keys: &[&str]) -> Option<String> {
+    let query = url.split_once('?')?.1;
+    let query = query.split('#').next().unwrap_or(query);
+    let mut found = None;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if keys
+            .iter()
+            .any(|candidate| *candidate == percent_decode(key, true))
+        {
+            found = Some(percent_decode(value, true));
+        }
+    }
+    found
+}
+
+/// `input` with `%XX` escapes decoded (and `+` read as a space when
+/// `plus_as_space`, for query values). A `%` not followed by two hex
+/// digits stays literal; the result is read as UTF-8 lossily, which a URL
+/// sqlx already connected with cannot trip in practice.
+fn percent_decode(input: &str, plus_as_space: bool) -> String {
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        let escaped = byte == b'%'
+            && index + 2 < bytes.len()
+            && hex_value(bytes[index + 1]).is_some()
+            && hex_value(bytes[index + 2]).is_some();
+        if escaped {
+            let high = hex_value(bytes[index + 1]).expect("checked above");
+            let low = hex_value(bytes[index + 2]).expect("checked above");
+            decoded.push(high << 4 | low);
+            index += 3;
+        } else if byte == b'+' && plus_as_space {
+            decoded.push(b' ');
+            index += 1;
+        } else {
+            decoded.push(byte);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// The value of a hexadecimal digit, or `None` for any other byte.
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Maps a filesystem failure on `path` onto a tool error.
 fn io_error(tool: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> DbError {
     move |error| DbError::PostgresTool {
@@ -186,9 +355,16 @@ fn restore_via(plain: &Path, script: &Path, url: &str, dump: &Path) -> Result<()
 
     write_script(plain, script).map_err(io_error("psql", script))?;
 
-    let restored = Command::new("psql")
-        .arg("--dbname")
-        .arg(url)
+    // The password rides in the environment, never in argv (readable
+    // through /proc while the child runs): `pg_tool_connection` splits it
+    // out of `url`.
+    let connection = pg_tool_connection(url).map_err(|error| DbError::PostgresTool {
+        tool: "psql",
+        reason: error.to_string(),
+    })?;
+    let mut psql = Command::new("psql");
+    psql.args(&connection.args).envs(connection.env);
+    let restored = psql
         .arg("--no-psqlrc")
         .arg("--set")
         .arg("ON_ERROR_STOP=1")
@@ -225,7 +401,10 @@ fn write_script(plain: &Path, script: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CREATE_PUBLIC, DatabaseEntry, RESTORE_HEADER, database_entry, write_script};
+    use super::{
+        CREATE_PUBLIC, DatabaseEntry, RESTORE_HEADER, database_entry, pg_tool_connection,
+        write_script,
+    };
 
     #[test]
     fn the_database_entry_is_told_apart_by_its_first_bytes() {
@@ -284,6 +463,176 @@ mod tests {
             written.matches("CREATE SCHEMA public;").count(),
             1,
             "{written}"
+        );
+    }
+
+    /// The password reaches a libpq tool through `PGPASSWORD` and nowhere
+    /// in its argv, where any local user could read it from `/proc` while
+    /// the tool runs. Host, port, user and database stay visible in argv.
+    #[test]
+    fn the_password_goes_to_the_environment_never_the_argv() {
+        let connection =
+            pg_tool_connection("postgres://ferrofin:s3cret@db.example.com:55432/ferrofin")
+                .expect("parse");
+
+        assert_eq!(
+            connection.args,
+            [
+                "--host",
+                "db.example.com",
+                "--port",
+                "55432",
+                "--user",
+                "ferrofin",
+                "--dbname",
+                "ferrofin",
+            ],
+            "args: {:?}",
+            connection.args
+        );
+        for arg in &connection.args {
+            assert!(!arg.contains("s3cret"), "password leaked into argv: {arg}");
+        }
+        assert!(
+            connection
+                .env
+                .iter()
+                .any(|(name, value)| name == "PGPASSWORD" && value == "s3cret"),
+            "env: {:?}",
+            connection.env
+        );
+    }
+
+    /// Percent-encoding is decoded for the environment (`%40` is `@`,
+    /// `%3A` is `:`) and the encoded or decoded secret appears in no argv
+    /// element. An unencoded `@` in the password ends at the last `@` of
+    /// the authority, as the `url` crate reads it.
+    #[test]
+    fn an_encoded_password_is_decoded_into_the_environment_only() {
+        let connection =
+            pg_tool_connection("postgres://user:p%40ss%3Aw%25rd@host/db").expect("parse");
+        assert!(
+            connection
+                .env
+                .iter()
+                .any(|(name, value)| name == "PGPASSWORD" && value == "p@ss:w%rd"),
+            "env: {:?}",
+            connection.env
+        );
+        for arg in &connection.args {
+            assert!(!arg.contains("p%40ss"), "encoded password in argv: {arg}");
+            assert!(!arg.contains("p@ss"), "decoded password in argv: {arg}");
+        }
+
+        let connection = pg_tool_connection("postgres://user:p@ss@host:5432/db").expect("parse");
+        assert!(
+            connection
+                .env
+                .iter()
+                .any(|(name, value)| name == "PGPASSWORD" && value == "p@ss"),
+            "env: {:?}",
+            connection.env
+        );
+        assert!(
+            connection
+                .args
+                .iter()
+                .all(|arg| !arg.contains("p@ss") && !arg.contains("p%40ss")),
+            "args: {:?}",
+            connection.args
+        );
+    }
+
+    /// A URL without a password sets no `PGPASSWORD` — the child inherits
+    /// this process's environment and `~/.pgpass`, as libpq would — and a
+    /// `password=` query parameter (which sqlx accepts, and applies after
+    /// the userinfo) is form-decoded into the environment. An explicit
+    /// `sslmode=` survives as `PGSSLMODE`.
+    #[test]
+    fn a_passwordless_url_sets_no_password_env() {
+        let connection = pg_tool_connection("postgres://user@host/db").expect("parse");
+        assert!(
+            connection.env.iter().all(|(name, _)| name != "PGPASSWORD"),
+            "env: {:?}",
+            connection.env
+        );
+        assert_eq!(
+            connection.args,
+            [
+                "--host", "host", "--port", "5432", "--user", "user", "--dbname", "db"
+            ],
+            "args: {:?}",
+            connection.args
+        );
+
+        let connection =
+            pg_tool_connection("postgres://user@host/db?sslmode=require&password=a+b%20c")
+                .expect("parse");
+        assert!(
+            connection
+                .env
+                .iter()
+                .any(|(name, value)| name == "PGPASSWORD" && value == "a b c"),
+            "env: {:?}",
+            connection.env
+        );
+        assert!(
+            connection
+                .env
+                .iter()
+                .any(|(name, value)| name == "PGSSLMODE" && value == "require"),
+            "env: {:?}",
+            connection.env
+        );
+        assert!(
+            connection
+                .args
+                .iter()
+                .all(|arg| !arg.contains("a b c") && !arg.contains("password")),
+            "args: {:?}",
+            connection.args
+        );
+    }
+
+    /// A Unix-socket URL carries its socket directory as the host; one
+    /// naming no host gets sqlx's default host.
+    #[test]
+    fn a_socket_url_passes_its_directory_as_the_host() {
+        let connection =
+            pg_tool_connection("postgres://user:pw@localhost/db?host=/var/run/postgresql")
+                .expect("parse");
+        assert!(
+            connection
+                .args
+                .windows(2)
+                .any(|pair| { pair[0] == "--host" && pair[1] == "/var/run/postgresql" }),
+            "args: {:?}",
+            connection.args
+        );
+        assert!(
+            connection.args.iter().all(|arg| !arg.contains("pw")),
+            "{:?}",
+            connection.args
+        );
+
+        // A URL naming no host at all gets sqlx's own default host, the
+        // same target the pool connects to.
+        let connection = pg_tool_connection("postgres:///db").expect("parse");
+        assert!(
+            connection
+                .args
+                .windows(2)
+                .any(|pair| pair[0] == "--host" && pair[1] == "localhost"),
+            "args: {:?}",
+            connection.args
+        );
+        assert!(
+            connection
+                .args
+                .windows(2)
+                .any(|pair| pair[0] == "--dbname" && pair[1] == "db"),
+            "args: {:?}",
+            connection.args
         );
     }
 }
