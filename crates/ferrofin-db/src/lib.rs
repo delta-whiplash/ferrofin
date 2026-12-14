@@ -32,6 +32,7 @@ pub mod normalized_usernames;
 pub mod pg_backup;
 pub mod pg_export;
 pub mod pg_schema;
+mod pg_upgrade;
 mod placeholders;
 mod postgres_integrity;
 mod postgres_migrations;

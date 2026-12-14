@@ -18,7 +18,7 @@ use crate::error::Result;
 /// A migration runs while the previous version can still be writing the same
 /// database: read "Migrations and one-shot repairs" in `CONTRIBUTING.md` before
 /// adding one.
-static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+pub(crate) static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// The version of the last migration in this build's chain: a database
 /// migrated past it was written by a newer build, and this one cannot open it

@@ -1,14 +1,18 @@
 //! `PG-05`: PostgreSQL starts from the translated SQLite baseline.
 //!
 //! Exactly one baseline version is recorded in `_sqlx_migrations`, the schema
-//! and the rows the SQLite chain seeds arrive with it, and a restart is a
-//! no-op. Skipped unless `FERROFIN_TEST_DATABASE_URL` names a disposable
-//! PostgreSQL server; each test owns a schema of its own.
+//! and the rows the SQLite chain seeds arrive with it, a restart is a no-op,
+//! and a database recorded at an older version is upgraded along the chain with
+//! its rows intact. Skipped unless `FERROFIN_TEST_DATABASE_URL` names a
+//! disposable PostgreSQL server; each test owns a schema of its own.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ferrofin_db::{Database, schema_head};
 use sqlx::{AssertSqlSafe, Connection as _, PgConnection};
+
+/// The SQLite chain, to build an older schema version.
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// The next schema number, so the tests of one run never share a schema.
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -156,22 +160,122 @@ async fn pg_05_a_schema_without_a_baseline_is_refused() {
 }
 
 #[tokio::test]
-async fn pg_05_an_older_baseline_is_refused() {
+async fn pg_05_an_older_baseline_is_upgraded_to_head_with_its_rows_intact() {
     let Some(test) = TestSchema::new().await else {
         return;
     };
+    let old = schema_head() - 2;
+
+    // The SQLite chain at the older version, as the older binary translated it.
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    {
+        let mut conn = sqlite.pool().acquire().await.expect("sqlite connection");
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut *conn)
+            .await
+            .expect("foreign keys off");
+        for migration in MIGRATOR.iter().filter(|m| m.version <= old) {
+            sqlx::raw_sql(migration.sql.clone())
+                .execute(&mut *conn)
+                .await
+                .unwrap_or_else(|error| panic!("apply migration {}: {error}", migration.version));
+        }
+        sqlx::query("PRAGMA foreign_keys = ON")
+            .execute(&mut *conn)
+            .await
+            .expect("foreign keys on");
+    }
+    // Rows a running server wrote at that version: one in a table the missing
+    // migrations alter, one in a table they leave alone.
+    sqlx::query(
+        r#"INSERT INTO "FerrofinTranscodeJobs"
+           ("OutputId","State","LeaseExpiresAtMs","HeartbeatAtMs","StartedAtMs",
+            "StagingDir","PlaylistPath")
+           VALUES ('pg05-output','Active',1,2,3,'/staging','/playlist.m3u8')"#,
+    )
+    .execute(sqlite.pool())
+    .await
+    .expect("transcode job row");
+    sqlx::query(r#"INSERT INTO "FerrofinMeta" ("Key","Value") VALUES ('pg05-probe','kept')"#)
+        .execute(sqlite.pool())
+        .await
+        .expect("meta row");
+
+    // The translated schema at that version, its rows, and one recorded row:
+    // exactly what an older build's baseline left behind.
+    let mut conn = PgConnection::connect(&test.url).await.expect("connect");
+    sqlx::query(AssertSqlSafe(format!(
+        "SET search_path TO \"{}\", public",
+        test.schema
+    )))
+    .execute(&mut conn)
+    .await
+    .expect("search_path");
+    ferrofin_db::transfer::copy_all_to_postgres(sqlite.pool(), &mut conn)
+        .await
+        .expect("baseline copy");
+    sqlx::query(
+        "CREATE TABLE _sqlx_migrations (
+             version BIGINT PRIMARY KEY,
+             description TEXT NOT NULL,
+             installed_on TIMESTAMPTZ NOT NULL DEFAULT now(),
+             success BOOLEAN NOT NULL,
+             checksum BYTEA NOT NULL,
+             execution_time BIGINT NOT NULL
+         )",
+    )
+    .execute(&mut conn)
+    .await
+    .expect("history table");
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+         VALUES ($1, 'older baseline', TRUE, '\\x00'::bytea, 0)",
+    )
+    .bind(old)
+    .execute(&mut conn)
+    .await
+    .expect("baseline row");
+    conn.close().await.expect("close");
+
+    // Booting this build upgrades it: the deltas of the two missing
+    // migrations, then the `PG-06` structural check inside `run_migrations`.
     let db = test.db().await;
-    db.run_migrations().await.expect("baseline");
-    test.execute(&format!(
-        "UPDATE _sqlx_migrations SET version = {}",
-        schema_head() - 1
-    ))
-    .await;
-    let error = db.run_migrations().await.expect_err("refused");
-    assert!(
-        error.to_string().contains("older than this build's head"),
-        "{error}"
-    );
+    db.run_migrations()
+        .await
+        .expect("the older baseline upgrades to head");
+    assert_eq!(versions(&db).await, [schema_head()]);
+
+    let pool = db.postgres_pool().expect("pool");
+    let probe: Option<String> =
+        sqlx::query_scalar(r#"SELECT "Value" FROM "FerrofinMeta" WHERE "Key" = 'pg05-probe'"#)
+            .fetch_optional(pool)
+            .await
+            .expect("probe row");
+    assert_eq!(probe.as_deref(), Some("kept"), "an untouched row was lost");
+    // The compatibility level the chain seeded is still readable: the upgrade
+    // keeps system rows, so readiness still sees a schema it can serve.
+    let level: Option<String> = sqlx::query_scalar(
+        r#"SELECT "Value" FROM "FerrofinMeta" WHERE "Key" = 'SchemaCompatLevel'"#,
+    )
+    .fetch_optional(pool)
+    .await
+    .expect("compatibility level");
+    assert_eq!(level.as_deref(), Some("1"));
+    // The old values survived, and the columns the two migrations added have
+    // their defaults on the pre-existing row.
+    let job: (String, i64, i64, Option<i64>, Option<i64>) = sqlx::query_as(
+        r#"SELECT "State", "Attempt", "RunStartSegment", "HandoffSegment", "ProcessId"
+           FROM "FerrofinTranscodeJobs" WHERE "OutputId" = 'pg05-output'"#,
+    )
+    .fetch_one(pool)
+    .await
+    .expect("transcode job row");
+    assert_eq!(job, ("Active".to_owned(), 0, 0, None, None));
+
+    // A restart on the upgraded database is a no-op.
+    db.run_migrations().await.expect("restart");
+    assert_eq!(versions(&db).await, [schema_head()]);
+
     db.close().await;
     test.drop().await;
 }

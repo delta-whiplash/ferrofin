@@ -10,10 +10,20 @@
 //!   SQLite database (schema + seed rows + sequence high-water marks) into
 //!   PostgreSQL and record the baseline, in one transaction;
 //! - one row at this build's head: nothing to do;
-//! - anything else: refused. A row older than this build's head would need
-//!   the translated delta between the two versions, which does not exist yet
-//!   (`docs/investigations/postgres-ha-distributed.md`, `PG-05`); a row newer
-//!   than it was written by a newer build, whose schema this one cannot know.
+//! - one row older than this build's head: upgrade. Each missing migration is
+//!   applied in order as the structural delta between the translation of the
+//!   chain before it and after it ([`crate::pg_upgrade`]), in one transaction
+//!   that also moves the recorded version, so a failure leaves the database at
+//!   the version it started from. Rows are preserved;
+//! - one row newer than it: refused. It was written by a newer build, whose
+//!   schema this one cannot know;
+//! - more than one row: refused.
+//!
+//! The upgrade is expand/contract because the chain it replays is: an expand
+//! migration only adds (columns, tables, constraints), so a previous binary
+//! running beside it keeps working; a contract migration is the one that
+//! raises `SchemaCompatLevel`, which makes the previous binary unready by
+//! design (`HA-10`, `HA-13`).
 
 use sha2::{Digest, Sha384};
 use sqlx::Connection as _;
@@ -63,13 +73,7 @@ pub(crate) async fn run(db: &Database) -> Result<()> {
             });
         }
         [version] => {
-            return Err(DbError::PostgresMigration {
-                reason: format!(
-                    "the database records baseline {version}, older than this build's head \
-                     {head}; there is no translated delta migration yet \
-                     (docs/investigations/postgres-ha-distributed.md, PG-05)"
-                ),
-            });
+            upgrade(&mut conn, *version, head).await?;
         }
         recorded => {
             return Err(DbError::PostgresMigration {
@@ -140,6 +144,130 @@ async fn baseline(conn: &mut sqlx::PgConnection, head: i64) -> Result<()> {
         tables = report.tables,
         rows = report.rows,
         "PostgreSQL schema created from the translated SQLite baseline"
+    );
+    Ok(())
+}
+
+/// The SQLite chain applied up to a version, in memory: the source of each
+/// translated delta.
+struct SqliteChain {
+    /// The in-memory SQLite database.
+    database: Database,
+    /// The last migration applied.
+    version: i64,
+}
+
+impl SqliteChain {
+    /// Opens an empty in-memory database.
+    async fn open() -> Result<Self> {
+        Ok(Self {
+            database: Database::connect_in_memory().await?,
+            version: 0,
+        })
+    }
+
+    /// Applies every migration after [`Self::version`] up to `version`, on
+    /// the one connection, with foreign keys off for the table rebuilds (the
+    /// same setting the real SQLite migration path uses).
+    async fn advance_to(&mut self, version: i64) -> Result<()> {
+        let mut conn = self.database.pool().acquire().await?;
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut *conn)
+            .await?;
+        let mut failure = None;
+        for migration in crate::database::MIGRATOR
+            .iter()
+            .filter(|migration| migration.version > self.version && migration.version <= version)
+        {
+            if let Err(error) = sqlx::raw_sql(migration.sql.clone())
+                .execute(&mut *conn)
+                .await
+            {
+                failure = Some(error);
+                break;
+            }
+        }
+        sqlx::query("PRAGMA foreign_keys = ON")
+            .execute(&mut *conn)
+            .await?;
+        if let Some(error) = failure {
+            return Err(error.into());
+        }
+        self.version = version;
+        Ok(())
+    }
+
+    /// The schema the chain has produced so far.
+    async fn model(&self) -> Result<crate::pg_schema::Schema> {
+        Ok(crate::pg_schema::read_sqlite(self.database.pool()).await?)
+    }
+}
+
+/// Upgrades a database recorded at `from` to this build's head: one translated
+/// structural delta per missing migration, in order, in one transaction that
+/// also moves the recorded version.
+async fn upgrade(conn: &mut sqlx::PgConnection, from: i64, head: i64) -> Result<()> {
+    tracing::info!(
+        from,
+        head,
+        "upgrading the PostgreSQL schema along the SQLite chain"
+    );
+    let mut chain = SqliteChain::open().await?;
+    chain.advance_to(from).await?;
+
+    let mut tx = conn.begin().await?;
+    // One row, locked for the upgrade: two pods booting at once serialize
+    // here, and the second sees the first one's version after its commit.
+    let recorded: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version FOR UPDATE")
+            .fetch_all(&mut *tx)
+            .await?;
+    if recorded.as_slice() == [head] {
+        // Another pod finished the same upgrade while this one waited.
+        tx.commit().await?;
+        return Ok(());
+    }
+    if recorded.as_slice() != [from] {
+        return Err(DbError::PostgresMigration {
+            reason: format!(
+                "the recorded baseline changed while the upgrade was starting \
+                 ({recorded:?}, expected [{from}]); restart the server"
+            ),
+        });
+    }
+    let mut recorded_version = from;
+    for migration in crate::database::MIGRATOR
+        .iter()
+        .filter(|migration| migration.version > from)
+    {
+        chain.advance_to(migration.version).await?;
+        let target = chain.model().await?;
+        crate::pg_upgrade::converge(&mut tx, &target).await?;
+        sqlx::query("UPDATE _sqlx_migrations SET version = $1 WHERE version = $2")
+            .bind(migration.version)
+            .bind(recorded_version)
+            .execute(&mut *tx)
+            .await?;
+        recorded_version = migration.version;
+        tracing::debug!(
+            version = migration.version,
+            "PostgreSQL schema upgraded one migration"
+        );
+    }
+    // The recorded checksum describes the translated schema the database now
+    // has, like the baseline's did when it was written.
+    let target = chain.model().await?;
+    let checksum = Sha384::digest(crate::pg_schema::translate(&target).join(";\n")).to_vec();
+    sqlx::query("UPDATE _sqlx_migrations SET checksum = $1 WHERE version = $2")
+        .bind(checksum)
+        .bind(head)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    tracing::info!(
+        from,
+        head,
+        "PostgreSQL schema upgraded to this build's head"
     );
     Ok(())
 }
