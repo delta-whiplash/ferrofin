@@ -199,6 +199,74 @@ jobs:
           df -h /
           du -sh target || true # absent when the job failed before building
 
+  # PG-02: the backend matrix. lint-tests runs the whole workspace without
+  # FERROFIN_TEST_DATABASE_URL, so every PostgreSQL leg early-returns as a
+  # vacuous pass there; this job is the only place they really execute. It runs
+  # the ferrofin-db suite (schema translation, baseline/upgrade, transfer,
+  # executor serialization, boot integrity) and the cross-backend proofs in
+  # ferrofin-core, ferrofin-cluster and ferrofin-server against a real
+  # PostgreSQL service. The livetv both-backends tests stay out until the
+  # ALTER TABLE RENAME fault injection stops racing the PG pool (see
+  # dvr_repository::tests::dvr_rows_round_trip_on_both_backends).
+  postgres-backend:
+    if: *not-release-pr
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+      FERROFIN_TEST_DATABASE_URL: postgres://ferrofin:ferrofin@127.0.0.1:5432/ferrofin
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: ferrofin
+          POSTGRES_PASSWORD: ferrofin
+          POSTGRES_DB: ferrofin
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ferrofin -d ferrofin"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - *disk-at-start
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.100.1 # = rust-toolchain.toml
+      - run: rustup toolchain uninstall stable # keeps rust-cache's key stable (see clippy)
+      - *build-libjpeg-turbo # the libjpeg-turbo the workspace links (see clippy)
+      # psql/pg_dump/pg_restore for the backup and export proofs.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11 # zizmor: ignore[cache-poisoning] -- CI publishes no artifact; the cache only speeds up checks
+        with:
+          version: v0.16.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2 # zizmor: ignore[cache-poisoning] -- CI publishes no artifact; the cache only speeds up checks
+        with:
+          key: postgres-backend
+          save-if: ${{ github.event_name == 'push' }} # PR runs only read (see SCCACHE_GHA_RW_MODE)
+      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        with:
+          tool: nextest
+      # Fails loud, not vacuous: with the variable set, an unreachable service
+      # panics the harness instead of skipping.
+      - run: cargo nextest run --locked -p ferrofin-db -p ferrofin-cluster
+      - run: cargo nextest run --locked -p ferrofin-core -E 'test(/both_backends/) or test(/_on_postgres/) or test(/pg_[0-9]/) or test(/ha_[0-9]/)'
+      - run: cargo nextest run --locked -p ferrofin-server --test postgres_boot --test postgres_backup --test postgres_export --test dt_takeover
+      - name: sccache stats
+        if: always()
+        run: ${SCCACHE_PATH} --show-stats
+      - name: disk at end
+        if: always()
+        run: |
+          df -h /
+          du -sh target || true
+
   # The supply chain, without a build: cargo-deny checks the crates the workspace and the
   # wasm-hello guest build against the RustSec advisory database (yanked versions included) and
   # deny.toml's license, ban and source rules, cargo-machete looks for declared but unused
@@ -272,20 +340,21 @@ jobs:
     # Renamed as well as skipped in the release PR's run (see benchmark-report): a skipped
     # check named `lint` on the commit could pass for the push run's failed one.
     name: ${{ (github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'release/') && github.base_ref == 'main') && 'lint (release PR, checked by its push run)' || 'lint' }}
-    needs: [clippy, lint-tests, vet]
+    needs: [clippy, lint-tests, postgres-backend, vet]
     # always(): a failed or cancelled job must fail this check, not leave it skipped
     if: ${{ always() && !(github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'release/') && github.base_ref == 'main') }}
     runs-on: ubuntu-latest
     permissions: {}
     steps:
-      - name: clippy, every test partition and cargo vet passed
+      - name: clippy, every test partition, the PostgreSQL backend matrix and cargo vet passed
         env:
           CLIPPY: ${{ needs.clippy.result }}
           TESTS: ${{ needs.lint-tests.result }}
+          POSTGRES: ${{ needs.postgres-backend.result }}
           VET: ${{ needs.vet.result }}
         run: |
-          echo "clippy: $CLIPPY, lint-tests: $TESTS, vet: $VET"
-          [ "$CLIPPY" = success ] && [ "$TESTS" = success ] && [ "$VET" = success ]
+          echo "clippy: $CLIPPY, lint-tests: $TESTS, postgres-backend: $POSTGRES, vet: $VET"
+          [ "$CLIPPY" = success ] && [ "$TESTS" = success ] && [ "$POSTGRES" = success ] && [ "$VET" = success ]
 
   shell-tests:
     if: *not-release-pr
