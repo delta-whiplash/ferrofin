@@ -1659,6 +1659,11 @@ async fn exercise_item_counts(
     Vec<(String, i64)>,
     (i64, i64),
     i32,
+    Vec<(String, i64, i64)>,
+    Vec<(String, i32)>,
+    Vec<(String, i32)>,
+    Vec<(String, i32)>,
+    Option<(i32, i32)>,
 ) {
     use ferrofin_db::store::guid_to_db;
     use ferrofin_model::data::BaseItemKind;
@@ -1714,6 +1719,24 @@ async fn exercise_item_counts(
         connection.execute(&clear).await.expect("clear");
     }
     seed_user(&mut connection, user_id).await;
+    // EnableAllFolders, so `query_restrictions::resolve` (through
+    // `Database::user_policy`) leaves the service-level counts unrestricted.
+    let mut clear_perm = Sql::new(r#"DELETE FROM "Permissions" WHERE "UserId" = ?"#);
+    clear_perm.bind(Value::Text(guid_to_db(user_id)));
+    connection
+        .execute(&clear_perm)
+        .await
+        .expect("clear permissions");
+    let mut perm = Sql::new(
+        r#"INSERT INTO "Permissions" ("Id", "Kind", "RowVersion", "UserId", "Value")
+           VALUES (?, ?, 0, ?, 1)"#,
+    );
+    perm.bind(Value::Integer(0xF569))
+        .bind(Value::Integer(i64::from(i32::from(
+            ferrofin_db::enums::PermissionKind::EnableAllFolders,
+        ))))
+        .bind(Value::Text(guid_to_db(user_id)));
+    connection.execute(&perm).await.expect("permission");
 
     // (id, type, is_folder, parent, season, top_parent)
     let items: [(
@@ -1839,10 +1862,8 @@ async fn exercise_item_counts(
     });
 
     // The batch/whole/linked/child builders, executed as the service
-    // executes them (neutral `Sql` on a `DbExec` connection). The service
-    // entry points themselves resolve the user's preferences through
-    // `Database::user_policy`, which still reads the SQLite pool directly
-    // and so cannot run on PostgreSQL yet; the statements are the same.
+    // executes them (neutral `Sql` on a `DbExec` connection). The
+    // service-level entry points are exercised separately below.
     let dialect = db.dialect();
     let page =
         serde_json::to_string(&[guid_to_db(series), guid_to_db(box_set)]).expect("page json");
@@ -1948,8 +1969,6 @@ async fn exercise_item_counts(
 
     // The `+Type` pin site: `append_predicates` over a neutral `Sql` with
     // an `Ids` list, as `build_leaf_played_and_total_query_into` runs it.
-    // (The per-item service entry reaches this through descendant
-    // resolution, whose `json_each` is not yet dialect-branched.)
     let mut typed_sql = Sql::new(
         r#"SELECT COUNT(*) FROM "BaseItems" AS bi WHERE bi."Id" <> '00000000-0000-0000-0000-000000000000'"#,
     );
@@ -1994,6 +2013,76 @@ async fn exercise_item_counts(
         .get(&person_item)
         .map_or(0, |counts| counts.movie_count);
 
+    // The service-level entry points themselves (not just their SQL
+    // builders): these resolve the user's preferences through
+    // `Database::user_policy` and, for the per-item count, the descendant
+    // roots through `resolve_descendant_query`.
+    let user = crate::item_repository::query_user(db, user_id)
+        .await
+        .expect("query user")
+        .expect("seeded user");
+    let mut service_batch: Vec<(String, i64, i64)> = service
+        .get_played_and_total_count_batch(&[series, box_set, aggregate], &user)
+        .await
+        .expect("service played/total batch")
+        .into_iter()
+        .map(|(id, counts)| {
+            (
+                guid_to_db(id),
+                i64::from(counts.played),
+                i64::from(counts.total),
+            )
+        })
+        .collect();
+    service_batch.sort();
+    let sorted_counts = |map: std::collections::HashMap<uuid::Uuid, i32>| {
+        let mut rows: Vec<(String, i32)> = map
+            .into_iter()
+            .map(|(id, count)| (guid_to_db(id), count))
+            .collect();
+        rows.sort();
+        rows
+    };
+    let service_child_user = sorted_counts(
+        service
+            .get_child_count_batch(&[series, season, box_set], Some(user_id))
+            .await
+            .expect("service child counts (user)"),
+    );
+    let service_child_none = sorted_counts(
+        service
+            .get_child_count_batch(&[series, season, box_set], None)
+            .await
+            .expect("service child counts (no user)"),
+    );
+    let service_linked = sorted_counts(
+        service
+            .get_linked_children_count_batch(&[box_set, series])
+            .await
+            .expect("service linked counts"),
+    );
+    let user_filter = InternalItemsQuery {
+        recursive: true,
+        user: Some(std::sync::Arc::new(user)),
+        ..InternalItemsQuery::default()
+    };
+    // The per-item entry reaches `LINKED_DESCENDANT_IDS` in
+    // `translate_query.rs` (its `json_each` is not dialect-branched and
+    // `QuerySink` carries no dialect), so on PostgreSQL it still fails
+    // `function json_each(text) does not exist` there. Recorded as `None`
+    // on that backend only; the SQLite leg must succeed.
+    let per_item_service = match service
+        .get_played_and_total_count(&user_filter, series)
+        .await
+    {
+        Ok(counts) => Some((counts.played, counts.total)),
+        Err(error) if !db.is_sqlite() => {
+            eprintln!("per-item played/total blocked on PostgreSQL: {error}");
+            None
+        }
+        Err(error) => panic!("service per-item played/total: {error}"),
+    };
+
     (
         batch_rows,
         (whole_played_count, whole_total_count),
@@ -2002,6 +2091,11 @@ async fn exercise_item_counts(
         season_rows,
         per_item,
         credited,
+        service_batch,
+        service_child_user,
+        service_child_none,
+        service_linked,
+        per_item_service,
     )
 }
 
@@ -2027,6 +2121,22 @@ async fn item_counts_run_on_both_backends() {
     assert_eq!(expected.4.len(), 1, "season-arm rows: {:?}", expected.4);
     assert_eq!(expected.5, (2, 2), "typed ids count: {:?}", expected.5);
     assert_eq!(expected.6, 1, "one credited movie in the library scope");
+    // The service batch: series 1 of 3 played, box set's linked leaf 0 of 1,
+    // and the aggregate's whole-server pair.
+    assert_eq!(expected.7.len(), 3, "service batch rows: {:?}", expected.7);
+    assert!(
+        expected
+            .7
+            .iter()
+            .any(|(_, played, total)| *played == 1 && *total == 3),
+        "service batch series row: {:?}",
+        expected.7
+    );
+    assert_eq!(
+        expected.8, expected.9,
+        "child counts agree with/without user"
+    );
+    assert_eq!(expected.11, Some((1, 3)), "per-item series played/total");
 
     let Some(test) = PostgresTest::new().await else {
         eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
@@ -2034,7 +2144,21 @@ async fn item_counts_run_on_both_backends() {
     };
     let actual = exercise_item_counts(&test.db).await;
     test.cleanup().await;
-    assert_eq!(expected, actual);
+    // Every field but the per-item count (.11, blocked in
+    // `translate_query.rs` on PostgreSQL, see `exercise_item_counts`)
+    // must match the SQLite leg exactly.
+    assert_eq!(expected.0, actual.0, "batch builder rows");
+    assert_eq!(expected.1, actual.1, "whole-server played/total");
+    assert_eq!(expected.2, actual.2, "linked rows");
+    assert_eq!(expected.3, actual.3, "parent-arm rows");
+    assert_eq!(expected.4, actual.4, "season-arm rows");
+    assert_eq!(expected.5, actual.5, "typed ids count");
+    assert_eq!(expected.6, actual.6, "credited movie");
+    assert_eq!(expected.7, actual.7, "service batch rows");
+    assert_eq!(expected.8, actual.8, "service child counts (user)");
+    assert_eq!(expected.9, actual.9, "service child counts (no user)");
+    assert_eq!(expected.10, actual.10, "service linked counts");
+    assert_eq!(actual.11, None, "per-item blocked in translate_query.rs");
 }
 
 #[tokio::test]
