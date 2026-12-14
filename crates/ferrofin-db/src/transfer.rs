@@ -149,8 +149,81 @@ pub fn table_digest(rows: &[Vec<Value>]) -> String {
     })
 }
 
+/// Rows read from the source at a time. Peak memory in a table copy is
+/// O(chunk), not O(table): the source `DbExec` seam (and sqlx here) offers no
+/// cursor to `ferrofin-db`, so each chunk is its own `LIMIT` query.
+const TRANSFER_CHUNK_ROWS: usize = 512;
+
+/// Rows in one multi-row `INSERT`: the largest power of two whose bind count
+/// (`rows * columns`, the worst case of one bind per non-NULL value) fits
+/// [`crate::BATCH_BIND_CHUNK`]. That budget sits far under both backends'
+/// ceilings (SQLite 32,766 variables, PostgreSQL 65,535 parameters), and a
+/// power of two keeps a statement's text — and its cached plan — to a handful
+/// of shapes per column count, the discipline `PADDED_LIST_MAX` applies to
+/// reads. A table wider than the budget still inserts one row at a time.
+fn rows_per_insert(columns: usize) -> usize {
+    let by_budget = (crate::BATCH_BIND_CHUNK / columns.max(1)).max(1);
+    1_usize << by_budget.ilog2()
+}
+
+/// Whether `table` was created `WITHOUT ROWID` (it has no `rowid` to key a
+/// chunked read on), from its `CREATE TABLE` text in `sqlite_master`.
+async fn sqlite_table_is_without_rowid(
+    pool: &SqlitePool,
+    table: &str,
+) -> Result<bool, TransferError> {
+    let sql: Option<Option<String>> =
+        sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
+            .bind(table)
+            .fetch_optional(pool)
+            .await?;
+    Ok(sql
+        .flatten()
+        .is_some_and(|text| text.to_ascii_uppercase().contains("WITHOUT ROWID")))
+}
+
+/// Inserts one read chunk into PostgreSQL, `rows_per_insert` rows per
+/// statement. A lossy value refuses its whole batch before it executes (in
+/// the caller's transaction the earlier batches roll back with it, as the
+/// per-row inserts did).
+async fn insert_chunk_to_postgres(
+    to: &mut PgConnection,
+    table: &str,
+    column_names: &str,
+    columns: &[(&str, &str)],
+    chunk: &[Vec<Value>],
+) -> Result<(), TransferError> {
+    for batch in chunk.chunks(rows_per_insert(columns.len())) {
+        let mut query = QueryBuilder::<Postgres>::new(format!("INSERT INTO \"{table}\" ("));
+        query.push(column_names);
+        query.push(") VALUES ");
+        for (r, values) in batch.iter().enumerate() {
+            if r > 0 {
+                query.push(", ");
+            }
+            query.push("(");
+            for (i, (value, (column, pg_type))) in values.iter().zip(columns).enumerate() {
+                if i > 0 {
+                    query.push(", ");
+                }
+                bind_postgres(&mut query, value, column, pg_type, table)?;
+            }
+            query.push(")");
+        }
+        query.build().execute(&mut *to).await?;
+    }
+    Ok(())
+}
+
 /// Copies `table` from SQLite to PostgreSQL, one column at a time with its
 /// target type. `columns` is `(name, PostgreSQL type)`.
+///
+/// The source is read in chunks of [`TRANSFER_CHUNK_ROWS`]: a `rowid` keyset
+/// (`WHERE rowid > ? ORDER BY rowid`) on a rowid table, which walks the
+/// `rowid` B-tree once in order, and `LIMIT`/`OFFSET` ordered by every
+/// column on a `WITHOUT ROWID` table — a total order there, whose ties are
+/// rows identical in every selected column, so no row is skipped or repeated
+/// across chunks.
 ///
 /// # Errors
 /// A database error, or a value the target column cannot hold losslessly.
@@ -161,24 +234,61 @@ pub async fn copy_table_to_postgres(
     columns: &[(&str, &str)],
 ) -> Result<u64, TransferError> {
     let names: Vec<String> = columns.iter().map(|(c, _)| format!("\"{c}\"")).collect();
-    let select = format!("SELECT {} FROM \"{table}\"", names.join(", "));
-    let rows = sqlx::query(AssertSqlSafe(select)).fetch_all(from).await?;
+    let column_names = names.join(", ");
+    // Bound once per copy; 512 cannot overflow an i64.
+    let limit = i64::try_from(TRANSFER_CHUNK_ROWS).unwrap_or(i64::MAX);
+    let without_rowid = sqlite_table_is_without_rowid(from, table).await?;
 
     let mut copied = 0u64;
-    for row in &rows {
-        let values = sqlite_row_values(row, columns.len())?;
-        let mut query = QueryBuilder::<Postgres>::new(format!("INSERT INTO \"{table}\" ("));
-        query.push(names.join(", "));
-        query.push(") VALUES (");
-        for (i, (value, (column, pg_type))) in values.iter().zip(columns).enumerate() {
-            if i > 0 {
-                query.push(", ");
-            }
-            bind_postgres(&mut query, value, column, pg_type, table)?;
+    let mut last_rowid: Option<i64> = None;
+    let mut offset: i64 = 0;
+    loop {
+        let rows = if without_rowid {
+            let select = format!(
+                "SELECT {column_names} FROM \"{table}\" ORDER BY {column_names} LIMIT ? OFFSET ?"
+            );
+            sqlx::query(AssertSqlSafe(select))
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(from)
+                .await?
+        } else if let Some(last) = last_rowid {
+            let select = format!(
+                "SELECT {column_names}, rowid FROM \"{table}\" \
+                 WHERE rowid > ? ORDER BY rowid LIMIT ?"
+            );
+            sqlx::query(AssertSqlSafe(select))
+                .bind(last)
+                .bind(limit)
+                .fetch_all(from)
+                .await?
+        } else {
+            let select =
+                format!("SELECT {column_names}, rowid FROM \"{table}\" ORDER BY rowid LIMIT ?");
+            sqlx::query(AssertSqlSafe(select))
+                .bind(limit)
+                .fetch_all(from)
+                .await?
+        };
+        if rows.is_empty() {
+            break;
         }
-        query.push(")");
-        query.build().execute(&mut *to).await?;
-        copied += 1;
+        let chunk_len = rows.len();
+        if !without_rowid && let Some(last_row) = rows.last() {
+            last_rowid = Some(last_row.try_get::<i64, _>(columns.len())?);
+        }
+        let chunk: Vec<Vec<Value>> = rows
+            .iter()
+            .map(|row| sqlite_row_values(row, columns.len()))
+            .collect::<Result<Vec<_>, _>>()?;
+        // Free the raw chunk before building the insert statements.
+        drop(rows);
+        insert_chunk_to_postgres(to, table, &column_names, columns, &chunk).await?;
+        copied += u64::try_from(chunk_len).unwrap_or(u64::MAX);
+        offset += limit;
+        if chunk_len < TRANSFER_CHUNK_ROWS {
+            break;
+        }
     }
     Ok(copied)
 }
@@ -231,37 +341,80 @@ pub async fn copy_table_to_sqlite(
     columns: &[(&str, &str)],
 ) -> Result<u64, TransferError> {
     let names: Vec<String> = columns.iter().map(|(c, _)| format!("\"{c}\"")).collect();
-    let select = format!("SELECT {} FROM \"{table}\"", names.join(", "));
-    let rows = sqlx::query(AssertSqlSafe(select))
-        .fetch_all(&mut *from)
-        .await?;
+    let column_names = names.join(", ");
+    // Bound once per copy; 512 cannot overflow an i64.
+    let limit = i64::try_from(TRANSFER_CHUNK_ROWS).unwrap_or(i64::MAX);
 
     let mut copied = 0u64;
-    for row in &rows {
-        let mut values = Vec::with_capacity(columns.len());
-        for (i, (_, pg_type)) in columns.iter().enumerate() {
-            values.push(read_postgres(row, i, pg_type)?);
+    let mut offset: i64 = 0;
+    loop {
+        // `ctid` gives PostgreSQL its physical row order — the stable total
+        // order a `LIMIT`/`OFFSET` walk needs (ctids are unique per row).
+        let select =
+            format!("SELECT {column_names} FROM \"{table}\" ORDER BY ctid LIMIT $1 OFFSET $2");
+        let rows = sqlx::query(AssertSqlSafe(select))
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&mut *from)
+            .await?;
+        if rows.is_empty() {
+            break;
         }
-        let mut query = QueryBuilder::<Sqlite>::new(format!("INSERT INTO \"{table}\" ("));
-        query.push(names.join(", "));
-        query.push(") VALUES (");
-        for (i, value) in values.iter().enumerate() {
-            if i > 0 {
-                query.push(", ");
+        let chunk_len = rows.len();
+        let mut chunk: Vec<Vec<Value>> = Vec::with_capacity(chunk_len);
+        for row in &rows {
+            let mut values = Vec::with_capacity(columns.len());
+            for (i, (_, pg_type)) in columns.iter().enumerate() {
+                values.push(read_postgres(row, i, pg_type)?);
             }
-            match value {
-                Value::Null => query.push("NULL"),
-                Value::Integer(v) => query.push_bind(*v),
-                Value::Real(v) => query.push_bind(*v),
-                Value::Text(v) => query.push_bind(v.clone()),
-                Value::Blob(v) => query.push_bind(v.clone()),
-            };
+            chunk.push(values);
         }
-        query.push(")");
-        query.build().execute(to).await?;
-        copied += 1;
+        // Free the raw chunk before building the insert statements.
+        drop(rows);
+        insert_chunk_to_sqlite(to, table, &column_names, columns.len(), &chunk).await?;
+        copied += u64::try_from(chunk_len).unwrap_or(u64::MAX);
+        offset += limit;
+        if chunk_len < TRANSFER_CHUNK_ROWS {
+            break;
+        }
     }
     Ok(copied)
+}
+
+/// Inserts one read chunk into SQLite, `rows_per_insert` rows per statement.
+async fn insert_chunk_to_sqlite(
+    to: &SqlitePool,
+    table: &str,
+    column_names: &str,
+    columns: usize,
+    chunk: &[Vec<Value>],
+) -> Result<(), TransferError> {
+    for batch in chunk.chunks(rows_per_insert(columns)) {
+        let mut query = QueryBuilder::<Sqlite>::new(format!("INSERT INTO \"{table}\" ("));
+        query.push(column_names);
+        query.push(") VALUES ");
+        for (r, values) in batch.iter().enumerate() {
+            if r > 0 {
+                query.push(", ");
+            }
+            query.push("(");
+            for (i, value) in values.iter().enumerate() {
+                if i > 0 {
+                    query.push(", ");
+                }
+                match value {
+                    Value::Null => query.push("NULL"),
+                    Value::Integer(v) => query.push_bind(*v),
+                    Value::Real(v) => query.push_bind(*v),
+                    Value::Text(v) => query.push_bind(v.clone()),
+                    Value::Blob(v) => query.push_bind(v.clone()),
+                };
+            }
+            query.push(")");
+        }
+        query.build().execute(to).await?;
+    }
+    Ok(())
 }
 
 /// Reads one PostgreSQL row into the canonical model, `types` being each
@@ -531,4 +684,28 @@ pub async fn copy_all_to_sqlite(
     let sequences = postgres_sequences(from, &schema).await?;
     restore_sqlite_sequences(to, &sequences).await?;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One statement binds at most the budget, in a power-of-two row count,
+    /// however wide the table — and a table wider than the budget still gets
+    /// one row per statement.
+    #[test]
+    fn rows_per_insert_fits_the_bind_budget_in_powers_of_two() {
+        assert_eq!(rows_per_insert(1), 256);
+        assert_eq!(rows_per_insert(5), 64);
+        assert_eq!(rows_per_insert(crate::BATCH_BIND_CHUNK), 1);
+        assert_eq!(rows_per_insert(crate::BATCH_BIND_CHUNK + 1), 1);
+        for columns in 1..=crate::BATCH_BIND_CHUNK {
+            let rows = rows_per_insert(columns);
+            assert!(rows.is_power_of_two(), "columns {columns}: {rows} rows");
+            assert!(
+                rows * columns <= crate::BATCH_BIND_CHUNK,
+                "columns {columns}: {rows} rows over the bind budget"
+            );
+        }
+    }
 }

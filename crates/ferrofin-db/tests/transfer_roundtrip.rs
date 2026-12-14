@@ -216,3 +216,93 @@ async fn rt_06_a_real_in_an_integer_column_is_refused_not_cast() {
     .await
     .ok();
 }
+
+/// Chunk boundaries: the copy reads the source in chunks (512 rows in
+/// `transfer.rs`), so an empty table, one ending exactly on a chunk, and one
+/// spilling a single row past it must each arrive whole, in both directions.
+#[tokio::test]
+async fn copied_rows_survive_chunk_boundaries_in_both_directions() {
+    const CHUNK: i64 = 512;
+    let Ok(url) = std::env::var("FERROFIN_TEST_DATABASE_URL") else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let mut conn = PgConnection::connect(&url).await.expect("connect");
+    let schema = format!("transfer_chunks_{}", std::process::id());
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"
+    )))
+    .execute(&mut conn)
+    .await
+    .expect("drop");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+        .execute(&mut conn)
+        .await
+        .expect("create");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{schema}\""
+    )))
+    .execute(&mut conn)
+    .await
+    .expect("search_path");
+    sqlx::query(
+        r#"CREATE TABLE "T" ("Id" bigint, "Text" text, "Real" double precision, "Blob" bytea, "Int" bigint)"#,
+    )
+    .execute(&mut conn)
+    .await
+    .expect("create pg");
+
+    for count in [0, CHUNK, CHUNK + 1] {
+        let source = Database::connect_in_memory().await.expect("source");
+        sqlx::query(CREATE)
+            .execute(source.pool())
+            .await
+            .expect("create");
+        for id in 1..=count {
+            sqlx::query(r#"INSERT INTO "T" VALUES (?, ?, ?, ?, ?)"#)
+                .bind(id)
+                .bind(format!("row-{id}"))
+                .bind(1.5_f64)
+                .bind(vec![u8::try_from(id % 251).expect("byte")])
+                .bind(-id)
+                .execute(source.pool())
+                .await
+                .expect("insert");
+        }
+        sqlx::query(r#"DELETE FROM "T""#)
+            .execute(&mut conn)
+            .await
+            .expect("clear pg");
+
+        let to_pg = copy_table_to_postgres(source.pool(), &mut conn, "T", COLUMNS)
+            .await
+            .expect("sqlite -> postgres");
+        assert_eq!(to_pg, u64::try_from(count).expect("count fits"));
+
+        let destination = Database::connect_in_memory().await.expect("destination");
+        sqlx::query(CREATE)
+            .execute(destination.pool())
+            .await
+            .expect("create destination");
+        let back = copy_table_to_sqlite(&mut conn, destination.pool(), "T", COLUMNS)
+            .await
+            .expect("postgres -> sqlite");
+        assert_eq!(back, u64::try_from(count).expect("count fits"));
+
+        let before = values(source.pool()).await;
+        let after = values(destination.pool()).await;
+        assert_eq!(before.len(), usize::try_from(count).expect("count fits"));
+        assert_eq!(
+            table_digest(&before),
+            table_digest(&after),
+            "{count} rows changed across the round trip"
+        );
+    }
+
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA \"{schema}\" CASCADE"
+    )))
+    .execute(&mut conn)
+    .await
+    .ok();
+}
