@@ -5,6 +5,7 @@
 //! [`crate::manager::FerrofinLiveTvManager`].
 
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::store::guid_to_db;
 use sqlx::Row as _;
 use uuid::Uuid;
@@ -814,11 +815,23 @@ pub async fn channel_external_id(
 ///
 /// Fails when the database read fails.
 pub async fn tuner_hosts_exist(db: &Database) -> Result<bool, ServiceError> {
-    let exists: i64 =
-        sqlx::query_scalar(r#"SELECT EXISTS(SELECT 1 FROM "FerrofinLiveTvTunerHosts")"#)
-            .fetch_one(db.pool())
-            .await
-            .map_err(db_err)?;
+    let mut connection = db.acquire().await.map_err(|error| db_err(error.into()))?;
+    let rows = connection
+        .fetch_all(&Sql::new(
+            r#"SELECT EXISTS(SELECT 1 FROM "FerrofinLiveTvTunerHosts")"#,
+        ))
+        .await
+        .map_err(|error| db_err(error.into()))?;
+    // The expression has no name to rely on across backends (`EXISTS(...)` on
+    // SQLite, `exists` on PostgreSQL), so the only column is read by position.
+    let exists = rows
+        .first()
+        .and_then(|row| row.at(0))
+        .and_then(|value| match value {
+            ferrofin_db::transfer::Value::Integer(integer) => Some(*integer),
+            _ => None,
+        })
+        .unwrap_or_default();
     Ok(exists != 0)
 }
 
