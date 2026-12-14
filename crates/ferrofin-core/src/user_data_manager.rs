@@ -2348,7 +2348,7 @@ impl FerrofinUserDataManager {
         let series_keys = if children.is_empty() {
             HashMap::new()
         } else {
-            let mut conn = self.db.pool().acquire().await.map_err(db_err)?;
+            let mut conn = self.db.acquire().await.map_err(exec_err)?;
             crate::user_data_key_repository::load_child_series_keys(&mut conn, &children).await?
         };
         let mut map = HashMap::with_capacity(items.len());

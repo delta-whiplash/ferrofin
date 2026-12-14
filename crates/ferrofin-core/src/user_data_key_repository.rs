@@ -126,7 +126,7 @@ pub(crate) async fn load_keys_for_items(
 /// for that series, which `resolve_series` then follows). One walk for the
 /// page (gl-982).
 pub(crate) async fn load_child_series_keys(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     children: &[&BaseItemEntity],
 ) -> Result<std::collections::HashMap<String, Vec<String>>, ServiceError> {
     // (child, the series it names): `KeyRow`'s own reading of the stored `SeriesId`.
