@@ -12,7 +12,7 @@ use ferrofin_db::{
     Database,
     backend::DbDialect,
     dialect::{Sql, insert_or_ignore},
-    executor::DbExec,
+    executor::{DbExec, DbRow},
     store::{datetime_to_db, guid_to_db},
     transfer::Value,
 };
@@ -220,17 +220,23 @@ pub(crate) async fn insert_location_folder(
 }
 
 /// A folder row as a library lookup needs it.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FolderRow {
     /// The stored id.
-    #[sqlx(rename = "Id")]
     pub(crate) id: String,
     /// The stored path, which an adopted row keeps in its token form.
-    #[sqlx(rename = "Path")]
     pub(crate) path: Option<String>,
     /// The stored name.
-    #[sqlx(rename = "Name")]
     pub(crate) name: Option<String>,
+}
+
+/// Hydrates one [`FolderRow`] from a neutral row.
+fn folder_row(row: &DbRow) -> FolderRow {
+    FolderRow {
+        id: row.text("Id").unwrap_or_default().to_owned(),
+        path: row.text("Path").map(str::to_owned),
+        name: row.text("Name").map(str::to_owned),
+    }
 }
 
 /// `RootFolder.Children.OfType<Folder>()`: the aggregate root's child folders
@@ -241,16 +247,32 @@ pub(crate) async fn root_child_folders(
     db: &Database,
     aggregate: Uuid,
 ) -> Result<Vec<FolderRow>, ServiceError> {
-    sqlx::query_as(
+    let mut connection = db
+        .acquire()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    // SQLite's insertion order is `rowid`; PostgreSQL has none, so the id
+    // stands in as the stable tie-break (`PG-09`).
+    let order = match connection.dialect() {
+        DbDialect::Sqlite => "rowid",
+        DbDialect::Postgres => r#""Id""#,
+    };
+    let mut sql = Sql::new(format!(
         r#"SELECT "Id", "Path", "Name" FROM "BaseItems"
            WHERE "ParentId" = ?1 AND "IsFolder" = 1 AND "Type" <> ?2
-           ORDER BY "SortName", rowid"#,
-    )
-    .bind(guid_to_db(aggregate))
-    .bind(stored_type_name(BaseItemKind::CollectionFolder).unwrap_or_default())
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)
+           ORDER BY "SortName", {order}"#
+    ));
+    sql.bind(Value::Text(guid_to_db(aggregate)));
+    sql.bind(Value::Text(
+        stored_type_name(BaseItemKind::CollectionFolder)
+            .unwrap_or_default()
+            .to_owned(),
+    ));
+    let rows = connection
+        .fetch_all(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    Ok(rows.iter().map(folder_row).collect())
 }
 
 /// The oldest `kind` row stored at `path` or at its `%AppDataPath%` spelling
@@ -284,11 +306,7 @@ pub(crate) async fn folder_at(
         .fetch_all(&read)
         .await
         .map_err(|e| ServiceError::Backend(e.to_string()))?;
-    Ok(rows.first().map(|row| FolderRow {
-        id: row.text("Id").unwrap_or_default().to_owned(),
-        path: row.text("Path").map(str::to_owned),
-        name: row.text("Name").map(str::to_owned),
-    }))
+    Ok(rows.first().map(folder_row))
 }
 
 /// The `kind` row stored under `id`.
@@ -297,14 +315,21 @@ pub(crate) async fn folder_of_kind(
     id: Uuid,
     kind: BaseItemKind,
 ) -> Result<Option<FolderRow>, ServiceError> {
-    sqlx::query_as(
-        r#"SELECT "Id", "Path", "Name" FROM "BaseItems" WHERE "Id" = ?1 AND "Type" = ?2"#,
-    )
-    .bind(guid_to_db(id))
-    .bind(stored_type_name(kind).unwrap_or_default())
-    .fetch_optional(db.pool())
-    .await
-    .map_err(db_err)
+    let mut connection = db
+        .acquire()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut sql =
+        Sql::new(r#"SELECT "Id", "Path", "Name" FROM "BaseItems" WHERE "Id" = ?1 AND "Type" = ?2"#);
+    sql.bind(Value::Text(guid_to_db(id)));
+    sql.bind(Value::Text(
+        stored_type_name(kind).unwrap_or_default().to_owned(),
+    ));
+    let rows = connection
+        .fetch_all(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    Ok(rows.first().map(folder_row))
 }
 
 /// Records `item`'s parent chain as its ancestors: `parent`, then each
