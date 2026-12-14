@@ -53,7 +53,18 @@ pub(crate) async fn run(db: &Database) -> Result<()> {
             reason: "the handle is not a PostgreSQL database".to_owned(),
         })?;
     let mut conn = pool.acquire().await?;
-    sqlx::query(CREATE_MIGRATIONS).execute(&mut *conn).await?;
+    // `CREATE TABLE IF NOT EXISTS` is not race-proof on PostgreSQL: two pods
+    // cold-booting one empty schema can both pass its catalog check and the
+    // loser dies on `pg_type_typname_nsp_index`. Creating the history table
+    // under the writer lock, in its own short transaction, serializes that;
+    // the baseline (and upgrade) transactions re-read behind the same lock.
+    let mut tx = conn.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(crate::executor::WRITER_LOCK_KEY)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(CREATE_MIGRATIONS).execute(&mut *tx).await?;
+    tx.commit().await?;
     let versions: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
             .fetch_all(&mut *conn)
@@ -93,24 +104,16 @@ pub(crate) async fn run(db: &Database) -> Result<()> {
 
 /// Translates the head SQLite database into an empty PostgreSQL schema and
 /// records the baseline row, in one transaction.
+///
+/// Two pods cold-booting an empty schema at once both read no recorded
+/// version before either commits, so the transaction serializes on the
+/// writer advisory lock (the first statement, as `begin_write` takes it) and
+/// re-reads the recorded versions behind it — the upgrade path's treatment.
+/// The loser of that race sees the winner's `[head]` and is a no-op instead
+/// of dying on the duplicate tables the winner created.
 async fn baseline(conn: &mut sqlx::PgConnection, head: i64) -> Result<()> {
-    let occupied: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM information_schema.tables \
-         WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' \
-           AND table_name <> '_sqlx_migrations'",
-    )
-    .fetch_one(&mut *conn)
-    .await?;
-    if occupied > 0 {
-        return Err(DbError::PostgresMigration {
-            reason: format!(
-                "the schema holds {occupied} tables but no baseline in _sqlx_migrations; \
-                 point the server at an empty PostgreSQL database, or restore a Ferrofin one"
-            ),
-        });
-    }
-
     // The SQLite chain at head: the schema's source and the rows it seeds.
+    // Built before the transaction, so the writer lock is not held across it.
     let sqlite = Database::connect_in_memory().await?;
     // Boxed: `run_migrations` dispatches back here on a PostgreSQL handle,
     // which this in-memory SQLite one is not, and the compiler cannot know.
@@ -120,6 +123,48 @@ async fn baseline(conn: &mut sqlx::PgConnection, head: i64) -> Result<()> {
     let checksum = Sha384::digest(translated.as_bytes()).to_vec();
 
     let mut tx = conn.begin().await?;
+    // The writer lock first, before any read: a concurrent cold boot queues
+    // here, and once granted, the reads that follow see the winner's commit.
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(crate::executor::WRITER_LOCK_KEY)
+        .execute(&mut *tx)
+        .await?;
+    let recorded: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&mut *tx)
+            .await?;
+    match recorded.as_slice() {
+        [] => {}
+        [version] if *version == head => {
+            // Another pod created the baseline while this one waited.
+            tx.commit().await?;
+            tracing::debug!(version = head, "PostgreSQL baseline already created");
+            return Ok(());
+        }
+        recorded => {
+            return Err(DbError::PostgresMigration {
+                reason: format!(
+                    "the recorded baseline changed while the cold boot was starting \
+                     ({recorded:?}, expected [] or [{head}]); restart the server"
+                ),
+            });
+        }
+    }
+    let occupied: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM information_schema.tables \
+         WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' \
+           AND table_name <> '_sqlx_migrations'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if occupied > 0 {
+        return Err(DbError::PostgresMigration {
+            reason: format!(
+                "the schema holds {occupied} tables but no baseline in _sqlx_migrations; \
+                 point the server at an empty PostgreSQL database, or restore a Ferrofin one"
+            ),
+        });
+    }
     let report = crate::transfer::copy_all_to_postgres(sqlite.pool(), &mut tx)
         .await
         .map_err(|error| match error {

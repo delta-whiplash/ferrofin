@@ -146,6 +146,37 @@ async fn pg_05_baseline_is_created_once_and_a_restart_is_a_no_op() {
 }
 
 #[tokio::test]
+async fn pg_05_concurrent_cold_boot_creates_the_schema_once() {
+    let Some(test) = TestSchema::new().await else {
+        return;
+    };
+    // Two handles are two pools, like two pods on one empty schema: both
+    // pass the no-version read before either commits, so both must succeed
+    // and exactly one baseline (and its seeded rows) may land.
+    let first = test.db().await;
+    let second = test.db().await;
+    let (first_result, second_result) =
+        tokio::join!(first.run_migrations(), second.run_migrations());
+    first_result.expect("first cold boot");
+    second_result.expect("second cold boot");
+    assert_eq!(versions(&first).await, [schema_head()]);
+
+    let pool = first.postgres_pool().expect("pool");
+    let placeholders: i64 = sqlx::query_scalar(
+        r#"SELECT count(*) FROM "BaseItems"
+           WHERE "Id" = '00000000-0000-0000-0000-000000000001'"#,
+    )
+    .fetch_one(pool)
+    .await
+    .expect("placeholder");
+    assert_eq!(placeholders, 1, "the baseline was copied more than once");
+
+    first.close().await;
+    second.close().await;
+    test.drop().await;
+}
+
+#[tokio::test]
 async fn pg_05_a_schema_without_a_baseline_is_refused() {
     let Some(test) = TestSchema::new().await else {
         return;

@@ -112,7 +112,7 @@ impl DbRow {
 /// `pg_locks` dump is recognizable. It must never change: a rolling update
 /// runs the old and the new binary against one database, and a different key
 /// would let them write concurrently.
-const WRITER_LOCK_KEY: i64 = 0x4645_5252_4f46_494e;
+pub(crate) const WRITER_LOCK_KEY: i64 = 0x4645_5252_4f46_494e;
 
 /// A pooled connection to either backend.
 #[derive(Debug)]
