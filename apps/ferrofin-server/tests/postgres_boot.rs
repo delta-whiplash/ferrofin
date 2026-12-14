@@ -159,6 +159,33 @@ async fn the_server_boots_on_postgres_and_serves_public_info_and_health() {
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("Healthy"), "{body}");
 
+    // A restart on the same database: the baseline is a no-op, the wiring
+    // comes up again, and readiness is served without a second administrator.
+    drop(router);
+    drop(wired);
+    db.close().await;
+    let db = open_database(&config).await.expect("restart on postgres");
+    let versions: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(db.postgres_pool().expect("pool"))
+            .await
+            .expect("versions");
+    assert_eq!(versions, [ferrofin_db::schema_head()]);
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::oneshot::channel();
+    let wired = build_app_state(&db, &config, &ffmpeg, None, shutdown_tx)
+        .await
+        .expect("app state wires on restart");
+    wired.lifecycle.set_serving();
+    let router = ferrofin_api::create_router(wired.state.clone());
+    let (status, body) = get(&router, "/health/ready").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let admin: i64 =
+        sqlx::query_scalar(r#"SELECT count(*) FROM "Users" WHERE "Username" = 'admin'"#)
+            .fetch_one(db.postgres_pool().expect("pool"))
+            .await
+            .expect("admin row");
+    assert_eq!(admin, 1, "the restart seeded a second admin");
+
     drop(router);
     drop(wired);
     db.close().await;
