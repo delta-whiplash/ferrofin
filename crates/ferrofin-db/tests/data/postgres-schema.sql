@@ -2,6 +2,17 @@ CREATE OR REPLACE FUNCTION ferrofin_lower_invariant(value text)
            RETURNS text LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
            AS 'SELECT lower(value)';
 
+CREATE OR REPLACE FUNCTION ferrofin_clean_value(value text)
+           RETURNS text LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+           AS $$
+             SELECT CASE WHEN btrim(value) = '' THEN value
+               ELSE btrim(regexp_replace(
+                 regexp_replace(ferrofin_lower_invariant(value),
+                   '[^[:alnum:][:space:]]', ' ', 'g'),
+                 '\s+', ' ', 'g'))
+             END
+           $$;
+
 CREATE TABLE "AccessSchedules" (
     "DayOfWeek" bigint NOT NULL,
     "EndHour" double precision NOT NULL,
