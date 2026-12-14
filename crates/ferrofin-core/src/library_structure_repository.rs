@@ -26,10 +26,17 @@ use crate::{
     item_type_lookup::{IdDerivation, derive_item_id_with, stored_type_name},
 };
 
-#[derive(sqlx::FromRow)]
 struct Child {
     id: String,
     path: Option<String>,
+}
+
+/// Hydrates one [`Child`] from a neutral row.
+fn child_from_row(row: &DbRow) -> Child {
+    Child {
+        id: row.text("Id").unwrap_or_default().to_owned(),
+        path: row.text("Path").map(str::to_owned),
+    }
 }
 
 /// Convert only trees still directly parented by this collection folder.
@@ -44,28 +51,36 @@ pub(crate) async fn preserve_children(
     virtual_paths: &crate::virtual_paths::VirtualPathExpander,
 ) -> Result<(), ServiceError> {
     let cf = guid_to_db(collection);
-    // Reads before it writes: lock first (see `Database::writer`).
+    // Reads before it writes: lock first, as `BEGIN IMMEDIATE` did.
     let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
+        .begin_write()
         .await
-        .map_err(db_err)?;
-    let children: Vec<Child> = sqlx::query_as(
-        r#"SELECT "Id" AS id, "Path" AS path FROM "BaseItems" WHERE "ParentId" = ?"#,
-    )
-    .bind(&cf)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut read = Sql::new(r#"SELECT "Id", "Path" FROM "BaseItems" WHERE "ParentId" = ?"#);
+    read.bind(Value::Text(cf.clone()));
+    let children: Vec<Child> = tx
+        .fetch_all(&read)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .iter()
+        .map(child_from_row)
+        .collect();
     if children.is_empty() {
         return Ok(());
     }
-    let (path, data): (Option<String>, Option<String>) =
-        sqlx::query_as(r#"SELECT "Path", "Data" FROM "BaseItems" WHERE "Id" = ?"#)
-            .bind(&cf)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(db_err)?;
+    let mut read = Sql::new(r#"SELECT "Path", "Data" FROM "BaseItems" WHERE "Id" = ?"#);
+    read.bind(Value::Text(cf.clone()));
+    let rows = tx
+        .fetch_all(&read)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let collection_row = rows
+        .first()
+        .ok_or_else(|| db_err(sqlx::Error::RowNotFound))?;
+    let (path, data) = (
+        collection_row.text("Path").map(str::to_owned),
+        collection_row.text("Data").map(str::to_owned),
+    );
     let data: serde_json::Value = data
         .as_deref()
         .and_then(|v| serde_json::from_str(v).ok())
@@ -81,12 +96,20 @@ pub(crate) async fn preserve_children(
     for child in children {
         // A pathless virtual folder belongs to the same physical location as
         // its descendants. UNION also terminates on a corrupt parent cycle.
-        let descendants: Vec<Child> = sqlx::query_as(
+        let mut read = Sql::new(
             r#"WITH RECURSIVE tree(id) AS (
                 SELECT "Id" FROM "BaseItems" WHERE "Id" = ?
                 UNION SELECT b."Id" FROM "BaseItems" b JOIN tree t ON b."ParentId" = t.id
-            ) SELECT b."Id" AS id, b."Path" AS path FROM "BaseItems" b JOIN tree t ON b."Id" = t.id"#,
-        ).bind(&child.id).fetch_all(&mut *tx).await.map_err(db_err)?;
+            ) SELECT b."Id", b."Path" FROM "BaseItems" b JOIN tree t ON b."Id" = t.id"#,
+        );
+        read.bind(Value::Text(child.id.clone()));
+        let descendants: Vec<Child> = tx
+            .fetch_all(&read)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .map(child_from_row)
+            .collect();
         // stored tokenised under the data directory (gl-1581); the locations
         // are the resolved directories
         let physical_path = child
@@ -120,35 +143,45 @@ pub(crate) async fn preserve_children(
         let now = Utc::now();
         let stored = virtual_paths.reverse(location);
         ensure_location(&mut tx, id, Some(&aggregate), &stored, (now, now)).await?;
-        sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ? WHERE "Id" = ?"#)
-            .bind(if child.id == folder {
-                &aggregate
-            } else {
-                &folder
-            })
-            .bind(&child.id)
-            .execute(&mut *tx)
+        let mut update = Sql::new(r#"UPDATE "BaseItems" SET "ParentId" = ? WHERE "Id" = ?"#);
+        update.bind(Value::Text(if child.id == folder {
+            aggregate.clone()
+        } else {
+            folder.clone()
+        }));
+        update.bind(Value::Text(child.id.clone()));
+        tx.execute(&update)
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         for row in descendants {
-            sqlx::query(
+            let mut update = Sql::new(
                 r#"UPDATE "BaseItems" SET "TopParentId" = ? WHERE "Id" = ? AND "TopParentId" = ?"#,
-            )
-            .bind(&folder)
-            .bind(&row.id)
-            .bind(&cf)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            );
+            update.bind(Value::Text(folder.clone()));
+            update.bind(Value::Text(row.id.clone()));
+            update.bind(Value::Text(cf.clone()));
+            tx.execute(&update)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
             if row.id == folder {
                 continue;
             }
-            sqlx::query(r#"INSERT OR IGNORE INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?, ?), (?, ?)"#)
-                .bind(&row.id).bind(&folder).bind(&row.id).bind(&aggregate)
-                .execute(&mut *tx).await.map_err(db_err)?;
+            let mut insert = Sql::new(insert_or_ignore(
+                r#"INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?, ?), (?, ?)"#,
+                tx.dialect(),
+            ));
+            insert.bind(Value::Text(row.id.clone()));
+            insert.bind(Value::Text(folder.clone()));
+            insert.bind(Value::Text(row.id.clone()));
+            insert.bind(Value::Text(aggregate.clone()));
+            tx.execute(&insert)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
         }
     }
-    tx.commit().await.map_err(db_err)
+    tx.commit()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))
 }
 
 /// Provision the physical parent inside the same transaction as its children:
