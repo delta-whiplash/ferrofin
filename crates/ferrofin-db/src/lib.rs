@@ -31,6 +31,7 @@ pub mod item_data;
 pub mod normalized_usernames;
 pub mod pg_schema;
 mod placeholders;
+mod postgres_integrity;
 mod postgres_migrations;
 pub mod presentation_key;
 pub mod process_lock;

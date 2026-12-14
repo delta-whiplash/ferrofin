@@ -58,6 +58,16 @@ pub enum DbError {
         reason: String,
     },
 
+    /// A PostgreSQL boot integrity check failed (`PG-06`): the live schema is
+    /// not the one this build expects, or a constraint was left unvalidated.
+    /// Dangling foreign-key rows are reported by [`DbError::MigrationIntegrity`]
+    /// instead, the same error the SQLite path raises.
+    #[error("PostgreSQL integrity check failed: {reason}")]
+    PostgresIntegrity {
+        /// What differs or was not checked.
+        reason: String,
+    },
+
     /// A stored integer did not correspond to any variant of the named enum.
     #[error("invalid discriminant {value} for enum `{enum_name}`")]
     InvalidEnumValue {
@@ -76,12 +86,12 @@ pub enum DbError {
     },
 
     /// The database holds dangling foreign-key references after the migration
-    /// chain ran (`foreign_key_check` reported violations). They may pre-date
-    /// this boot or come from a migration. The database is not opened. When
-    /// the boot that applied the migrations snapshotted the file first
-    /// (`<db>.pre-NNNN`, which a failed boot keeps), that copy is the one to
-    /// restore; there is none when nothing was pending or the copy could not
-    /// be written.
+    /// chain ran (SQLite's `foreign_key_check`, or the PostgreSQL per-constraint
+    /// check, reported violations). They may pre-date this boot or come from a
+    /// migration. The database is not opened. On SQLite, when the boot that
+    /// applied the migrations snapshotted the file first (`<db>.pre-NNNN`,
+    /// which a failed boot keeps), that copy is the one to restore; there is
+    /// none when nothing was pending or the copy could not be written.
     #[error(
         "database has {violations} foreign-key violation(s) after migrating ({tables}); database not opened"
     )]

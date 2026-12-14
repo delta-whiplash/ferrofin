@@ -41,14 +41,14 @@ struct ScratchDatabase {
 impl ScratchDatabase {
     /// Creates it, or `None` without `FERROFIN_TEST_DATABASE_URL`.
     async fn create() -> Option<Self> {
+        /// The next name, so parallel tests never share a database.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let admin_url = std::env::var("FERROFIN_TEST_DATABASE_URL").ok()?;
         // Names may only be reused once their old connections are gone.
         let name = format!(
             "ferrofin_boot_{}_{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.subsec_nanos())
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         );
         let mut admin = PgConnection::connect(&admin_url)
             .await
@@ -66,16 +66,23 @@ impl ScratchDatabase {
 
     /// Drops it. Every pool on it must be closed first.
     async fn drop(self) {
-        let Ok(mut admin) = PgConnection::connect(&self.admin_url).await else {
-            return;
-        };
-        admin
-            .execute(sqlx::AssertSqlSafe(format!(
-                "DROP DATABASE IF EXISTS \"{}\"",
-                self.name
-            )))
-            .await
-            .ok();
+        // A failed boot's pool closes its connections in the background, and
+        // DROP DATABASE refuses while any session remains: retry briefly.
+        for _ in 0..20 {
+            let Ok(mut admin) = PgConnection::connect(&self.admin_url).await else {
+                return;
+            };
+            let dropped = admin
+                .execute(sqlx::AssertSqlSafe(format!(
+                    "DROP DATABASE IF EXISTS \"{}\"",
+                    self.name
+                )))
+                .await;
+            if dropped.is_ok() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
     }
 }
 
@@ -188,6 +195,150 @@ async fn the_server_boots_on_postgres_and_serves_public_info_and_health() {
 
     drop(router);
     drop(wired);
+    db.close().await;
+    scratch.drop().await;
+}
+
+/// Runs `statements` in one transaction on `url`. `SET LOCAL` reverts at the
+/// commit, so a session setting never leaks out of the helper.
+async fn execute_all(url: &str, statements: &[&str]) {
+    let mut conn = PgConnection::connect(url).await.expect("connect");
+    let mut tx = conn.begin().await.expect("begin");
+    for statement in statements {
+        sqlx::query(sqlx::AssertSqlSafe((*statement).to_owned()))
+            .execute(&mut *tx)
+            .await
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+    }
+    tx.commit().await.expect("commit");
+    conn.close().await.expect("close");
+}
+
+/// A config that boots the server on `url`, with a private temporary dir.
+fn boot_config(url: &str, tmp: &std::path::Path) -> Config {
+    Config {
+        database_url: Some(url.to_owned()),
+        admin_password: "postgres-boot-pw".to_owned(),
+        ..Config::test_stub(tmp)
+    }
+}
+
+#[tokio::test]
+async fn pg_06_a_dangling_foreign_key_refuses_the_postgres_boot() {
+    let Some(scratch) = ScratchDatabase::create().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL integrity boot");
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let config = boot_config(&scratch.url, tmp.path());
+
+    // A clean database boots.
+    let db = open_database(&config)
+        .await
+        .expect("clean boot on postgres");
+    db.close().await;
+
+    // One row whose parent does not exist, written with the FK triggers off.
+    // `session_replication_role` needs a superuser; the disposable test
+    // server's role is one.
+    execute_all(
+        &scratch.url,
+        &[
+            "SET LOCAL session_replication_role = 'replica'",
+            r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId")
+               VALUES ('pg-06-child', 'pg-06-parent')"#,
+        ],
+    )
+    .await;
+
+    let error = open_database(&config)
+        .await
+        .expect_err("the dangling row refuses the boot");
+    let message = format!("{error:#}");
+    assert!(message.contains("foreign-key violation"), "{message}");
+    // Both columns of AncestorIds reference BaseItems.
+    assert!(message.contains("AncestorIds → BaseItems: 2"), "{message}");
+
+    // Removing it lets the next boot through again.
+    execute_all(
+        &scratch.url,
+        &[
+            "SET LOCAL session_replication_role = 'replica'",
+            r#"DELETE FROM "AncestorIds" WHERE "ItemId" = 'pg-06-child'"#,
+        ],
+    )
+    .await;
+    let db = open_database(&config).await.expect("boot after the repair");
+    db.close().await;
+    scratch.drop().await;
+}
+
+#[tokio::test]
+async fn pg_06_a_schema_that_drifted_from_this_build_is_refused() {
+    let Some(scratch) = ScratchDatabase::create().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL schema check");
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let config = boot_config(&scratch.url, tmp.path());
+    let db = open_database(&config).await.expect("clean boot");
+    db.close().await;
+
+    execute_all(&scratch.url, &[r#"DROP TABLE "KeyframeData""#]).await;
+    let error = open_database(&config)
+        .await
+        .expect_err("the missing table refuses the boot");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("PostgreSQL integrity check failed"),
+        "{message}"
+    );
+    assert!(
+        message.contains("table KeyframeData is missing"),
+        "{message}"
+    );
+    scratch.drop().await;
+}
+
+#[tokio::test]
+async fn pg_06_an_unvalidated_constraint_is_refused() {
+    let Some(scratch) = ScratchDatabase::create().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL constraint check");
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let config = boot_config(&scratch.url, tmp.path());
+    let db = open_database(&config).await.expect("clean boot");
+    db.close().await;
+
+    // The same foreign key, re-added NOT VALID: the model still matches, so
+    // the constraint-validation check is the one that must refuse it.
+    execute_all(
+        &scratch.url,
+        &[
+            r#"ALTER TABLE "AncestorIds" DROP CONSTRAINT "AncestorIds_ItemId_fkey""#,
+            r#"ALTER TABLE "AncestorIds" ADD CONSTRAINT "AncestorIds_ItemId_fkey"
+               FOREIGN KEY ("ItemId") REFERENCES "BaseItems" ("Id") ON DELETE CASCADE
+               DEFERRABLE INITIALLY IMMEDIATE NOT VALID"#,
+        ],
+    )
+    .await;
+    let error = open_database(&config)
+        .await
+        .expect_err("the NOT VALID constraint refuses the boot");
+    let message = format!("{error:#}");
+    assert!(message.contains("not validated"), "{message}");
+    assert!(
+        message.contains("AncestorIds.AncestorIds_ItemId_fkey"),
+        "{message}"
+    );
+
+    execute_all(
+        &scratch.url,
+        &[r#"ALTER TABLE "AncestorIds" VALIDATE CONSTRAINT "AncestorIds_ItemId_fkey""#],
+    )
+    .await;
+    let db = open_database(&config).await.expect("boot after validating");
     db.close().await;
     scratch.drop().await;
 }

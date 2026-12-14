@@ -80,6 +80,10 @@ pub(crate) async fn run(db: &Database) -> Result<()> {
             });
         }
     }
+    // The SQLite path's post-migration `foreign_key_check` seatbelt, plus the
+    // structural checks PostgreSQL can answer: every boot, after the
+    // migrations, before anything is served (`PG-06`).
+    crate::postgres_integrity::check(&mut conn).await?;
     Ok(())
 }
 
