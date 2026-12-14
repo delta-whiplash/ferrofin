@@ -264,6 +264,23 @@ pub async fn copy_table_to_sqlite(
     Ok(copied)
 }
 
+/// Reads one PostgreSQL row into the canonical model, `types` being each
+/// column's PostgreSQL type in order ([`copy_table_to_sqlite`] reads the same
+/// way).
+///
+/// # Errors
+/// A database error, or a column type the model does not know.
+pub fn postgres_row_values(
+    row: &sqlx::postgres::PgRow,
+    types: &[&str],
+) -> Result<Vec<Value>, TransferError> {
+    types
+        .iter()
+        .enumerate()
+        .map(|(index, pg_type)| read_postgres(row, index, pg_type))
+        .collect()
+}
+
 /// Reads one PostgreSQL column into the canonical model, by its declared type.
 fn read_postgres(
     row: &sqlx::postgres::PgRow,

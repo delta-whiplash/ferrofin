@@ -113,8 +113,9 @@ pub fn partial_output(target: &Path) -> PathBuf {
 }
 
 /// Refuses, before anything is written, an export from the directories `dirs`
-/// (with the database `database`) into `out` that would be unsafe or
-/// meaningless, and returns the preflight: the output resolved (links
+/// (with the database `database`, when the server's database is a SQLite file
+/// at all: a PostgreSQL-backed server has none) into `out` that would be
+/// unsafe or meaningless, and returns the preflight: the output resolved (links
 /// followed as far as it exists, `.` and `..` applied, no trailing `/`), the
 /// path to rename the [`partial_output`] to, with the size of each class of
 /// file the export copies and the free space. It refuses:
@@ -138,20 +139,31 @@ pub fn partial_output(target: &Path) -> PathBuf {
 pub async fn refuse_unsafe(
     dirs: &SourceDirs,
     layout: &Layout,
-    database: &Path,
+    database: Option<&Path>,
     out: &Path,
 ) -> Result<Preflight> {
-    let (dirs, layout, database, out) =
-        (dirs.clone(), *layout, database.to_owned(), out.to_owned());
+    let (dirs, layout, database, out) = (
+        dirs.clone(),
+        *layout,
+        database.map(Path::to_owned),
+        out.to_owned(),
+    );
     blocking(move || {
         let target = refusal::paths(&dirs.program_data, &out)?;
         let trees = dirs.trees(&layout)?;
         for (tree, _) in trees.copied.iter().skip(1) {
             refusal::apart(tree, &target)?;
         }
-        let real = std::fs::canonicalize(&database).map_err(failed(&database))?;
-        refusal::not_in_use(&real)?;
-        refusal::reach(&trees, (&database, &real), target)
+        match database {
+            Some(database) => {
+                let real = std::fs::canonicalize(&database).map_err(failed(&database))?;
+                refusal::not_in_use(&real)?;
+                refusal::reach(&trees, Some((&database, &real)), target)
+            }
+            // The database is a server (PostgreSQL), not a file: nothing on
+            // disk to hold open or count.
+            None => refusal::reach(&trees, None, target),
+        }
     })
     .await
 }

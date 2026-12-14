@@ -3792,14 +3792,21 @@ pub async fn build_app_state(
     // the live application paths, and each manifest records this release.
     let backup_paths: Arc<dyn ferrofin_traits::system::ServerApplicationPaths> =
         Arc::clone(&paths) as Arc<_>;
-    let backup: Arc<dyn ferrofin_traits::backup::BackupService> =
-        Arc::new(ferrofin_core::backup::FerrofinBackupService::new(
-            backup_paths,
-            Arc::clone(&state.library),
-            Arc::clone(&state.system),
-            Arc::clone(&lifecycle),
-            ferrofin_health::RELEASE_VERSION,
-        ));
+    let backup_service = ferrofin_core::backup::FerrofinBackupService::new(
+        backup_paths,
+        Arc::clone(&state.library),
+        Arc::clone(&state.system),
+        Arc::clone(&lifecycle),
+        ferrofin_health::RELEASE_VERSION,
+    );
+    // On PostgreSQL a restore writes the server, not a SQLite file, and an
+    // archive of the other backend is refused before a restart is scheduled.
+    let backup_service = if db.backend() == ferrofin_db::backend::DatabaseBackend::Postgres {
+        backup_service.with_postgres_url(&config.database_url())
+    } else {
+        backup_service
+    };
+    let backup: Arc<dyn ferrofin_traits::backup::BackupService> = Arc::new(backup_service);
     let state = state
         .with_plugin_request_handler(plugin_routes)
         .with_session_bus(Arc::clone(&session_bus))

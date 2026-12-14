@@ -40,7 +40,7 @@ PG-03 proof
 PG-04 todo
 PG-05 todo
 PG-06 proof
-PG-07 todo
+PG-07 proof
 PG-08 proof
 PG-09 todo
 PG-10 todo
@@ -74,4 +74,4 @@ RT-08 todo
 RT-09 todo
 RT-10 todo
 RT-11 todo
-RT-12 todo
+RT-12 proof

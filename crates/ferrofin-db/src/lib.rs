@@ -29,6 +29,8 @@ pub mod export;
 pub mod invalidation;
 pub mod item_data;
 pub mod normalized_usernames;
+pub mod pg_backup;
+pub mod pg_export;
 pub mod pg_schema;
 mod placeholders;
 mod postgres_integrity;

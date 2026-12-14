@@ -619,32 +619,39 @@ fn apply_scheduled_restore(
     {
         check_storage_capacity(config)?;
     }
-    Ok(match ferrofin_core::backup::apply_pending_restore(&roots) {
+    // A restore writes the database the server runs on: the SQLite file, or
+    // the PostgreSQL server (the dump is restored into it in one transaction).
+    let url = config.database_url();
+    let database = match ferrofin_db::backend::DatabaseBackend::from_url(&url) {
+        Ok(ferrofin_db::backend::DatabaseBackend::Postgres) => {
+            ferrofin_core::backup::RestoreDatabase::Postgres { url: &url }
+        }
+        _ => ferrofin_core::backup::RestoreDatabase::SqliteFile,
+    };
+    match ferrofin_core::backup::apply_pending_restore(&roots, database) {
         Ok(Some(archive)) => {
             tracing::warn!(archive = %archive.display(), "restored backup");
-            None
+            Ok(None)
         }
-        Ok(None) => None,
+        Ok(None) => Ok(None),
         // Moving the extracted files into place began and failed: the trees are
         // partly replaced. Jellyfin throws out of startup here; booting on them
         // would let the web client (which reads "the server answers again" as
         // success) announce a restore that did not happen. The marker is gone, so
         // the next boot starts on them, as a restarted Jellyfin does.
-        Err(failure) if failure.partially_applied => {
-            return Err(anyhow::anyhow!(
-                "the scheduled backup restore failed part-way and the data directory may be \
-                 partly restored: {failure}"
-            ));
-        }
+        Err(failure) if failure.partially_applied => Err(anyhow::anyhow!(
+            "the scheduled backup restore failed part-way and the data directory may be \
+             partly restored: {failure}"
+        )),
         // Nothing was replaced (a missing or foreign archive, a marker that could
         // not be removed, or an extraction that failed and removed what it
         // wrote): the server boots on its untouched data and records the failure
         // in the activity log, where an administrator will see it.
         Err(failure) => {
             tracing::error!(error = %failure, "scheduled backup restore failed and replaced nothing");
-            Some(failure)
+            Ok(Some(failure))
         }
-    })
+    }
 }
 
 /// Records a restore that replaced nothing in the activity log: the only durable,

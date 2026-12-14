@@ -68,6 +68,28 @@ pub enum DbError {
         reason: String,
     },
 
+    /// A PostgreSQL backup tool (`pg_dump`, `pg_restore` or `psql`) could not
+    /// run, or failed (`PG-07`).
+    #[error("{tool} failed: {reason}")]
+    PostgresTool {
+        /// The program that failed.
+        tool: &'static str,
+        /// What it reported, or why it could not be started.
+        reason: String,
+    },
+
+    /// A row could not be transferred between SQLite and PostgreSQL (`RT-06`).
+    #[error(transparent)]
+    Transfer(#[from] crate::transfer::TransferError),
+
+    /// A whole-database copy produced a file that fails its own checks
+    /// (`RT-02`, `RT-03`).
+    #[error("the copied database is not consistent: {reason}")]
+    CopyInconsistent {
+        /// Which check failed, and what it reported.
+        reason: String,
+    },
+
     /// A stored integer did not correspond to any variant of the named enum.
     #[error("invalid discriminant {value} for enum `{enum_name}`")]
     InvalidEnumValue {

@@ -9,6 +9,9 @@
 # Jellyfin FFmpeg supplies chromaprint; libchromaprint-tools would add an unused
 # fpcalc fallback and Debian's separate FFmpeg libraries. curl and gnupg are
 # only needed to import the repository key and are purged in the same layer.
+# postgresql-client brings pg_dump/pg_restore/psql for the PostgreSQL backend's
+# backups, restores and export-jellyfin (PG-07, RT-12); the client must not be
+# older than the operator's server.
 # 7z reads RAR comic covers; Debian ships its RAR decoders in 7zip-rar, from the
 # non-free component. Ferrofin runs 7z as a separate program and links nothing.
 FROM debian:trixie-slim
@@ -20,7 +23,7 @@ RUN sed -i 's/^Components: main$/Components: main non-free/' /etc/apt/sources.li
  && echo "deb [signed-by=/usr/share/keyrings/jellyfin.gpg] https://repo.jellyfin.org/debian trixie main" \
       > /etc/apt/sources.list.d/jellyfin.list \
  && apt-get update \
- && apt-get install -y --no-install-recommends jellyfin-ffmpeg8 7zip 7zip-rar \
+ && apt-get install -y --no-install-recommends jellyfin-ffmpeg8 7zip 7zip-rar postgresql-client \
  && ln -s /usr/lib/jellyfin-ffmpeg/ffmpeg /usr/local/bin/ffmpeg \
  && ln -s /usr/lib/jellyfin-ffmpeg/ffprobe /usr/local/bin/ffprobe \
  && apt-get purge -y --auto-remove -o APT::AutoRemove::RecommendsImportant=false curl gnupg \

@@ -235,10 +235,11 @@ pub struct Preflight {
 /// The export holds a copy of everything it reads and, while the snapshot is
 /// taken, a second copy of the database and its log beside it: `database` is
 /// its path as given (under the data directory, as the walk finds it) and
-/// `real` its real path. Returns the sizes it found.
+/// `real` its real path, `None` when the database is a server (PostgreSQL) with
+/// no file to count. Returns the sizes it found.
 pub(super) fn reach(
     trees: &Trees,
-    (database, real): (&Path, &Path),
+    database: Option<(&Path, &Path)>,
     target: PathBuf,
 ) -> Result<Preflight> {
     let mut classes: Vec<(&'static str, u64)> = CLASSES
@@ -248,8 +249,8 @@ pub(super) fn reach(
         .collect();
     let source = &trees.copied[0].0;
     let database_files: Vec<PathBuf> = database
-        .strip_prefix(source)
-        .map_or_else(|_| Vec::new(), super::database_files);
+        .and_then(|(database, _)| database.strip_prefix(source).ok())
+        .map_or_else(Vec::new, super::database_files);
     for (index, (root, place)) in trees.copied.iter().enumerate() {
         let (left_out, database_files) = if index == 0 {
             (trees.left_out_dirs(), &database_files[..])
@@ -280,10 +281,14 @@ pub(super) fn reach(
             },
         )?;
     }
-    let second_copy: u64 = ["", "-wal"]
-        .iter()
-        .map(|suffix| std::fs::metadata(super::with_suffix(real, suffix)).map_or(0, |m| m.len()))
-        .sum();
+    let second_copy: u64 = database.map_or(0, |(_, real)| {
+        ["", "-wal"]
+            .iter()
+            .map(|suffix| {
+                std::fs::metadata(super::with_suffix(real, suffix)).map_or(0, |m| m.len())
+            })
+            .sum()
+    });
     let needed = classes
         .iter()
         .fold(second_copy, |sum, (_, bytes)| sum.saturating_add(*bytes));
@@ -830,8 +835,12 @@ mod tests {
             left_out: vec![(PathBuf::from("cache"), super::super::LeftOut::NotNeeded)],
         };
         let database = source.join("a/one");
-        let preflight =
-            reach(&trees, (&database, &database), scratch.path().join("out")).expect("2 KiB fits");
+        let preflight = reach(
+            &trees,
+            Some((&database, &database)),
+            scratch.path().join("out"),
+        )
+        .expect("2 KiB fits");
         let class = |name: &str| {
             preflight
                 .classes
@@ -855,7 +864,11 @@ mod tests {
         std::fs::create_dir(&volume).expect("volume");
         std::os::unix::fs::symlink(&volume, source.join("a/linked")).expect("link");
         let real = std::fs::canonicalize(&volume).expect("real");
-        let message = reason(reach(&trees, (&database, &database), real.join("export")));
+        let message = reason(reach(
+            &trees,
+            Some((&database, &database)),
+            real.join("export"),
+        ));
         assert!(
             message.contains("reaches through") && message.contains("linked"),
             "{message}"
@@ -874,7 +887,7 @@ mod tests {
         }
         let message = reason(reach(
             &trees,
-            (&database, &database),
+            Some((&database, &database)),
             scratch.path().join("out"),
         ));
         assert!(message.contains("short"), "{message}");

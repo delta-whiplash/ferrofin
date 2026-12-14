@@ -13,10 +13,8 @@
 
 use anyhow::Context as _;
 use ferrofin_db::Database;
-use ferrofin_db::pg_schema::{read_postgres, read_sqlite};
-use ferrofin_db::transfer::{copy_all_to_postgres, copy_all_to_sqlite};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{AssertSqlSafe, Connection, PgConnection};
+use ferrofin_db::transfer::copy_all_to_postgres;
+use sqlx::{Connection, PgConnection};
 
 /// The `db-migrate` subcommand's arguments.
 #[derive(Debug, Clone, clap::Args)]
@@ -116,72 +114,7 @@ async fn postgres_to_sqlite(args: &DbMigrateArgs) -> anyhow::Result<()> {
         .await
         .context("open the PostgreSQL source")?;
     let path = sqlite_path(&args.to)?;
-    if let Ok(metadata) = std::fs::metadata(&path) {
-        anyhow::ensure!(
-            metadata.len() == 0,
-            "{} already exists and is not empty; point --to at a new file",
-            path.display()
-        );
-    }
-    let target = Database::connect(&args.to)
-        .await
-        .context("open the SQLite target")?;
-    target
-        .run_migrations()
-        .await
-        .context("migrate the SQLite target")?;
-    // One connection with foreign keys off: rows copy in any order, and the
-    // checks at the end are the arbiter.
-    let writer = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(&path)
-                .foreign_keys(false),
-        )
-        .await
-        .context("open the SQLite target for writing")?;
-
-    let source_model = read_postgres(&mut source, "public")
-        .await
-        .context("read the PostgreSQL schema")?;
-    let target_model = read_sqlite(&writer)
-        .await
-        .context("read the SQLite schema")?;
-    anyhow::ensure!(
-        source_model.tables.keys().eq(target_model.tables.keys()),
-        "the PostgreSQL and SQLite table sets differ (is the target a Ferrofin database of the same version?)"
-    );
-    for table in target_model.tables.keys() {
-        sqlx::query(AssertSqlSafe(format!("DELETE FROM \"{table}\"")))
-            .execute(&writer)
-            .await
-            .with_context(|| format!("empty {table}"))?;
-    }
-    sqlx::query("DELETE FROM sqlite_sequence")
-        .execute(&writer)
-        .await
-        .ok();
-
-    let report = copy_all_to_sqlite(&mut source, &writer).await?;
-
-    let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
-        .fetch_one(&writer)
-        .await
-        .context("integrity_check")?;
-    anyhow::ensure!(
-        integrity == "ok",
-        "the copied database fails integrity_check: {integrity}"
-    );
-    let dangling = sqlx::query("PRAGMA foreign_key_check")
-        .fetch_all(&writer)
-        .await
-        .context("foreign_key_check")?;
-    anyhow::ensure!(
-        dangling.is_empty(),
-        "the copied database has {} dangling foreign keys",
-        dangling.len()
-    );
+    let report = ferrofin_db::pg_export::copy_postgres_to_sqlite_file(&mut source, &path).await?;
     println!(
         "Copied {} tables, {} rows from {} to {}.",
         report.tables, report.rows, args.from, args.to

@@ -48,6 +48,10 @@ COPY --from=web-source /web/dist /dist
 # built --enable-chromaprint, which is what the intro skipper fingerprints
 # with; libchromaprint-tools would add an unused fpcalc fallback and Debian's
 # separate FFmpeg libraries. Keep this runtime in sync with ci/runtime.Dockerfile.
+# postgresql-client brings pg_dump/pg_restore/psql, which the PostgreSQL
+# backend's backups, restores and export-jellyfin drive (PG-07, RT-12); its
+# client must not be older than the operator's server (pg_dump refuses a newer
+# one), which is a deployment note, not something the image can know.
 # curl and gnupg are only needed to import the repository key; purge them and
 # their unused dependencies in the installation layer.
 # 7z reads RAR comic covers; Debian ships its RAR decoders in 7zip-rar, from the
@@ -61,7 +65,7 @@ RUN sed -i 's/^Components: main$/Components: main non-free/' /etc/apt/sources.li
  && echo "deb [signed-by=/usr/share/keyrings/jellyfin.gpg] https://repo.jellyfin.org/debian trixie main" \
       > /etc/apt/sources.list.d/jellyfin.list \
  && apt-get update \
- && apt-get install -y --no-install-recommends jellyfin-ffmpeg8 7zip 7zip-rar \
+ && apt-get install -y --no-install-recommends jellyfin-ffmpeg8 7zip 7zip-rar postgresql-client \
  && ln -s /usr/lib/jellyfin-ffmpeg/ffmpeg /usr/local/bin/ffmpeg \
  && ln -s /usr/lib/jellyfin-ffmpeg/ffprobe /usr/local/bin/ffprobe \
  && apt-get purge -y --auto-remove -o APT::AutoRemove::RecommendsImportant=false curl gnupg \

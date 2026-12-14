@@ -49,11 +49,46 @@ const DB_FILE_NAME: &str = "ferrofin.db";
 /// Deliberately not Jellyfin's `0.2.0`: that engine serialises each database
 /// table to JSON, while Ferrofin archives the SQLite file itself, so the two
 /// archive formats are not interchangeable and must not claim to be.
-const BACKUP_ENGINE_VERSION: &str = "1.0.0";
+pub const BACKUP_ENGINE_VERSION: &str = "1.0.0";
 
 /// The marker Restore leaves next to the archives naming the one to apply on
 /// the next boot (Jellyfin keeps the same intent in `RestoreBackupPath`).
 const RESTORE_PENDING_FILE: &str = "restore-pending";
+
+/// The name suffix of the staged database entry a PostgreSQL restore reads
+/// beside its archive: the `pg_dump` archive is restored into the server, not
+/// moved into place like the SQLite file.
+const RESTORE_DATABASE_SUFFIX: &str = ".restore-db";
+
+/// The database a scheduled restore writes: the SQLite file at
+/// [`TreeRoots::database`], or the PostgreSQL database the server runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreDatabase<'a> {
+    /// The SQLite file the tree roots name.
+    SqliteFile,
+    /// The PostgreSQL database at this URL (`PG-07`).
+    Postgres {
+        /// The connection URL, as the server was configured with it.
+        url: &'a str,
+    },
+}
+
+impl RestoreDatabase<'_> {
+    /// Whether the archive's database entry must be a SQLite file (else a
+    /// `pg_dump` archive).
+    fn is_sqlite(self) -> bool {
+        matches!(self, Self::SqliteFile)
+    }
+
+    /// What the archive's database entry must hold.
+    fn entry(self) -> ferrofin_db::pg_backup::DatabaseEntry {
+        if self.is_sqlite() {
+            ferrofin_db::pg_backup::DatabaseEntry::Sqlite
+        } else {
+            ferrofin_db::pg_backup::DatabaseEntry::Postgres
+        }
+    }
+}
 
 /// The on-disk roots of everything an archive holds: the database file
 /// (archived under `data/`), the scheduled tasks' last results, and the
@@ -233,11 +268,13 @@ fn restorable(manifest: &BackupManifest) -> bool {
 }
 
 /// Why `archive` cannot be restored, or `None` when it can: a foreign or
-/// unreadable archive, or one written by a newer Ferrofin. Upstream refuses a
+/// unreadable archive, one written by a newer Ferrofin, or one whose database
+/// entry is for the other backend (a SQLite file on a PostgreSQL server, a
+/// `pg_dump` archive on a SQLite one). Upstream refuses a
 /// newer `ServerVersion`; a Ferrofin build's is a release or `git describe`
 /// string, which does not order, so the newer-build test compares the recorded
 /// schema head (its database would not open here) instead.
-fn restore_refusal(archive: &Path) -> Option<String> {
+fn restore_refusal(archive: &Path, database: RestoreDatabase<'_>) -> Option<String> {
     let name = archive.file_name().map_or_else(
         || archive.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
@@ -248,14 +285,61 @@ fn restore_refusal(archive: &Path) -> Option<String> {
         ));
     }
     let head = ferrofin_db::schema_head();
-    match read_schema_head(archive) {
+    let newer = match read_schema_head(archive) {
         Ok(Some(written)) if written > head => Some(format!(
             "backup {name} was written by a newer version of Ferrofin (database schema \
              {written}, this version knows up to {head}) and cannot be restored by this version"
         )),
         Ok(_) => None,
         Err(reason) => Some(format!("backup {name} cannot be restored: {reason}")),
+    };
+    if newer.is_some() {
+        return newer;
     }
+    match read_database_entry(archive) {
+        Ok(Some(entry))
+            if entry != ferrofin_db::pg_backup::DatabaseEntry::Unknown
+                && entry != database.entry() =>
+        {
+            Some(format!(
+                "backup {name} holds a {entry:?} database, but this server restores {}",
+                if database.is_sqlite() {
+                    "SQLite files"
+                } else {
+                    "into PostgreSQL"
+                }
+            ))
+        }
+        Ok(_) => None,
+        Err(reason) => Some(format!("backup {name} cannot be restored: {reason}")),
+    }
+}
+
+/// The kind of database entry one archive holds: `Ok(None)` when it has none
+/// (the backup was made without the database), `Err` when the archive or the
+/// entry cannot be read.
+fn read_database_entry(
+    archive: &Path,
+) -> Result<Option<ferrofin_db::pg_backup::DatabaseEntry>, String> {
+    let file = std::fs::File::open(archive).map_err(|e| e.to_string())?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    let mut entry = match zip.by_name(&format!("data/{DB_FILE_NAME}")) {
+        Ok(entry) => entry,
+        Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut header = [0_u8; 16];
+    let mut read = 0;
+    while read < header.len() {
+        match entry.read(&mut header[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(Some(ferrofin_db::pg_backup::DatabaseEntry::of_header(
+        &header[..read],
+    )))
 }
 
 /// The [`SCHEMA_HEAD_ENTRY`] recorded in one archive: `Ok(None)` when it has
@@ -426,6 +510,10 @@ pub struct FerrofinBackupService {
     lifecycle: Arc<dyn LifecycleController>,
     /// The release recorded as each manifest's `ServerVersion`.
     server_version: &'static str,
+    /// The PostgreSQL URL when the server runs on PostgreSQL: a restore then
+    /// writes that database ([`RestoreDatabase::Postgres`]), and an archive
+    /// holding a SQLite database is refused before a restart is scheduled.
+    postgres_url: Option<String>,
 }
 
 impl FerrofinBackupService {
@@ -445,7 +533,17 @@ impl FerrofinBackupService {
             system,
             lifecycle,
             server_version,
+            postgres_url: None,
         }
+    }
+
+    /// Sets the PostgreSQL URL of the server's database: restores then go
+    /// into it instead of the SQLite file, and archives of the other backend
+    /// are refused up front.
+    #[must_use]
+    pub fn with_postgres_url(mut self, url: &str) -> Self {
+        self.postgres_url = Some(url.to_owned());
+        self
     }
 
     /// The directory holding the archives (`{data}/backups`).
@@ -582,6 +680,7 @@ impl BackupService for FerrofinBackupService {
         let requested = archive_file_name.to_owned();
         let name = sanitized_file_name(archive_file_name);
         let dir = self.backups_dir();
+        let postgres_url = self.postgres_url.clone();
         // Checking the archive (two zip reads) and writing the marker is blocking
         // file I/O, as in `list_backups`.
         let refusal = blocking(move || {
@@ -590,10 +689,15 @@ impl BackupService for FerrofinBackupService {
                 let missing = ServiceError::not_found(format!("backup {requested}"));
                 return Ok(Some(BackupError::from(missing)));
             }
+            let database = match &postgres_url {
+                Some(url) => RestoreDatabase::Postgres { url },
+                None => RestoreDatabase::SqliteFile,
+            };
             // Refuse an archive this engine cannot restore BEFORE scheduling a
             // restart for nothing (a Jellyfin archive in a shared backups dir, a
-            // stray zip, an archive from a newer Ferrofin).
-            if let Some(reason) = restore_refusal(&archive) {
+            // stray zip, an archive from a newer Ferrofin, one of the other
+            // backend).
+            if let Some(reason) = restore_refusal(&archive, database) {
                 return Ok(Some(BackupError::Unrestorable(reason)));
             }
             std::fs::write(dir.join(RESTORE_PENDING_FILE), &name)?;
@@ -835,13 +939,15 @@ pub fn restore_pending(roots: &TreeRoots) -> bool {
 /// The composition root calls this at boot BEFORE the database is opened: it
 /// reads and removes the marker under `{program_data}/data/backups/`,
 /// extracts the named archive over the tree described by `roots`
-/// (`stage_archive`, then `swap_in`), and returns the archive path it
-/// applied (`None` when nothing was pending). The marker goes first, so a
-/// restore that fails, a stale marker naming a missing or foreign archive
-/// included, is never retried by every boot. One deliberate difference from
-/// Jellyfin, whose pending path is in-memory and dies with the process: the
-/// marker is durable, so a restore scheduled right before a crash still
-/// applies on the next boot (logged).
+/// (`stage_archive`), restores its database into `database` (the SQLite file
+/// is swapped in with the trees; a PostgreSQL archive is restored into the
+/// server first, `PG-07`), and returns the archive path it applied (`None`
+/// when nothing was pending). The marker goes first, so a restore that fails,
+/// a stale marker naming a missing or foreign archive included, is never
+/// retried by every boot. One deliberate difference from Jellyfin, whose
+/// pending path is in-memory and dies with the process: the marker is
+/// durable, so a restore scheduled right before a crash still applies on the
+/// next boot (logged).
 ///
 /// # Errors
 ///
@@ -849,8 +955,12 @@ pub fn restore_pending(roots: &TreeRoots) -> bool {
 /// cannot be removed refuses the restore. Only a failure while the extracted
 /// files are moved into place leaves the trees partly replaced
 /// ([`RestoreFailure::partially_applied`]); any earlier one leaves them as
-/// they were.
-pub fn apply_pending_restore(roots: &TreeRoots) -> Result<Option<PathBuf>, RestoreFailure> {
+/// they were. A PostgreSQL restore that fails leaves the database as it was:
+/// it runs in one transaction.
+pub fn apply_pending_restore(
+    roots: &TreeRoots,
+    database: RestoreDatabase<'_>,
+) -> Result<Option<PathBuf>, RestoreFailure> {
     let dir = roots.program_data.join("data").join(BACKUPS_DIR);
     let marker = dir.join(RESTORE_PENDING_FILE);
     let Ok(name) = std::fs::read_to_string(&marker) else {
@@ -883,16 +993,37 @@ pub fn apply_pending_restore(roots: &TreeRoots) -> Result<Option<PathBuf>, Resto
             )
         })?;
     let archive = dir.join(name);
-    if let Some(reason) = restore_refusal(&archive) {
+    if let Some(reason) = restore_refusal(&archive, database) {
         return Err(untouched(Some(archive), std::io::Error::other(reason)));
     }
-    let staged =
-        stage_archive(&archive, roots).map_err(|error| untouched(Some(archive.clone()), error))?;
-    swap_in(staged, &roots.database).map_err(|error| RestoreFailure {
-        archive: Some(archive.clone()),
-        error,
-        partially_applied: true,
-    })?;
+    let staged = stage_archive(&archive, roots, database)
+        .map_err(|error| untouched(Some(archive.clone()), error))?;
+    let applied = match database {
+        RestoreDatabase::SqliteFile => {
+            swap_in(staged, &roots.database).map_err(|error| RestoreFailure {
+                archive: Some(archive.clone()),
+                error,
+                partially_applied: true,
+            })
+        }
+        RestoreDatabase::Postgres { url } => {
+            if let Some(dump) = &staged.database {
+                ferrofin_db::pg_backup::restore(url, &dump.0).map_err(|error| RestoreFailure {
+                    archive: Some(archive.clone()),
+                    error: std::io::Error::other(error),
+                    // One transaction: the database is as it was.
+                    partially_applied: false,
+                })?;
+            }
+            swap_in_files(staged.files).map_err(|error| RestoreFailure {
+                archive: Some(archive.clone()),
+                error,
+                // The database is restored; only the trees are half moved.
+                partially_applied: true,
+            })
+        }
+    };
+    applied?;
     Ok(Some(archive))
 }
 
@@ -900,10 +1031,16 @@ pub fn apply_pending_restore(roots: &TreeRoots) -> Result<Option<PathBuf>, Resto
 /// beside its destination, so the move is a rename within one directory.
 const RESTORE_STAGING_SUFFIX: &str = ".restore-tmp";
 
-/// A restore's extracted files, each named after the path it replaces plus
-/// [`RESTORE_STAGING_SUFFIX`]. Dropping it removes every one not moved into
-/// place.
-type StagedRestore = Vec<ScratchFile>;
+/// A restore's extracted files. Each of `files` is named after the path it
+/// replaces plus [`RESTORE_STAGING_SUFFIX`]; `database` is the archive's
+/// database entry, staged where the restore reads it. Dropping it removes
+/// every one not moved into place.
+struct StagedRestore {
+    /// The database entry, when the archive holds one.
+    database: Option<ScratchFile>,
+    /// Everything else, database entry excluded.
+    files: Vec<ScratchFile>,
+}
 
 /// Where `dest` is extracted before the move.
 fn staging_path(dest: &Path) -> PathBuf {
@@ -915,33 +1052,46 @@ fn staging_path(dest: &Path) -> PathBuf {
 /// [`stage_archive`] then [`swap_in`]: the whole restore.
 #[cfg(test)]
 fn restore_archive(archive_path: &Path, roots: &TreeRoots) -> std::io::Result<()> {
-    swap_in(stage_archive(archive_path, roots)?, &roots.database)
+    swap_in(
+        stage_archive(archive_path, roots, RestoreDatabase::SqliteFile)?,
+        &roots.database,
+    )
 }
 
 /// Extracts a backup archive's entries for a restore over `roots`:
-/// `data/ferrofin.db` → the database file, and each tree prefix to its on-disk
+/// `data/ferrofin.db` → the database entry, and each tree prefix to its on-disk
 /// root. Skips the manifest and anything else. Pure over paths so it is
 /// unit-testable and shared by the boot hook.
 ///
 /// Nothing is replaced yet: each file is written beside the one it replaces
-/// ([`RESTORE_STAGING_SUFFIX`]), for [`swap_in`] to move into place once the
-/// whole archive is extracted. A failure here (a corrupt entry, a full disk)
-/// removes what it wrote, so the live tree is left as it was, apart from the
-/// directories created for new files. Until the move, the restored files
-/// take disk beside the files they replace, as the database always did. The
-/// move puts a new file in place, with the umask mode and the server's owner
-/// outside the configuration tree, and replaces a link rather than writing
-/// through it. The staged names are 12 bytes longer, so a file whose name is
-/// within 12 bytes of the filesystem's limit fails the restore. The list of
-/// staged paths stays in memory until the move, one path per restored file. A
-/// process killed during a restore leaves its staged files behind; restoring
-/// the same archive again overwrites and moves them.
-fn stage_archive(archive_path: &Path, roots: &TreeRoots) -> std::io::Result<StagedRestore> {
+/// ([`RESTORE_STAGING_SUFFIX`]), for [`swap_in`] (or, for PostgreSQL, the
+/// restore of the dump) once the whole archive is extracted. The database
+/// entry is staged beside the database file for SQLite, and beside the archive
+/// for PostgreSQL ([`RESTORE_DATABASE_SUFFIX`]), whose file is not the
+/// database. A failure here (a corrupt entry, a full disk) removes what it
+/// wrote, so the live tree is left as it was, apart from the directories
+/// created for new files. Until the move, the restored files take disk beside
+/// the files they replace, as the database always did. The move puts a new
+/// file in place, with the umask mode and the server's owner outside the
+/// configuration tree, and replaces a link rather than writing through it.
+/// The staged names are 12 bytes longer, so a file whose name is within 12
+/// bytes of the filesystem's limit fails the restore. The list of staged paths
+/// stays in memory until the move, one path per restored file. A process
+/// killed during a restore leaves its staged files behind; restoring the same
+/// archive again overwrites and moves them.
+fn stage_archive(
+    archive_path: &Path,
+    roots: &TreeRoots,
+    database: RestoreDatabase<'_>,
+) -> std::io::Result<StagedRestore> {
     let file = std::fs::File::open(archive_path)?;
     let mut zip = zip::ZipArchive::new(file).map_err(std::io::Error::other)?;
     let db_entry = format!("data/{DB_FILE_NAME}");
     let mut roots = roots.clone();
-    let mut staged = StagedRestore::new();
+    let mut staged = StagedRestore {
+        database: None,
+        files: Vec::new(),
+    };
     // Two passes: everything but the metadata trees first, so the restored
     // `system.json` can name where the metadata belongs. The roots known at
     // boot come from the configuration being replaced; a backup whose
@@ -953,7 +1103,7 @@ fn stage_archive(archive_path: &Path, roots: &TreeRoots) -> std::io::Result<Stag
         if metadata_pass {
             let system_json = roots.config.join("system.json");
             let staged_json = staging_path(&system_json);
-            let restored = if staged.iter().any(|file| file.0 == staged_json) {
+            let restored = if staged.files.iter().any(|file| file.0 == staged_json) {
                 staged_json
             } else {
                 system_json
@@ -972,8 +1122,17 @@ fn stage_archive(archive_path: &Path, roots: &TreeRoots) -> std::io::Result<Stag
             if metadata_tree != metadata_pass {
                 continue;
             }
-            let (dest, private) = if enclosed == Path::new(&db_entry) {
-                (roots.database.clone(), false)
+            let is_database = enclosed == Path::new(&db_entry);
+            let (dest, private) = if is_database {
+                (
+                    match database {
+                        RestoreDatabase::SqliteFile => roots.database.clone(),
+                        RestoreDatabase::Postgres { .. } => {
+                            with_suffix(archive_path, RESTORE_DATABASE_SUFFIX)
+                        }
+                    },
+                    false,
+                )
             } else if enclosed == Path::new(TASK_RESULTS_ENTRY) {
                 (roots.task_results.clone(), false)
             } else if let Some((prefix, root, rest)) = roots.trees().find_map(|(prefix, root)| {
@@ -1006,39 +1165,56 @@ fn stage_archive(archive_path: &Path, roots: &TreeRoots) -> std::io::Result<Stag
             std::io::copy(&mut entry, &mut out)?;
             // On disk before it moves, as the database and Ferrofin's
             // configuration saves always are.
-            if private || dest == roots.database {
+            if private || is_database {
                 out.sync_all()?;
             }
-            staged.push(file);
+            if is_database {
+                staged.database = Some(file);
+            } else {
+                staged.files.push(file);
+            }
         }
     }
     Ok(staged)
 }
 
 /// Moves the files [`stage_archive`] extracted into place, each by a rename
-/// over the file it replaces. The database runs in WAL mode, so its
-/// `-wal`/`-shm` sidecars are removed just before it moves: a stale WAL left
-/// beside a restored database would be replayed over it on open. A failure
-/// part-way leaves the trees partly replaced; the files not moved yet are
-/// removed.
+/// over the file it replaces, the database first. The database runs in WAL
+/// mode, so its `-wal`/`-shm` sidecars are removed just before it moves: a
+/// stale WAL left beside a restored database would be replayed over it on
+/// open. A failure part-way leaves the trees partly replaced; the files not
+/// moved yet are removed.
 fn swap_in(staged: StagedRestore, database: &Path) -> std::io::Result<()> {
-    for file in staged {
-        // Drops the suffix [`staging_path`] appended.
-        let dest = file.0.with_extension("");
-        if dest == database {
-            for sidecar in ["-wal", "-shm"] {
-                let mut name = database.as_os_str().to_owned();
-                name.push(sidecar);
-                match std::fs::remove_file(&name) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                }
+    if let Some(file) = staged.database {
+        for sidecar in ["-wal", "-shm"] {
+            let mut name = database.as_os_str().to_owned();
+            name.push(sidecar);
+            match std::fs::remove_file(&name) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
         }
+        std::fs::rename(&file.0, database)?;
+    }
+    swap_in_files(staged.files)
+}
+
+/// [`swap_in`]'s move of the extracted files (the database excluded).
+fn swap_in_files(files: Vec<ScratchFile>) -> std::io::Result<()> {
+    for file in files {
+        // Drops the suffix [`staging_path`] appended.
+        let dest = file.0.with_extension("");
         std::fs::rename(&file.0, &dest)?;
     }
     Ok(())
+}
+
+/// `path` with `suffix` appended to its file name.
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
 /// The `MetadataPath` the restored configuration names, when it names one:
@@ -1217,7 +1393,8 @@ mod tests {
             .unwrap();
             let roots = TreeRoots::defaults(&boot, &boot.join("config"), &boot.join("ferrofin.db"));
 
-            let failure = apply_pending_restore(&roots).unwrap_err();
+            let failure =
+                apply_pending_restore(&roots, super::RestoreDatabase::SqliteFile).unwrap_err();
             assert!(failure.partially_applied, "{case}: {failure}");
             assert!(failure.archive.is_some());
             assert_eq!(boot.join(moved).is_file(), case == "config", "{case}");
@@ -1233,7 +1410,8 @@ mod tests {
 
         // A marker naming no file at all touches nothing.
         std::fs::write(backups.join(super::RESTORE_PENDING_FILE), "").unwrap();
-        let nameless = apply_pending_restore(&boot_roots).unwrap_err();
+        let nameless =
+            apply_pending_restore(&boot_roots, super::RestoreDatabase::SqliteFile).unwrap_err();
         assert!(!nameless.partially_applied);
         assert!(nameless.archive.is_none());
         assert!(nameless.to_string().starts_with("restoring a backup:"));
@@ -1321,7 +1499,8 @@ mod tests {
             let boot_roots =
                 TreeRoots::defaults(&boot, &boot.join("config"), &boot.join("ferrofin.db"));
 
-            let failure = apply_pending_restore(&boot_roots).unwrap_err();
+            let failure =
+                apply_pending_restore(&boot_roots, super::RestoreDatabase::SqliteFile).unwrap_err();
             for (rel, contents) in live {
                 assert_eq!(
                     std::fs::read_to_string(boot.join(rel)).unwrap(),
@@ -1353,7 +1532,7 @@ mod tests {
         // Root ignores the mode bits: then there is nothing to show.
         let removable = std::fs::File::create(backups.join("probe")).is_ok();
         let roots = TreeRoots::defaults(&boot, &boot.join("config"), &boot.join("ferrofin.db"));
-        let result = super::apply_pending_restore(&roots);
+        let result = super::apply_pending_restore(&roots, super::RestoreDatabase::SqliteFile);
         std::fs::set_permissions(&backups, std::fs::Permissions::from_mode(0o755)).unwrap();
         if removable {
             return;
@@ -1402,7 +1581,8 @@ mod tests {
         std::fs::write(backups.join(super::RESTORE_PENDING_FILE), "newer.zip").unwrap();
         let roots = TreeRoots::defaults(&boot, &boot.join("config"), &boot.join("ferrofin.db"));
 
-        let refused = super::apply_pending_restore(&roots).unwrap_err();
+        let refused =
+            super::apply_pending_restore(&roots, super::RestoreDatabase::SqliteFile).unwrap_err();
         assert!(!refused.partially_applied, "{refused}");
         assert!(refused.to_string().contains("newer"), "{refused}");
         assert_eq!(std::fs::read(boot.join("ferrofin.db")).unwrap(), b"LIVE");
@@ -1419,7 +1599,8 @@ mod tests {
             zip.write_all(b"v2").unwrap();
             zip.finish().unwrap();
         }
-        let reason = super::restore_refusal(&garbled).expect("refused");
+        let reason =
+            super::restore_refusal(&garbled, super::RestoreDatabase::SqliteFile).expect("refused");
         assert!(reason.contains("unreadable"), "{reason}");
 
         // An archive this build writes records its own head and is restorable.
@@ -1437,7 +1618,10 @@ mod tests {
             super::read_schema_head(&written),
             Ok(Some(ferrofin_db::schema_head()))
         );
-        assert_eq!(super::restore_refusal(&written), None);
+        assert_eq!(
+            super::restore_refusal(&written, super::RestoreDatabase::SqliteFile),
+            None
+        );
 
         // An archive from before the entry existed is no newer than this build.
         let legacy = backups.join("legacy.zip");
@@ -1449,7 +1633,66 @@ mod tests {
             zip.write_all(manifest.as_bytes()).unwrap();
             zip.finish().unwrap();
         }
-        assert_eq!(super::restore_refusal(&legacy), None);
+        assert_eq!(
+            super::restore_refusal(&legacy, super::RestoreDatabase::SqliteFile),
+            None
+        );
+    }
+
+    /// A backup of the other backend is refused before anything is touched: a
+    /// `pg_dump` archive cannot be swapped in as a SQLite file, and a SQLite
+    /// file is not a `pg_dump` archive. The live database stays.
+    #[test]
+    fn an_archive_of_the_other_backend_is_refused_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let boot = tmp.path().join("boot");
+        let backups = boot.join("data").join(super::BACKUPS_DIR);
+        std::fs::create_dir_all(&backups).unwrap();
+        std::fs::write(boot.join("ferrofin.db"), b"LIVE").unwrap();
+        let roots = TreeRoots::defaults(&boot, &boot.join("config"), &boot.join("ferrofin.db"));
+        let write = |name: &str, database: &[u8]| {
+            let manifest = format!(
+                r#"{{"DateCreated":"2024-01-01T00:00:00Z","ServerVersion":"0.4.1","BackupEngineVersion":"{}","Options":{{}}}}"#,
+                super::BACKUP_ENGINE_VERSION
+            );
+            let file = std::fs::File::create(backups.join(name)).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("manifest.json", opts).unwrap();
+            zip.write_all(manifest.as_bytes()).unwrap();
+            zip.start_file(super::SCHEMA_HEAD_ENTRY, opts).unwrap();
+            zip.write_all(ferrofin_db::schema_head().to_string().as_bytes())
+                .unwrap();
+            zip.start_file("data/ferrofin.db", opts).unwrap();
+            zip.write_all(database).unwrap();
+            zip.finish().unwrap();
+        };
+
+        // A PostgreSQL backup on a SQLite server.
+        write("postgres.zip", b"PGDMP a dump");
+        let reason = super::restore_refusal(
+            &backups.join("postgres.zip"),
+            super::RestoreDatabase::SqliteFile,
+        )
+        .expect("refused");
+        assert!(reason.contains("Postgres"), "{reason}");
+        std::fs::write(backups.join(super::RESTORE_PENDING_FILE), "postgres.zip").unwrap();
+        let refused =
+            super::apply_pending_restore(&roots, super::RestoreDatabase::SqliteFile).unwrap_err();
+        assert!(!refused.partially_applied, "{refused}");
+        assert_eq!(std::fs::read(boot.join("ferrofin.db")).unwrap(), b"LIVE");
+
+        // A SQLite backup on a PostgreSQL server (only the refusal is checked:
+        // the restore would need a server).
+        write("sqlite.zip", b"SQLite format 3\0");
+        let reason = super::restore_refusal(
+            &backups.join("sqlite.zip"),
+            super::RestoreDatabase::Postgres {
+                url: "postgres://unused",
+            },
+        )
+        .expect("refused");
+        assert!(reason.contains("Sqlite"), "{reason}");
     }
 
     /// A backup whose configuration relocates the metadata tree restores its
@@ -1601,7 +1844,8 @@ mod tests {
             &boot_root.join("ferrofin.db"),
         );
         assert!(super::restore_pending(&boot_roots), "the marker is seen");
-        let applied = super::apply_pending_restore(&boot_roots).unwrap();
+        let applied =
+            super::apply_pending_restore(&boot_roots, super::RestoreDatabase::SqliteFile).unwrap();
         assert!(!super::restore_pending(&boot_roots), "nothing pends after");
         assert_eq!(
             applied.as_deref(),
@@ -1615,14 +1859,22 @@ mod tests {
             !boot_backups.join(super::RESTORE_PENDING_FILE).exists(),
             "marker consumed"
         );
-        assert_eq!(super::apply_pending_restore(&boot_roots).unwrap(), None);
+        assert_eq!(
+            super::apply_pending_restore(&boot_roots, super::RestoreDatabase::SqliteFile).unwrap(),
+            None
+        );
         // A marker naming a missing archive errors once and is dropped; nothing
         // was written, so the server may still boot.
         std::fs::write(boot_backups.join(super::RESTORE_PENDING_FILE), "gone.zip").unwrap();
-        let rejected = super::apply_pending_restore(&boot_roots).unwrap_err();
+        let rejected =
+            super::apply_pending_restore(&boot_roots, super::RestoreDatabase::SqliteFile)
+                .unwrap_err();
         assert!(!rejected.partially_applied);
         assert!(rejected.to_string().contains("gone.zip"), "{rejected}");
-        assert_eq!(super::apply_pending_restore(&boot_roots).unwrap(), None);
+        assert_eq!(
+            super::apply_pending_restore(&boot_roots, super::RestoreDatabase::SqliteFile).unwrap(),
+            None
+        );
         // A foreign archive (Jellyfin's engine) is refused, marker dropped.
         let foreign = boot_backups.join("jellyfin-backup.zip");
         {
@@ -1639,11 +1891,14 @@ mod tests {
         )
         .unwrap();
         assert!(
-            !super::apply_pending_restore(&boot_roots)
+            !super::apply_pending_restore(&boot_roots, super::RestoreDatabase::SqliteFile)
                 .unwrap_err()
                 .partially_applied
         );
-        assert_eq!(super::apply_pending_restore(&boot_roots).unwrap(), None);
+        assert_eq!(
+            super::apply_pending_restore(&boot_roots, super::RestoreDatabase::SqliteFile).unwrap(),
+            None
+        );
 
         // Listing the backups directory finds the archive: a second, newer
         // backup is listed beside it and a non-zip file is ignored.

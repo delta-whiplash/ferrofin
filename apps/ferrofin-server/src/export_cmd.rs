@@ -17,6 +17,7 @@ use ferrofin_db::export::{
     ContainerFile, DOCKER, DatabaseEdits, EXPORTED_DATABASE, ExportSummary, LOSS_REPORT, LeftOut,
     LibraryContainer, Preflight, SourceDirs,
 };
+use sqlx::Connection as _;
 
 use crate::config::Config;
 
@@ -44,6 +45,11 @@ const PROBE_ANSWER_LIMIT: usize = 64 * 1024;
 
 /// Jellyfin's backups directory under the output (`{DataPath}/backups`).
 const JELLYFIN_BACKUPS: &str = "data/backups";
+
+/// The subdirectory of the export's partial output holding the SQLite working
+/// copy a PostgreSQL database is converted into (`RT-12`). It is removed
+/// before the output is renamed into place, so it is never part of the export.
+const EXPORT_STAGING: &str = ".ferrofin-export-database";
 
 /// Where Ferrofin keeps its scheduled tasks' last results, relative to its
 /// data directory.
@@ -81,10 +87,14 @@ pub async fn run(config: &Config, args: &ExportJellyfinArgs) -> anyhow::Result<(
         )
     };
     let dirs = source_dirs(config);
-    let preflight =
-        ferrofin_db::export::refuse_unsafe(&dirs, &DOCKER, &config.database_path(), out)
-            .await
-            .with_context(nothing_written)?;
+    // The server's database: a SQLite file the export reads, or a PostgreSQL
+    // server it first converts into one (`RT-12`).
+    let database_url = config.database_url();
+    let database_path = config.database_path();
+    let database = export_database(&database_url, &database_path).with_context(nothing_written)?;
+    let preflight = ferrofin_db::export::refuse_unsafe(&dirs, &DOCKER, database.file(), out)
+        .await
+        .with_context(nothing_written)?;
     let target = preflight.target.clone();
     // Where the server would listen and mount: the Networking page's saved
     // port and base URL outrank `config.toml`'s, and a flag or variable
@@ -110,14 +120,21 @@ pub async fn run(config: &Config, args: &ExportJellyfinArgs) -> anyhow::Result<(
         .await
         .with_context(nothing_written)?;
     let written = async {
-        let summary = ferrofin_db::export::export_data_dir(
-            &dirs,
-            &DOCKER,
-            &config.database_path(),
-            &partial,
-            ferrofin_health::build_version(),
-        )
-        .await?;
+        let summary = match database {
+            ExportDatabase::File(path) => {
+                ferrofin_db::export::export_data_dir(
+                    &dirs,
+                    &DOCKER,
+                    path,
+                    &partial,
+                    ferrofin_health::build_version(),
+                )
+                .await?
+            }
+            ExportDatabase::Postgres(url) => {
+                export_postgres(url, &dirs, &partial, ferrofin_health::build_version()).await?
+            }
+        };
         let libraries = library_options(config, &summary, libraries).await?;
         configuration.files.extend(libraries.files);
         configuration.not_exported.extend(libraries.not_exported);
@@ -125,19 +142,7 @@ pub async fn run(config: &Config, args: &ExportJellyfinArgs) -> anyhow::Result<(
         live_tv_and_plugins(config, &summary, &partial, &mut configuration, &mut inputs).await?;
         write_configuration(&configuration, &partial).await?;
         let report = loss_report(&summary.edits, &configuration, &inputs);
-        let written = partial.join(LOSS_REPORT);
-        tokio::fs::write(&written, &report)
-            .await
-            .with_context(|| format!("could not write {}", written.display()))?;
-        tokio::fs::rename(&partial, &target)
-            .await
-            .with_context(|| {
-                format!(
-                    "could not rename {} to {}",
-                    partial.display(),
-                    target.display()
-                )
-            })?;
+        finish_export(&partial, &target, &report).await?;
         anyhow::Ok((summary, report))
     }
     .await;
@@ -171,6 +176,99 @@ pub async fn run(config: &Config, args: &ExportJellyfinArgs) -> anyhow::Result<(
     print_paths(config, &target, &summary);
     print!("\n{report}");
     Ok(())
+}
+
+/// The database an export reads.
+#[derive(Debug, Clone, Copy)]
+enum ExportDatabase<'a> {
+    /// A SQLite file, snapshot in place.
+    File(&'a Path),
+    /// A PostgreSQL server, converted into a SQLite file first.
+    Postgres(&'a str),
+}
+
+impl<'a> ExportDatabase<'a> {
+    /// The SQLite file, for the preflight's in-use check, when there is one.
+    fn file(self) -> Option<&'a Path> {
+        match self {
+            Self::File(path) => Some(path),
+            Self::Postgres(_) => None,
+        }
+    }
+}
+
+/// The database `url` names: the SQLite file at `path`, or the PostgreSQL
+/// server the URL names.
+fn export_database<'a>(url: &'a str, path: &'a Path) -> anyhow::Result<ExportDatabase<'a>> {
+    use ferrofin_db::backend::DatabaseBackend;
+
+    Ok(
+        match DatabaseBackend::from_url(url).map_err(|error| anyhow::anyhow!("{error}"))? {
+            DatabaseBackend::Sqlite => ExportDatabase::File(path),
+            DatabaseBackend::Postgres => ExportDatabase::Postgres(url),
+        },
+    )
+}
+
+/// Writes the loss report into the finished export and renames it into place.
+async fn finish_export(partial: &Path, target: &Path, report: &str) -> anyhow::Result<()> {
+    let written = partial.join(LOSS_REPORT);
+    tokio::fs::write(&written, report)
+        .await
+        .with_context(|| format!("could not write {}", written.display()))?;
+    tokio::fs::rename(partial, target).await.with_context(|| {
+        format!(
+            "could not rename {} to {}",
+            partial.display(),
+            target.display()
+        )
+    })
+}
+
+/// Exports the data directory of a server running on PostgreSQL (`RT-12`):
+/// converts the database into a SQLite working copy under `partial` with the
+/// round trip's copy tool ([`ferrofin_db::pg_export::copy_postgres_to_sqlite_file`], a
+/// freshly migrated Ferrofin database), then runs the same Jellyfin layout
+/// export on that file ([`ferrofin_db::export::export_data_dir`]). The working
+/// copy is removed again before the caller renames `partial` into place.
+async fn export_postgres(
+    url: &str,
+    dirs: &SourceDirs,
+    partial: &Path,
+    build: &str,
+) -> anyhow::Result<ExportSummary> {
+    let staging = partial.join(EXPORT_STAGING);
+    tokio::fs::create_dir_all(&staging)
+        .await
+        .with_context(|| format!("could not create {}", staging.display()))?;
+    let sqlite = staging.join("ferrofin.db");
+    let exported = async {
+        let mut source = sqlx::PgConnection::connect(url)
+            .await
+            .context("could not open the PostgreSQL database")?;
+        let report =
+            ferrofin_db::pg_export::copy_postgres_to_sqlite_file(&mut source, &sqlite).await?;
+        source
+            .close()
+            .await
+            .context("could not close the PostgreSQL connection")?;
+        println!(
+            "Converted the PostgreSQL database into a SQLite working copy: {} tables, {} rows.",
+            report.tables, report.rows
+        );
+        ferrofin_db::export::export_data_dir(dirs, &DOCKER, &sqlite, partial, build)
+            .await
+            .map_err(anyhow::Error::from)
+    }
+    .await;
+    if let Err(error) = tokio::fs::remove_dir_all(&staging).await {
+        // A failed export's partial output, staging included, is removed by
+        // the caller: keep its error, which is the one to report.
+        if exported.is_ok() {
+            return Err(error).with_context(|| format!("could not remove {}", staging.display()));
+        }
+    }
+    exported
 }
 
 /// Reads Ferrofin's configuration as the files Jellyfin reads: the six
