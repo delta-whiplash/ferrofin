@@ -912,6 +912,8 @@ mod tests {
     /// one labelled line each, so the two backends can be compared.
     #[allow(clippy::too_many_lines)] // one linear scenario over the repository
     async fn exercise(db: &Database) -> Vec<String> {
+        use ferrofin_traits::stubs::LiveTvManager as _;
+
         let mut out = Vec::new();
 
         // --- timers ---------------------------------------------------------
@@ -1294,6 +1296,37 @@ mod tests {
             crate::guide_repository::tuner_hosts_exist(db)
                 .await
                 .expect("tuner hosts again"),
+        );
+        // The manager's stored-row readers over the same rows (the boot path's
+        // tuner flag seed, timer list and single-timer read).
+        let manager = crate::FerrofinLiveTvManager::new(
+            db.clone(),
+            std::sync::Arc::new(crate::ReqwestFetcher::new()),
+            "srv".to_owned(),
+            std::path::PathBuf::from("/tmp/ferrofin-livetv-tests"),
+        );
+        note(
+            &mut out,
+            "manager tuner hosts",
+            manager.get_tuner_hosts().await.expect("tuner hosts").len(),
+        );
+        let mut manager_timers: Vec<String> = manager
+            .get_timers()
+            .await
+            .expect("timers")
+            .iter()
+            .filter_map(|timer| timer.base.id.clone())
+            .collect();
+        manager_timers.sort();
+        note(&mut out, "manager timers", manager_timers);
+        note(
+            &mut out,
+            "manager timer",
+            manager
+                .get_timer("timer-1")
+                .await
+                .expect("timer")
+                .and_then(|timer| timer.base.name),
         );
 
         // --- fault injection -------------------------------------------------
