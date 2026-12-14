@@ -396,13 +396,13 @@ const PROGRAM_UPSERT_CONFLICT: &str = r#" ON CONFLICT("Id") DO UPDATE SET
                     "Audio"=excluded."Audio","IsHD"=excluded."IsHD",
                     "OriginalAirDate"=excluded."OriginalAirDate",
                     "SeriesZap2It"=excluded."SeriesZap2It"
-                WHERE "DateCreated" IS NULL
-                   OR ("ChannelId","StartDate","EndDate","Title","EpisodeTitle","Overview",
-                       "Genres","ImageUrl","ProductionYear","EpisodeNum","IsNew","IsPremiere",
-                       "IsRepeat","OfficialRating","IsMovie","IsSeries","IsNews","IsKids",
-                       "IsSports","ExternalId","IsLive","ExternalSeriesId","SeasonNumber",
-                       "EpisodeNumber","ShowId","Etag","Audio","IsHD","OriginalAirDate",
-                       "SeriesZap2It")
+                WHERE "FerrofinLiveTvPrograms"."DateCreated" IS NULL
+                   OR ("FerrofinLiveTvPrograms"."ChannelId","FerrofinLiveTvPrograms"."StartDate","FerrofinLiveTvPrograms"."EndDate","FerrofinLiveTvPrograms"."Title","FerrofinLiveTvPrograms"."EpisodeTitle","FerrofinLiveTvPrograms"."Overview",
+                       "FerrofinLiveTvPrograms"."Genres","FerrofinLiveTvPrograms"."ImageUrl","FerrofinLiveTvPrograms"."ProductionYear","FerrofinLiveTvPrograms"."EpisodeNum","FerrofinLiveTvPrograms"."IsNew","FerrofinLiveTvPrograms"."IsPremiere",
+                       "FerrofinLiveTvPrograms"."IsRepeat","FerrofinLiveTvPrograms"."OfficialRating","FerrofinLiveTvPrograms"."IsMovie","FerrofinLiveTvPrograms"."IsSeries","FerrofinLiveTvPrograms"."IsNews","FerrofinLiveTvPrograms"."IsKids",
+                       "FerrofinLiveTvPrograms"."IsSports","FerrofinLiveTvPrograms"."ExternalId","FerrofinLiveTvPrograms"."IsLive","FerrofinLiveTvPrograms"."ExternalSeriesId","FerrofinLiveTvPrograms"."SeasonNumber",
+                       "FerrofinLiveTvPrograms"."EpisodeNumber","FerrofinLiveTvPrograms"."ShowId","FerrofinLiveTvPrograms"."Etag","FerrofinLiveTvPrograms"."Audio","FerrofinLiveTvPrograms"."IsHD","FerrofinLiveTvPrograms"."OriginalAirDate",
+                       "FerrofinLiveTvPrograms"."SeriesZap2It")
                IS NOT (excluded."ChannelId",excluded."StartDate",excluded."EndDate",
                        excluded."Title",excluded."EpisodeTitle",excluded."Overview",
                        excluded."Genres",excluded."ImageUrl",excluded."ProductionYear",
@@ -12326,6 +12326,132 @@ mod tests {
     /// item by its key, with every rule on (a maximum rating, a blocked
     /// unrated kind, a blocked tag), and keep every step of the unrestricted
     /// plan: the restriction is a correlated `EXISTS`, never a scan.
+    /// The guide's write transaction and the program query it feeds run on
+    /// PostgreSQL: the multi-row upsert (with `IS DISTINCT FROM`), the
+    /// leftover-airing delete, and the filter/order/paging builder.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one linear scenario over the guide write
+    async fn the_guide_write_and_program_query_run_on_postgres() {
+        use super::{
+            CategoryClasses, GuideWrite, XmltvProgramme, program_rows_query, push_program_filters,
+            read, xmltv_program_rows,
+        };
+        use ferrofin_model::live_tv::ListingsProviderInfo;
+
+        let Some(test) = crate::postgres_test::PostgresTest::new().await else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        let db = &test.db;
+        let channel = "AAAAAAAA-1111-1111-1111-111111111111";
+        let mut conn = db.acquire_writer().await.expect("writer");
+        conn.execute(&Sql::new(format!(
+            r#"INSERT INTO "FerrofinLiveTvChannels" ("Id","TunerHostId","Name","StreamUrl")
+               VALUES ('{channel}', 'tuner', 'One', 'http://tuner')"#
+        )))
+        .await
+        .expect("channel");
+        conn.execute(&Sql::new(format!(
+            r#"INSERT INTO "BaseItems"
+               ("Id","IsFolder","IsInMixedFolder","IsLocked","IsMovie","IsRepeat",
+                "IsSeries","IsVirtualItem","Type")
+               VALUES ('{channel}', 1, 0, 0, 0, 0, 0, 1,
+                       'MediaBrowser.Controller.LiveTv.LiveTvChannel')"#
+        )))
+        .await
+        .expect("channel item");
+        drop(conn);
+
+        let classes = CategoryClasses::from_provider(&ListingsProviderInfo::default());
+        let by_epg_channel = HashMap::from([(
+            "one.tv".to_owned(),
+            vec![(channel.to_owned(), "external".to_owned())],
+        )]);
+        let airing = XmltvProgramme {
+            channel_id: "one.tv".to_owned(),
+            start: chrono::DateTime::parse_from_rfc3339("2030-01-01T06:00:00+00:00").ok(),
+            stop: chrono::DateTime::parse_from_rfc3339("2030-01-01T07:00:00+00:00").ok(),
+            title: "PG Airing".to_owned(),
+            ..XmltvProgramme::default()
+        };
+
+        let mut write = GuideWrite::begin(db).await.expect("begin");
+        let mut rows: Vec<_> = xmltv_program_rows(&airing, &by_epg_channel, &classes).collect();
+        let expected = rows.len();
+        assert!(expected > 0);
+        write.upsert(&mut rows).await.expect("upsert");
+        // Written again unchanged: the `WHERE` keeps the stored row.
+        let mut again: Vec<_> = xmltv_program_rows(&airing, &by_epg_channel, &classes).collect();
+        write.upsert(&mut again).await.expect("upsert again");
+        let mut filled = std::collections::HashSet::new();
+        let written = write
+            .finish(&[channel.to_owned()], &mut filled)
+            .await
+            .expect("finish");
+        assert_eq!(written.len(), expected);
+        assert!(filled.contains(channel));
+
+        let mut conn = db.acquire().await.expect("conn");
+        let stored = read(
+            &mut conn,
+            &Sql::new(
+                r#"SELECT "Title","ChannelId","StartDate","EndDate" FROM "FerrofinLiveTvPrograms""#,
+            ),
+        )
+        .await
+        .expect("stored");
+        assert_eq!(stored.len(), expected);
+        assert_eq!(stored[0].text("Title"), Some("PG Airing"));
+
+        let now = Utc::now();
+        let query = InternalItemsQuery {
+            channel_ids: vec![Uuid::parse_str(channel).expect("uuid")],
+            min_end_date: Some(now),
+            order_by: vec![(ItemSortBy::StartDate, SortOrder::Ascending)],
+            ..InternalItemsQuery::default()
+        };
+        let rows = read(
+            &mut conn,
+            &program_rows_query(DbDialect::Postgres, &query, now, None),
+        )
+        .await
+        .expect("program rows");
+        assert_eq!(rows.len(), expected);
+        assert_eq!(rows[0].text("Title"), Some("PG Airing"));
+
+        // Every filter arm and sort key at once, so each PostgreSQL variant
+        // parses: the JSON genre expansion, the clean-value comparisons, the
+        // sort keys and the bare OFFSET.
+        let rich = InternalItemsQuery {
+            channel_ids: vec![Uuid::parse_str(channel).expect("uuid")],
+            name: Some("PG Airing".to_owned()),
+            genres: vec!["News".to_owned()],
+            is_airing: Some(false),
+            is_movie: Some(false),
+            is_news: Some(false),
+            order_by: vec![
+                (ItemSortBy::Random, SortOrder::Ascending),
+                (ItemSortBy::PremiereDate, SortOrder::Descending),
+                (ItemSortBy::Artist, SortOrder::Ascending),
+                (ItemSortBy::DatePlayed, SortOrder::Descending),
+            ],
+            start_index: Some(5),
+            ..InternalItemsQuery::default()
+        };
+        read(
+            &mut conn,
+            &program_rows_query(DbDialect::Postgres, &rich, now, None),
+        )
+        .await
+        .expect("rich program rows");
+        let mut count = Sql::new(super::PROGRAM_COUNT);
+        push_program_filters(&mut count, DbDialect::Postgres, &rich, now, None);
+        read(&mut conn, &count).await.expect("count");
+
+        drop(conn);
+        test.cleanup().await;
+    }
+
     #[test]
     fn the_program_upsert_compares_rows_per_dialect() {
         let sqlite = super::program_upsert_conflict(DbDialect::Sqlite);
@@ -16671,7 +16797,7 @@ mod tests {
             );
         }
         assert_eq!(set.matches("\"=").count(), assigned.len() + 1, "{set}");
-        assert_eq!(names(stored, ""), assigned);
+        assert_eq!(names(stored, "\"FerrofinLiveTvPrograms\"."), assigned);
         assert_eq!(names(listed, "excluded."), assigned);
     }
 

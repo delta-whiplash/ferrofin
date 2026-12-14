@@ -33,6 +33,8 @@ pub mod m3u;
 pub mod manager;
 pub mod mapping;
 mod ownership;
+#[cfg(test)]
+mod postgres_test;
 pub mod projection;
 mod recording_folders;
 pub mod recording_metadata;
