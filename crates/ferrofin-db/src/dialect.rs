@@ -108,7 +108,7 @@ pub fn postgres_placeholders(sql: &str) -> String {
 mod tests {
     use super::{
         Sql, insert_or_ignore, json_array_each, json_array_values, json_list_has,
-        json_list_without, nocase, now_ms, postgres_placeholders,
+        json_list_without, nocase, now_ms, postgres_placeholders, random_sql,
     };
     use crate::backend::DbDialect;
     use crate::transfer::Value;
@@ -207,6 +207,12 @@ mod tests {
             now_ms(DbDialect::Postgres),
             "(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint"
         );
+    }
+
+    #[test]
+    fn random_sql_is_each_dialects_draw() {
+        assert_eq!(random_sql(DbDialect::Sqlite), "ferrofin_random()");
+        assert_eq!(random_sql(DbDialect::Postgres), "random()");
     }
 
     #[test]
@@ -370,6 +376,20 @@ pub fn nocase(column: &str, dialect: DbDialect) -> String {
         DbDialect::Postgres => format!(
             "translate({column}, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')"
         ),
+    }
+}
+
+/// The SQL expression for a per-row random draw.
+///
+/// SQLite sorts by [`ferrofin_random`](crate::sqlite_random::RANDOM_SQL_EXPR),
+/// Ferrofin's thread-local replacement for `RANDOM()` (whose process-wide PRNG
+/// mutex collapses under concurrent ordered scans); PostgreSQL's `random()` is
+/// already per-backend and doubles as the same uniform draw.
+#[must_use]
+pub fn random_sql(dialect: DbDialect) -> &'static str {
+    match dialect {
+        DbDialect::Sqlite => crate::sqlite_random::RANDOM_SQL_EXPR,
+        DbDialect::Postgres => "random()",
     }
 }
 

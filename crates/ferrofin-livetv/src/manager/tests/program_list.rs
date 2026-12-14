@@ -111,9 +111,14 @@ async fn the_genre_id_filter_reads_each_airing_values_by_its_id() {
         limit: Some(20),
         ..InternalItemsQuery::default()
     };
-    let plan = crate::guide_repository::test_support::plan(
+    let plan = crate::guide_repository::test_support::plan_sql(
         &lab.mgr.db,
-        super::super::program_rows_query(&query, now, None),
+        super::super::program_rows_query(
+            ferrofin_db::backend::DbDialect::Sqlite,
+            &query,
+            now,
+            None,
+        ),
     )
     .await
     .expect("plan");
@@ -401,9 +406,14 @@ async fn the_guide_order_reads_each_airing_item_by_its_id() {
             limit: Some(20),
             ..InternalItemsQuery::default()
         };
-        crate::guide_repository::test_support::plan(
+        crate::guide_repository::test_support::plan_sql(
             &lab.mgr.db,
-            super::super::program_rows_query(&query, now, None),
+            super::super::program_rows_query(
+                ferrofin_db::backend::DbDialect::Sqlite,
+                &query,
+                now,
+                None,
+            ),
         )
     };
     let item_by_id = "SEARCH item USING INDEX sqlite_autoindex_BaseItems_1 (Id=?) LEFT-JOIN";
@@ -518,9 +528,14 @@ async fn the_category_flags_keep_the_guide_plans(
         limit: Some(20),
         ..InternalItemsQuery::default()
     };
-    let plan = crate::guide_repository::test_support::plan(
+    let plan = crate::guide_repository::test_support::plan_sql(
         &lab.mgr.db,
-        super::super::program_rows_query(&query, now, None),
+        super::super::program_rows_query(
+            ferrofin_db::backend::DbDialect::Sqlite,
+            &query,
+            now,
+            None,
+        ),
     )
     .await
     .expect("plan");

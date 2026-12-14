@@ -5,6 +5,7 @@
 //! [`crate::manager::FerrofinLiveTvManager`].
 
 use ferrofin_db::Database;
+use ferrofin_db::backend::DbDialect;
 use ferrofin_db::dialect::{Sql, nocase};
 use ferrofin_db::executor::{DbExec, DbRow};
 use ferrofin_db::store::guid_to_db;
@@ -67,7 +68,7 @@ fn channel_from_row(row: &DbRow) -> Result<ChannelRow, ServiceError> {
 }
 
 /// One [`ProgramRow`] from [`PROGRAM_SELECT`]'s projection.
-fn program_from_row(row: &DbRow) -> Result<ProgramRow, ServiceError> {
+pub(crate) fn program_from_row(row: &DbRow) -> Result<ProgramRow, ServiceError> {
     Ok(ProgramRow {
         id: required_text(row, "Id")?,
         channel_id: required_text(row, "ChannelId")?,
@@ -115,11 +116,11 @@ pub(crate) type UserRestrictions<'a> =
 /// `id_column`, a trusted column expression (never a value). A guide row whose
 /// item is not stored yet is not shown to such a user.
 pub(crate) fn push_item_restrictions(
-    qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+    qb: &mut Sql,
     id_column: &str,
     (filter, user): &(&dyn ParentalRestrictions, InternalItemsQuery),
 ) {
-    qb.push(format_args!(
+    qb.push(format!(
         r#"EXISTS (SELECT 1 FROM "BaseItems" bi WHERE bi."Id" = {id_column}"#
     ));
     filter.push_restrictions(qb, user, "bi");
@@ -167,11 +168,19 @@ pub(crate) async fn channel_rows(
     restrictions: UserRestrictions<'_>,
     stored_items_only: bool,
 ) -> Result<Vec<ChannelRow>, ServiceError> {
-    channel_rows_query(query, restrictions, stored_items_only, ChannelOrder::Lineup)
-        .build_query_as()
-        .fetch_all(db.pool())
-        .await
-        .map_err(db_err)
+    let mut connection = db.acquire().await.map_err(exec_err)?;
+    let sql = channel_rows_query(
+        connection.dialect(),
+        query,
+        restrictions,
+        stored_items_only,
+        ChannelOrder::Lineup,
+    );
+    read(&mut connection, &sql)
+        .await?
+        .iter()
+        .map(channel_from_row)
+        .collect()
 }
 
 /// [`channel_rows`] in the order `GetInternalChannels` asks of the item
@@ -193,16 +202,19 @@ pub(crate) async fn listed_channel_rows(
     stored_items_only: bool,
     user: Option<&str>,
 ) -> Result<Vec<ChannelRow>, ServiceError> {
-    channel_rows_query(
+    let mut connection = db.acquire().await.map_err(exec_err)?;
+    let sql = channel_rows_query(
+        connection.dialect(),
         query,
         restrictions,
         stored_items_only,
         ChannelOrder::Listing { user },
-    )
-    .build_query_as()
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)
+    );
+    read(&mut connection, &sql)
+        .await?
+        .iter()
+        .map(channel_from_row)
+        .collect()
 }
 
 /// How [`channel_rows_query`] orders the lineup.
@@ -221,12 +233,13 @@ pub(crate) enum ChannelOrder<'a> {
 /// [`channel_rows`]' and [`listed_channel_rows`]' statement, shared with its
 /// plan pin.
 fn channel_rows_query(
+    dialect: DbDialect,
     query: &LiveTvChannelQuery,
     restrictions: UserRestrictions<'_>,
     stored_items_only: bool,
     order: ChannelOrder<'_>,
-) -> sqlx::QueryBuilder<sqlx::Sqlite> {
-    let mut qb = sqlx::QueryBuilder::new(
+) -> Sql {
+    let mut qb = Sql::new(
         r#"SELECT "FerrofinLiveTvChannels"."Id","FerrofinLiveTvChannels"."TvgId",
                   "FerrofinLiveTvChannels"."ExternalId","FerrofinLiveTvChannels"."Name",
                   "FerrofinLiveTvChannels"."Number","FerrofinLiveTvChannels"."ChannelType",
@@ -234,15 +247,22 @@ fn channel_rows_query(
            FROM "FerrofinLiveTvChannels""#,
     );
     // The listing orders on each channel's item. Listing only stored items,
-    // the join is that check too, and `CROSS JOIN` keeps the channel table
-    // the outer loop. Without an item store, which only tests run, every item
-    // column is NULL and the order is SQLite's scan order.
+    // the join is that check too, and an inner join keeps the channel table the
+    // outer loop. (`CROSS JOIN ... ON` is SQLite's spelling; PostgreSQL
+    // rejects `ON` on a cross join.) Without an item store, which only tests
+    // run, every item column is NULL and the order is the scan order.
     let listing = matches!(order, ChannelOrder::Listing { .. });
     if listing {
-        qb.push(if stored_items_only {
-            r#" CROSS JOIN "BaseItems" item ON item."Id" = "FerrofinLiveTvChannels"."Id""#
-        } else {
-            r#" LEFT JOIN "BaseItems" item ON item."Id" = "FerrofinLiveTvChannels"."Id""#
+        qb.push(match (stored_items_only, dialect) {
+            (true, DbDialect::Postgres) => {
+                r#" JOIN "BaseItems" item ON item."Id" = "FerrofinLiveTvChannels"."Id""#
+            }
+            (true, DbDialect::Sqlite) => {
+                r#" CROSS JOIN "BaseItems" item ON item."Id" = "FerrofinLiveTvChannels"."Id""#
+            }
+            (false, _) => {
+                r#" LEFT JOIN "BaseItems" item ON item."Id" = "FerrofinLiveTvChannels"."Id""#
+            }
         });
     }
     let mut joiner = " WHERE ";
@@ -259,11 +279,11 @@ fn channel_rows_query(
     for (filter, column) in [(query.is_movie, "IsMovie"), (query.is_series, "IsSeries")] {
         if let Some(want) = filter {
             qb.push(std::mem::replace(&mut joiner, " AND "));
-            qb.push(format_args!(
+            qb.push(format!(
                 r#"COALESCE((SELECT bi."{column}" FROM "BaseItems" bi
                      WHERE bi."Id" = "FerrofinLiveTvChannels"."Id"), 0) = "#
-            ))
-            .push_bind(want);
+            ));
+            qb.push("?").bind(Value::Integer(i64::from(want)));
         }
     }
     // Upstream gathers the kinds asked for as one tag list and the kinds asked
@@ -292,11 +312,16 @@ fn channel_rows_query(
                JOIN "ItemValues" v ON v."ItemValueId" = m."ItemValueId"
                WHERE m."ItemId" = "FerrofinLiveTvChannels"."Id" AND v."Type" = "#,
         )
-        .push_bind(i32::from(ferrofin_db::enums::ItemValueType::Tags))
+        .push("?")
+        .bind(Value::Integer(i64::from(i32::from(
+            ferrofin_db::enums::ItemValueType::Tags,
+        ))))
         .push(r#" AND v."CleanValue" IN ("#);
-        let mut separated = qb.separated(", ");
-        for tag in tags {
-            separated.push_bind(tag);
+        for (index, tag) in tags.into_iter().enumerate() {
+            if index > 0 {
+                qb.push(", ");
+            }
+            qb.push("?").bind(Value::Text(tag));
         }
         qb.push("))");
     }
@@ -319,7 +344,7 @@ fn channel_rows_query(
                 keys.insert(0, (ItemSortBy::IsFavoriteOrLiked, SortOrder::Descending));
             }
             keys.push((ItemSortBy::SortName, SortOrder::Ascending));
-            crate::manager::push_apply_order(&mut qb, &keys, user, r#"item."StartDate""#);
+            crate::manager::push_apply_order(&mut qb, dialect, &keys, user, r#"item."StartDate""#);
         }
     }
     qb
@@ -1056,9 +1081,10 @@ pub mod test_support {
         stored_items_only: bool,
         user: Option<&str>,
     ) -> Result<Vec<String>, ServiceError> {
-        plan(
+        plan_sql(
             db,
             super::channel_rows_query(
+                DbDialect::Sqlite,
                 query,
                 restrictions,
                 stored_items_only,
@@ -1084,28 +1110,6 @@ pub mod test_support {
         }
         let text = format!("EXPLAIN QUERY PLAN {}", sql.render(DbDialect::Sqlite));
         let rows = sqlx::query_with(sqlx::AssertSqlSafe(text), arguments)
-            .fetch_all(db.pool())
-            .await
-            .map_err(db_err)?;
-        Ok(rows
-            .iter()
-            .map(|row| sqlx::Row::get::<String, _>(row, "detail"))
-            .collect())
-    }
-
-    /// The `EXPLAIN QUERY PLAN` details of `qb`'s statement, in plan order.
-    pub async fn plan(
-        db: &Database,
-        mut qb: sqlx::QueryBuilder<sqlx::Sqlite>,
-    ) -> Result<Vec<String>, ServiceError> {
-        use sqlx::Execute as _;
-        let mut query = qb.build();
-        let args = query
-            .take_arguments()
-            .map_err(|e| ServiceError::Backend(e.to_string()))?
-            .unwrap_or_default();
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        let rows = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
             .fetch_all(db.pool())
             .await
             .map_err(db_err)?;

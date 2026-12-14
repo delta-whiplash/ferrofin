@@ -860,9 +860,12 @@ pub trait ParentalRestrictions: Send + Sync {
     /// Pushes the ` AND …` clauses that keep the `BaseItems` rows under
     /// `alias` a query from [`resolve`](Self::resolve) may list: its maximum
     /// rating, blocked unrated kinds and inherited tags.
+    ///
+    /// The sink is the neutral [`Sql`](ferrofin_db::dialect::Sql), so the
+    /// same predicate serves a SQLite and a PostgreSQL statement.
     fn push_restrictions(
         &self,
-        qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+        qb: &mut ferrofin_db::dialect::Sql,
         query: &InternalItemsQuery,
         alias: &str,
     );

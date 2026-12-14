@@ -15,7 +15,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ferrofin_db::Database;
 use ferrofin_db::backend::DbDialect;
-use ferrofin_db::dialect::{Sql, nocase};
+use ferrofin_db::dialect::{Sql, json_array_each, nocase};
+use ferrofin_db::executor::{DbExec, DbRow};
 use ferrofin_db::store::{datetime_to_db, guid_to_db, opt_datetime_to_db};
 use ferrofin_db::transfer::Value;
 use ferrofin_util::numeric_collation::invariant_numeric_cmp;
@@ -58,7 +59,7 @@ use crate::dvr::{ActiveRecording, RecorderKind, RecordingInput, TimerRecordingIn
 use crate::dvr_repository::exec_err;
 use crate::error::LiveTvError;
 use crate::fetch::SourceFetcher;
-use crate::guide_repository::{PROGRAM_SELECT, UserRestrictions};
+use crate::guide_repository::{PROGRAM_SELECT, UserRestrictions, program_from_row};
 use crate::mapping::{
     EpgChannel, EpgChannelData, TunerChannel, epg_channel_for_tuner_channel,
     eq_ordinal_ignore_case, is_listing_provider_enabled_for_tuner, ordinal_ignore_case_key,
@@ -3964,11 +3965,17 @@ impl LiveTvManager for FerrofinLiveTvManager {
         let start_index = query.start_index.unwrap_or(0);
         let restrictions = self.user_restrictions(query).await?;
         let restrictions = restrictions.as_ref();
-        let rows: Vec<GuideProgramRow> = program_rows_query(query, now, restrictions)
-            .build_query_as()
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)?;
+        let mut connection = self.db.acquire().await.map_err(exec_err)?;
+        let dialect = connection.dialect();
+        let rows: Vec<GuideProgramRow> = read(
+            &mut connection,
+            &program_rows_query(dialect, query, now, restrictions),
+        )
+        .await?
+        .iter()
+        .map(program_from_row)
+        .collect::<Result<_, _>>()?;
+        drop(connection);
         let mut list_options = options.clone();
         remove_fields(&mut list_options);
         let items = self
@@ -3981,13 +3988,18 @@ impl LiveTvManager for FerrofinLiveTvManager {
         // `GetItemList`, and `QueryResult` totals its items).
         let total = if query.enable_total_record_count && (query.limit.is_some() || start_index > 0)
         {
-            let mut cb: QueryBuilder<Sqlite> = QueryBuilder::new(PROGRAM_COUNT);
-            push_program_filters(&mut cb, query, now, restrictions);
-            let count: i64 = cb
-                .build_query_scalar()
-                .fetch_one(self.db.pool())
-                .await
-                .map_err(db_err)?;
+            let mut cb = Sql::new(PROGRAM_COUNT);
+            push_program_filters(&mut cb, dialect, query, now, restrictions);
+            let mut connection = self.db.acquire().await.map_err(exec_err)?;
+            let count = read(&mut connection, &cb)
+                .await?
+                .first()
+                .and_then(|row| row.at(0))
+                .and_then(|value| match value {
+                    Value::Integer(count) => Some(*count),
+                    _ => None,
+                })
+                .unwrap_or_default();
             i32::try_from(count).unwrap_or(i32::MAX)
         } else {
             i32::try_from(items.len()).unwrap_or(i32::MAX)
@@ -5405,11 +5417,14 @@ impl FerrofinLiveTvManager {
         now: DateTime<Utc>,
     ) -> Result<Vec<GuideProgramRow>, ServiceError> {
         let restrictions = self.user_restrictions(query).await?;
-        program_rows_query(query, now, restrictions.as_ref())
-            .build_query_as()
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)
+        let mut connection = self.db.acquire().await.map_err(exec_err)?;
+        let dialect = connection.dialect();
+        let rows = read(
+            &mut connection,
+            &program_rows_query(dialect, query, now, restrictions.as_ref()),
+        )
+        .await?;
+        rows.iter().map(program_from_row).collect()
     }
 
     /// The parental restrictions of `query`'s user, which a guide read applies
@@ -8171,21 +8186,85 @@ fn series_programs_query(stored: &StoredSeriesTimer, now: DateTime<Utc>) -> Inte
 /// is joined to the programme item the guide refresh stores under its id, which
 /// the order reads as upstream's `ApplyOrder` reads the `LiveTvProgram` items.
 fn program_rows_query(
+    dialect: DbDialect,
     query: &InternalItemsQuery,
     now: DateTime<Utc>,
     restrictions: UserRestrictions<'_>,
-) -> QueryBuilder<Sqlite> {
-    let mut qb = QueryBuilder::new(PROGRAM_SELECT);
+) -> Sql {
+    let mut qb = Sql::new(PROGRAM_SELECT);
     qb.push(r#" LEFT JOIN "BaseItems" item ON item."Id" = p."Id""#);
-    push_program_filters(&mut qb, query, now, restrictions);
-    push_program_order(&mut qb, query);
-    push_program_paging(&mut qb, query.limit, query.start_index.unwrap_or(0));
+    push_program_filters(&mut qb, dialect, query, now, restrictions);
+    push_program_order(&mut qb, dialect, query);
+    push_program_paging(
+        &mut qb,
+        dialect,
+        query.limit,
+        query.start_index.unwrap_or(0),
+    );
     qb
+}
+
+/// Runs `sql` on `executor` and reads every row.
+async fn read(executor: &mut dyn DbExec, sql: &Sql) -> Result<Vec<DbRow>, ServiceError> {
+    executor.fetch_all(sql).await.map_err(exec_err)
+}
+
+/// What the guide's builders bind, as the neutral [`Value`] the executor takes.
+trait IntoBind {
+    fn into_bind(self) -> Value;
+}
+
+impl IntoBind for String {
+    fn into_bind(self) -> Value {
+        Value::Text(self)
+    }
+}
+
+impl IntoBind for &str {
+    fn into_bind(self) -> Value {
+        Value::Text(self.to_owned())
+    }
+}
+
+impl IntoBind for i32 {
+    fn into_bind(self) -> Value {
+        Value::Integer(i64::from(self))
+    }
+}
+
+impl IntoBind for i64 {
+    fn into_bind(self) -> Value {
+        Value::Integer(self)
+    }
+}
+
+impl IntoBind for bool {
+    fn into_bind(self) -> Value {
+        Value::Integer(i64::from(self))
+    }
+}
+
+impl IntoBind for f64 {
+    fn into_bind(self) -> Value {
+        Value::Real(self)
+    }
+}
+
+/// [`Sql`]'s `push_bind`: appends a placeholder and binds its value.
+trait SqlBind {
+    fn push_bind(&mut self, value: impl IntoBind) -> &mut Self;
+}
+
+impl SqlBind for Sql {
+    fn push_bind(&mut self, value: impl IntoBind) -> &mut Self {
+        self.push("?");
+        self.bind(value.into_bind())
+    }
 }
 
 /// Emits `WHERE` for the first predicate of a query and `AND` for each one
 /// after it.
-fn push_separator(qb: &mut QueryBuilder<Sqlite>, first: &mut bool) {
+fn push_separator(qb: &mut Sql, first: &mut bool) {
     qb.push(if *first { " WHERE " } else { " AND " });
     *first = false;
 }
@@ -8209,7 +8288,8 @@ fn push_separator(qb: &mut QueryBuilder<Sqlite>, first: &mut bool) {
 /// `restrictions` are the user's parental restrictions, from
 /// [`FerrofinLiveTvManager::user_restrictions`].
 fn push_program_filters(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut Sql,
+    dialect: DbDialect,
     query: &InternalItemsQuery,
     now: DateTime<Utc>,
     restrictions: UserRestrictions<'_>,
@@ -8220,9 +8300,14 @@ fn push_program_filters(
     if !query.item_ids.is_empty() {
         push_separator(qb, &mut first);
         qb.push(r#"p."Id" IN ("#);
-        let mut list = qb.separated(",");
-        for id in ferrofin_db::padded_in_list(&query.item_ids) {
-            list.push_bind(guid_to_db(*id));
+        for (index, id) in ferrofin_db::padded_in_list(&query.item_ids)
+            .into_iter()
+            .enumerate()
+        {
+            if index > 0 {
+                qb.push(",");
+            }
+            qb.push_bind(guid_to_db(*id));
         }
         qb.push(")");
     }
@@ -8230,9 +8315,14 @@ fn push_program_filters(
     if !query.channel_ids.is_empty() {
         push_separator(qb, &mut first);
         qb.push(r#"p."ChannelId" IN ("#);
-        let mut list = qb.separated(",");
-        for id in ferrofin_db::padded_in_list(&query.channel_ids) {
-            list.push_bind(guid_to_db(*id));
+        for (index, id) in ferrofin_db::padded_in_list(&query.channel_ids)
+            .into_iter()
+            .enumerate()
+        {
+            if index > 0 {
+                qb.push(",");
+            }
+            qb.push_bind(guid_to_db(*id));
         }
         qb.push(")");
     }
@@ -8315,7 +8405,7 @@ fn push_program_filters(
     }
 
     push_program_tags(qb, query, &mut first);
-    push_program_genres(qb, query, &mut first);
+    push_program_genres(qb, dialect, query, &mut first);
 
     if let Some(restrictions) = restrictions {
         push_separator(qb, &mut first);
@@ -8327,7 +8417,7 @@ fn push_program_filters(
 /// tag sugar upstream (v12.4 `TranslateQuery.cs:224-258`): a programme carries
 /// ANY of the `true` flags' tags (`:665-670`) and none of the `false` ones'
 /// (`:672-677`).
-fn push_program_tags(qb: &mut QueryBuilder<Sqlite>, query: &InternalItemsQuery, first: &mut bool) {
+fn push_program_tags(qb: &mut Sql, query: &InternalItemsQuery, first: &mut bool) {
     let tags = [
         (r#"p."IsNews""#, query.is_news),
         (r#"p."IsKids""#, query.is_kids),
@@ -8338,24 +8428,29 @@ fn push_program_tags(qb: &mut QueryBuilder<Sqlite>, query: &InternalItemsQuery, 
     if tags.iter().any(|(_, wanted)| *wanted == Some(true)) {
         push_separator(qb, first);
         qb.push("(");
-        let mut any = qb.separated(" OR ");
-        for (column, _) in tags.iter().filter(|(_, wanted)| *wanted == Some(true)) {
-            any.push(*column)
-                .push_unseparated(" = ")
-                .push_bind_unseparated(1);
+        for (index, (column, _)) in tags
+            .iter()
+            .filter(|(_, wanted)| *wanted == Some(true))
+            .enumerate()
+        {
+            if index > 0 {
+                qb.push(" OR ");
+            }
+            qb.push(*column).push(" = ").push_bind(1_i32);
         }
         qb.push(")");
     }
     for (column, _) in tags.iter().filter(|(_, wanted)| *wanted == Some(false)) {
         push_separator(qb, first);
-        qb.push(*column).push(" = ").push_bind(0);
+        qb.push(*column).push(" = ").push_bind(0_i32);
     }
 }
 
 /// Pushes the genre scopes of a program query: by name and by id, each
 /// keeping the airings with any one of the requested genres.
 fn push_program_genres(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut Sql,
+    dialect: DbDialect,
     query: &InternalItemsQuery,
     first: &mut bool,
 ) {
@@ -8364,12 +8459,18 @@ fn push_program_genres(
         // matches any one of the requested genres by clean value
         // (`TranslateQuery.cs:658-662`).
         push_separator(qb, first);
-        qb.push(
-            r#"EXISTS (SELECT 1 FROM json_each(p."Genres") WHERE ferrofin_clean_value("value") IN ("#,
-        );
-        let mut list = qb.separated(",");
-        for genre in ferrofin_db::padded_in_list(&query.genres) {
-            list.push_bind(ferrofin_util::string_extensions::get_clean_value(genre));
+        qb.push(format!(
+            r#"EXISTS (SELECT 1 FROM {} WHERE ferrofin_clean_value("value") IN ("#,
+            json_array_each(r#"p."Genres""#, dialect)
+        ));
+        for (index, genre) in ferrofin_db::padded_in_list(&query.genres)
+            .into_iter()
+            .enumerate()
+        {
+            if index > 0 {
+                qb.push(",");
+            }
+            qb.push_bind(ferrofin_util::string_extensions::get_clean_value(genre));
         }
         qb.push("))");
     }
@@ -8387,9 +8488,14 @@ fn push_program_genres(
         )
         .push_bind(i32::from(ferrofin_db::enums::ItemValueType::Genre))
         .push(r#" AND iv."CleanValue" IN (SELECT ref."CleanName" FROM "BaseItems" ref WHERE ref."Id" IN ("#);
-        let mut list = qb.separated(",");
-        for id in ferrofin_db::padded_in_list(&query.genre_ids) {
-            list.push_bind(guid_to_db(*id));
+        for (index, id) in ferrofin_db::padded_in_list(&query.genre_ids)
+            .into_iter()
+            .enumerate()
+        {
+            if index > 0 {
+                qb.push(",");
+            }
+            qb.push_bind(guid_to_db(*id));
         }
         qb.push(")))");
     }
@@ -8405,7 +8511,7 @@ fn push_program_genres(
 /// upstream: a third key after `StartDate, SortName` tips SQLite's sort-cost
 /// estimate, and the default order then scans and sorts the whole guide
 /// instead of walking its start-date index and sorting each start's ties.
-fn push_program_order(qb: &mut QueryBuilder<Sqlite>, query: &InternalItemsQuery) {
+fn push_program_order(qb: &mut Sql, dialect: DbDialect, query: &InternalItemsQuery) {
     let start_date = [(ItemSortBy::StartDate, SortOrder::Ascending)];
     let requested = if query.order_by.is_empty() {
         &start_date[..]
@@ -8413,7 +8519,7 @@ fn push_program_order(qb: &mut QueryBuilder<Sqlite>, query: &InternalItemsQuery)
         &query.order_by[..]
     };
     let user = query.user_id().map(guid_to_db);
-    push_apply_order(qb, requested, user.as_deref(), r#"p."StartDate""#);
+    push_apply_order(qb, dialect, requested, user.as_deref(), r#"p."StartDate""#);
 }
 
 /// Pushes `BaseItemRepository.ApplyOrder`'s `ORDER BY` (v12.4
@@ -8427,7 +8533,8 @@ fn push_program_order(qb: &mut QueryBuilder<Sqlite>, query: &InternalItemsQuery)
 ///   the played date of the series the row is, which no programme or channel
 ///   is, then `SortName` ascending.
 pub(crate) fn push_apply_order(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut Sql,
+    dialect: DbDialect,
     requested: &[(ItemSortBy, SortOrder)],
     user: Option<&str>,
     start_date: &'static str,
@@ -8454,7 +8561,7 @@ pub(crate) fn push_apply_order(
             } else {
                 " DESC"
             };
-            push_item_sort_key(qb, *by, user, start_date);
+            push_item_sort_key(qb, dialect, *by, user, start_date);
             qb.push(direction);
             if index == 0 && *by == ItemSortBy::SortName {
                 qb.push(r#", item."Name""#).push(direction);
@@ -8482,7 +8589,8 @@ pub(crate) fn push_apply_order(
 /// versions, so its played date is its own rows' and it is played when its
 /// own row says so.
 fn push_item_sort_key(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut Sql,
+    dialect: DbDialect,
     by: ItemSortBy,
     user: Option<&str>,
     start_date: &'static str,
@@ -8531,9 +8639,14 @@ fn push_item_sort_key(
         _ => None,
     };
     if let Some(value_type) = value_type {
-        qb.push(format_args!(
+        // JOIN, not CROSS JOIN ... ON: PostgreSQL rejects ON on a cross join.
+        let join = match dialect {
+            DbDialect::Sqlite => r#"CROSS JOIN "ItemValues""#,
+            DbDialect::Postgres => r#"JOIN "ItemValues""#,
+        };
+        qb.push(format!(
             r#"(SELECT iv."CleanValue" FROM "ItemValuesMap" ivm
-                CROSS JOIN "ItemValues" iv ON iv."ItemValueId" = ivm."ItemValueId"
+                {join} iv ON iv."ItemValueId" = ivm."ItemValueId"
                 WHERE ivm."ItemId" = item."Id" AND iv."Type" = {}
                 ORDER BY iv."CleanValue" LIMIT 1)"#,
             i32::from(value_type)
@@ -8542,16 +8655,23 @@ fn push_item_sort_key(
     }
     qb.push(match by {
         ItemSortBy::StartDate => start_date,
-        ItemSortBy::Random => ferrofin_db::sqlite_random::RANDOM_SQL_EXPR,
+        ItemSortBy::Random => ferrofin_db::dialect::random_sql(dialect),
         ItemSortBy::Runtime => r#"item."RunTimeTicks""#,
         ItemSortBy::DateCreated => r#"item."DateCreated""#,
         ItemSortBy::DateLastContentAdded => r#"item."DateLastMediaAdded""#,
         // `PremiereDate ?? MinValue.AddYears(ProductionYear - 1)`.
-        ItemSortBy::PremiereDate => {
-            r#"COALESCE(item."PremiereDate",
+        ItemSortBy::PremiereDate => match dialect {
+            DbDialect::Sqlite => {
+                r#"COALESCE(item."PremiereDate",
                 CASE WHEN item."ProductionYear" IS NOT NULL
                      THEN printf('%04d-01-01 00:00:00', item."ProductionYear") END)"#
-        }
+            }
+            DbDialect::Postgres => {
+                r#"COALESCE(item."PremiereDate",
+                CASE WHEN item."ProductionYear" IS NOT NULL
+                     THEN lpad(item."ProductionYear"::text, 4, '0') || '-01-01 00:00:00' END)"#
+            }
+        },
         ItemSortBy::Album => r#"item."Album""#,
         ItemSortBy::CommunityRating => r#"item."CommunityRating""#,
         ItemSortBy::CriticRating => r#"item."CriticRating""#,
@@ -8569,11 +8689,12 @@ fn push_item_sort_key(
 }
 
 /// Pushes `LIMIT`/`OFFSET` for the requested page.
-fn push_program_paging(qb: &mut QueryBuilder<Sqlite>, limit: Option<i32>, start_index: i32) {
+fn push_program_paging(qb: &mut Sql, dialect: DbDialect, limit: Option<i32>, start_index: i32) {
     if let Some(limit) = limit {
         qb.push(" LIMIT ").push_bind(i64::from(limit.max(0)));
-    } else if start_index > 0 {
-        // SQLite has no bare OFFSET: -1 is its "no limit" sentinel.
+    } else if start_index > 0 && dialect == DbDialect::Sqlite {
+        // SQLite has no bare OFFSET: -1 is its "no limit" sentinel. PostgreSQL
+        // accepts OFFSET alone.
         qb.push(" LIMIT -1");
     }
     if start_index > 0 {
@@ -9163,8 +9284,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        DEFAULT_LIVE_STREAM_BUFFER_MS, GuideProgramRow, LiveTvPaths, RecordingOwnership,
-        day_pattern, duplicate_showings_to_cancel, live_tv_service_key, sort_series_timers,
+        DEFAULT_LIVE_STREAM_BUFFER_MS, DbDialect, GuideProgramRow, LiveTvPaths, RecordingOwnership,
+        Sql, day_pattern, duplicate_showings_to_cancel, live_tv_service_key, sort_series_timers,
     };
     use ferrofin_model::live_tv::{
         BaseTimerInfoDto, RecordingStatus, SeriesTimerInfoDto, TimerInfoDto,
@@ -12195,15 +12316,15 @@ mod tests {
         let restrictions = mgr.user_restrictions(&query).await.expect("resolve");
         let restrictions = restrictions.expect("a restricted user");
         let count = |restrictions| {
-            let mut qb = sqlx::QueryBuilder::new(super::PROGRAM_COUNT);
-            super::push_program_filters(&mut qb, &query, now, restrictions);
+            let mut qb = Sql::new(super::PROGRAM_COUNT);
+            super::push_program_filters(&mut qb, DbDialect::Sqlite, &query, now, restrictions);
             qb
         };
-        let plan = |qb| crate::guide_repository::test_support::plan(&mgr.db, qb);
+        let plan = |sql| crate::guide_repository::test_support::plan_sql(&mgr.db, sql);
         for (restricted, unrestricted) in [
             (
-                super::program_rows_query(&query, now, Some(&restrictions)),
-                super::program_rows_query(&query, now, None),
+                super::program_rows_query(DbDialect::Sqlite, &query, now, Some(&restrictions)),
+                super::program_rows_query(DbDialect::Sqlite, &query, now, None),
             ),
             (count(Some(&restrictions)), count(None)),
         ] {
@@ -14223,9 +14344,9 @@ mod tests {
                 limit: Some(100),
                 ..InternalItemsQuery::default()
             };
-            let plan = crate::guide_repository::test_support::plan(
+            let plan = crate::guide_repository::test_support::plan_sql(
                 &mgr.db,
-                super::program_rows_query(&query, now, None),
+                super::program_rows_query(DbDialect::Sqlite, &query, now, None),
             )
             .await
             .expect("plan");
@@ -14279,9 +14400,9 @@ mod tests {
             item_ids: vec![super::internal_program_id(&external)],
             ..InternalItemsQuery::default()
         };
-        let plan = crate::guide_repository::test_support::plan(
+        let plan = crate::guide_repository::test_support::plan_sql(
             &mgr.db,
-            super::program_rows_query(&query, Utc::now(), None),
+            super::program_rows_query(DbDialect::Sqlite, &query, Utc::now(), None),
         )
         .await
         .expect("plan");
@@ -14320,9 +14441,9 @@ mod tests {
             stored.series_id.clone_from(&series_id);
             let now = Utc::now();
             let query = super::series_programs_query(&stored, now);
-            let plan = crate::guide_repository::test_support::plan(
+            let plan = crate::guide_repository::test_support::plan_sql(
                 &mgr.db,
-                super::program_rows_query(&query, now, None),
+                super::program_rows_query(DbDialect::Sqlite, &query, now, None),
             )
             .await
             .expect("plan");

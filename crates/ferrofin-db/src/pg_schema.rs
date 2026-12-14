@@ -449,6 +449,11 @@ pub async fn read_sqlite(pool: &SqlitePool) -> Result<Schema, sqlx::Error> {
 /// has only `lower()`, which follows the database locale. They agree on ASCII;
 /// a non-ASCII mapping may differ (recorded in
 /// `docs/investigations/postgres-ha-distributed.md`).
+///
+/// `ferrofin_clean_value` is SQLite's `GetCleanValue` (lower-case, punctuation
+/// to spaces, whitespace collapsed). The PostgreSQL form agrees on ASCII input;
+/// it cannot strip diacritics (`Café` stays `café`) and its letter classes
+/// follow the database locale, the same documented divergence as the fold.
 #[must_use]
 pub fn translate_functions() -> Vec<String> {
     vec![
@@ -456,6 +461,17 @@ pub fn translate_functions() -> Vec<String> {
            RETURNS text LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
            AS 'SELECT lower(value)'"
             .to_owned(),
+        r"CREATE OR REPLACE FUNCTION ferrofin_clean_value(value text)
+           RETURNS text LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+           AS $$
+             SELECT CASE WHEN btrim(value) = '' THEN value
+               ELSE btrim(regexp_replace(
+                 regexp_replace(ferrofin_lower_invariant(value),
+                   '[^[:alnum:][:space:]]', ' ', 'g'),
+                 '\s+', ' ', 'g'))
+             END
+           $$"
+        .to_owned(),
     ]
 }
 

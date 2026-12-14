@@ -5185,7 +5185,7 @@ impl ParentalRestrictions for FerrofinItemRepository {
 
     fn push_restrictions(
         &self,
-        qb: &mut QueryBuilder<Sqlite>,
+        qb: &mut ferrofin_db::dialect::Sql,
         query: &InternalItemsQuery,
         alias: &str,
     ) {
@@ -6376,10 +6376,9 @@ mod tests {
         assert_eq!(resolved.block_unrated_items, [UnratedItem::LiveTvProgram]);
         let again = repository.resolve(&resolved).await.unwrap().expect("kept");
         assert_eq!(again.block_unrated_items, [UnratedItem::LiveTvProgram]);
-        let mut qb = QueryBuilder::<Sqlite>::new("");
+        let mut qb = ferrofin_db::dialect::Sql::new("");
         repository.push_restrictions(&mut qb, &resolved, "bi");
-        let sql = qb.sql();
-        let sql = sql.as_str();
+        let sql = qb.text();
         assert!(
             sql.contains(r#"bi."InheritedParentalRatingValue" IS NOT NULL"#),
             "{sql}"
