@@ -554,7 +554,7 @@ const DISPLAY_SETTING_TABLES: [&str; 3] = [
 /// dropped. Then every `OrderedViews` / `MyMediaExcludes` preference has its
 /// stale ids rewritten to the canonical one ([`rewrite_view_preference`]).
 async fn move_user_settings(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut dyn DbExec,
     canonical: Uuid,
     source_id: Option<&str>,
     stale_ids: &[String],
@@ -567,14 +567,14 @@ async fn move_user_settings(
 
     if let Some(moved) = source_id {
         for table in DISPLAY_SETTING_TABLES {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
+            let mut update = Sql::new(format!(
                 r#"UPDATE "{table}" SET "ItemId" = ?1 WHERE "ItemId" = ?2"#
-            )))
-            .bind(&canonical_db)
-            .bind(moved)
-            .execute(&mut **tx)
-            .await
-            .map_err(db_err)?;
+            ));
+            update.bind(DbValue::Text(canonical_db.clone()));
+            update.bind(DbValue::Text(moved.to_owned()));
+            tx.execute(&update)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
         }
     }
 
@@ -582,11 +582,13 @@ async fn move_user_settings(
         let marks = placeholders(dropped.len());
         for table in DISPLAY_SETTING_TABLES {
             let delete_sql = format!(r#"DELETE FROM "{table}" WHERE "ItemId" IN ({marks})"#);
-            let mut delete = sqlx::query(sqlx::AssertSqlSafe(delete_sql));
+            let mut delete = Sql::new(delete_sql);
             for id in &dropped {
-                delete = delete.bind(id.as_str());
+                delete.bind(DbValue::Text((*id).clone()));
             }
-            delete.execute(&mut **tx).await.map_err(db_err)?;
+            tx.execute(&delete)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
         }
     }
 
@@ -594,28 +596,41 @@ async fn move_user_settings(
         .iter()
         .filter_map(|id| Uuid::parse_str(id).ok())
         .collect();
-    let preferences: Vec<(i64, String)> =
-        sqlx::query_as(r#"SELECT "Id", "Value" FROM "Preferences" WHERE "Kind" IN (?1, ?2)"#)
-            .bind(i32::from(PreferenceKind::OrderedViews))
-            .bind(i32::from(PreferenceKind::MyMediaExcludes))
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(db_err)?;
+    let mut select =
+        Sql::new(r#"SELECT "Id", "Value" FROM "Preferences" WHERE "Kind" IN (?1, ?2)"#);
+    select.bind(DbValue::Integer(i64::from(i32::from(
+        PreferenceKind::OrderedViews,
+    ))));
+    select.bind(DbValue::Integer(i64::from(i32::from(
+        PreferenceKind::MyMediaExcludes,
+    ))));
+    let preference_rows = tx
+        .fetch_all(&select)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let preferences: Vec<(i64, String)> = preference_rows
+        .iter()
+        .filter_map(|row| {
+            row.integer("Id")
+                .zip(row.text("Value"))
+                .map(|(id, value)| (id, value.to_owned()))
+        })
+        .collect();
     for (id, value) in preferences {
         let Some(rewritten) = rewrite_view_preference(&value, &stale, canonical) else {
             continue;
         };
         // `RowVersion` is the entity's concurrency token, bumped on every
         // save the way `OnSavingChanges` does it.
-        sqlx::query(
+        let mut update = Sql::new(
             r#"UPDATE "Preferences" SET "Value" = ?2, "RowVersion" = "RowVersion" + 1
                WHERE "Id" = ?1"#,
-        )
-        .bind(id)
-        .bind(rewritten)
-        .execute(&mut **tx)
-        .await
-        .map_err(db_err)?;
+        );
+        update.bind(DbValue::Integer(id));
+        update.bind(DbValue::Text(rewritten));
+        tx.execute(&update)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
     }
     Ok(())
 }
