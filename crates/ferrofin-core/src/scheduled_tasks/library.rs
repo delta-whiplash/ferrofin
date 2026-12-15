@@ -33,6 +33,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::Utc;
 use ferrofin_db::Database;
+use ferrofin_db::backend::DbDialect;
 use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::store::datetime_to_db;
@@ -67,8 +68,6 @@ use ferrofin_traits::system::ServerApplicationPaths;
 use ferrofin_traits::trickplay::TrickplayManager;
 use ferrofin_util::ticks::TICKS_PER_SECOND;
 use uuid::Uuid;
-
-use crate::db_error::db_err;
 
 use super::{ScheduledTask, TaskProgress, interval_hours};
 
@@ -973,15 +972,42 @@ impl PeopleValidationTask {
 
     /// Phase 1: merge duplicate people and drop orphans.
     async fn dedupe_and_orphans(&self, progress: &TaskProgress) -> Result<(), ServiceError> {
-        let dup_groups: Vec<String> = sqlx::query_scalar(
-            r#"SELECT GROUP_CONCAT("Id")
+        let groups_sql = match self.db.dialect() {
+            DbDialect::Sqlite => {
+                r#"SELECT GROUP_CONCAT("Id")
                FROM "Peoples"
                GROUP BY "Name", "PersonType"
-               HAVING COUNT(*) > 1"#,
-        )
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
+               HAVING COUNT(*) > 1"#
+            }
+            DbDialect::Postgres => {
+                r#"SELECT string_agg("Id", ',' ORDER BY "Id")
+               FROM "Peoples"
+               GROUP BY "Name", "PersonType"
+               HAVING COUNT(*) > 1"#
+            }
+        };
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let rows = connection
+            .fetch_all(&Sql::new(groups_sql))
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        drop(connection);
+        let dup_groups: Vec<String> = rows
+            .iter()
+            .filter_map(|row| match row.at(0) {
+                Some(DbValue::Text(text)) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut writer = self
+            .db
+            .acquire_writer()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         for group in dup_groups {
             // Each of upstream's merge writes takes the run's token, so a stop
             // ends the run at the next group's (gl-1709).
@@ -992,42 +1018,62 @@ impl PeopleValidationTask {
             let Some((keep, dups)) = ids.split_first() else {
                 continue;
             };
+            let keep = *keep;
             for dup in dups {
+                let dup = *dup;
                 // Re-point links to the survivor; a link that would collide
                 // with an existing (item, person, role) row is dropped.
-                sqlx::query(
-                    r#"UPDATE OR IGNORE "PeopleBaseItemMap" SET "PeopleId" = ?1
-                       WHERE "PeopleId" = ?2"#,
-                )
-                .bind(keep)
-                .bind(dup)
-                .execute(self.db.writer())
-                .await
-                .map_err(db_err)?;
-                sqlx::query(r#"DELETE FROM "PeopleBaseItemMap" WHERE "PeopleId" = ?1"#)
-                    .bind(dup)
-                    .execute(self.db.writer())
+                // SQLite spells that `UPDATE OR IGNORE`; PostgreSQL has no
+                // such verb, so the colliding rows are skipped with
+                // `NOT EXISTS` (the DELETE below drops them either way).
+                let update_text = match writer.dialect() {
+                    DbDialect::Sqlite => {
+                        r#"UPDATE OR IGNORE "PeopleBaseItemMap" SET "PeopleId" = ?1
+                       WHERE "PeopleId" = ?2"#
+                    }
+                    DbDialect::Postgres => {
+                        r#"UPDATE "PeopleBaseItemMap" AS m SET "PeopleId" = ?1
+                       WHERE m."PeopleId" = ?2
+                         AND NOT EXISTS (SELECT 1 FROM "PeopleBaseItemMap" x
+                                         WHERE x."PeopleId" = ?1
+                                           AND x."ItemId" = m."ItemId"
+                                           AND x."Role" IS NOT DISTINCT FROM m."Role")"#
+                    }
+                };
+                let mut update = Sql::new(update_text);
+                update.bind(DbValue::Text(keep.to_owned()));
+                update.bind(DbValue::Text(dup.to_owned()));
+                writer
+                    .execute(&update)
                     .await
-                    .map_err(db_err)?;
-                sqlx::query(r#"DELETE FROM "Peoples" WHERE "Id" = ?1"#)
-                    .bind(dup)
-                    .execute(self.db.writer())
+                    .map_err(|e| ServiceError::Backend(e.to_string()))?;
+                let mut delete_map =
+                    Sql::new(r#"DELETE FROM "PeopleBaseItemMap" WHERE "PeopleId" = ?1"#);
+                delete_map.bind(DbValue::Text(dup.to_owned()));
+                writer
+                    .execute(&delete_map)
                     .await
-                    .map_err(db_err)?;
+                    .map_err(|e| ServiceError::Backend(e.to_string()))?;
+                let mut delete_person = Sql::new(r#"DELETE FROM "Peoples" WHERE "Id" = ?1"#);
+                delete_person.bind(DbValue::Text(dup.to_owned()));
+                writer
+                    .execute(&delete_person)
+                    .await
+                    .map_err(|e| ServiceError::Backend(e.to_string()))?;
             }
         }
         // The orphan delete takes the token upstream too.
         if progress.stop_requested() {
             return Ok(());
         }
-        let orphans = sqlx::query(
-            r#"DELETE FROM "Peoples"
+        let removed = writer
+            .execute(&Sql::new(
+                r#"DELETE FROM "Peoples"
                WHERE "Id" NOT IN (SELECT DISTINCT "PeopleId" FROM "PeopleBaseItemMap")"#,
-        )
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
-        tracing::info!(removed = orphans.rows_affected(), "removed orphaned people");
+            ))
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        tracing::info!(removed, "removed orphaned people");
         Ok(())
     }
 
