@@ -130,10 +130,7 @@ pub fn shorten(name: &str) -> String {
         return name.to_owned();
     }
     let digest = Sha256::digest(name.as_bytes());
-    let suffix = digest[..4].iter().fold(String::new(), |mut acc, b| {
-        let _ = write!(acc, "{b:02x}");
-        acc
-    });
+    let suffix = hex_bytes(&digest[..4]);
     let mut keep = MAX_IDENTIFIER - suffix.len() - 1;
     // A multibyte character may straddle the cut; floor to its start.
     while keep > 0 && !name.is_char_boundary(keep) {
@@ -150,6 +147,27 @@ pub fn shorten(name: &str) -> String {
 #[must_use]
 pub(crate) fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Lowercase hex encoding of `bytes`, the one spelling every hash suffix
+/// and digest in this crate uses.
+#[must_use]
+pub(crate) fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut acc, b| {
+        let _ = write!(acc, "{b:02x}");
+        acc
+    })
+}
+
+/// The ` ON DELETE <action>` suffix of a foreign-key clause, empty for
+/// `NO ACTION` (the default both engines assume).
+#[must_use]
+pub(crate) fn on_delete_clause(on_delete: &str) -> String {
+    if on_delete.eq_ignore_ascii_case("NO ACTION") {
+        String::new()
+    } else {
+        format!(" ON DELETE {on_delete}")
+    }
 }
 
 /// Normalises a default so SQLite and PostgreSQL spell it the same: drops a
@@ -577,9 +595,7 @@ pub fn translate_foreign_keys(schema: &Schema) -> Vec<String> {
                 quote_ident(&fk.target),
                 quote_ident(&fk.to)
             );
-            if !fk.on_delete.eq_ignore_ascii_case("NO ACTION") {
-                let _ = write!(statement, " ON DELETE {}", fk.on_delete);
-            }
+            statement.push_str(&on_delete_clause(&fk.on_delete));
             // Immediate by default, deferred on demand: the re-key moves rows
             // between the two sides of a key inside one transaction, as
             // SQLite's `PRAGMA defer_foreign_keys` allows.

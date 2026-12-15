@@ -35,8 +35,8 @@ use sqlx::{AssertSqlSafe, PgConnection, Row};
 
 use crate::Result;
 use crate::pg_schema::{
-    Column, Schema, Table, column_definition, normalize_definition, quote_ident, shorten,
-    translate_functions, translate_tables,
+    Column, Schema, Table, column_definition, normalize_definition, on_delete_clause, quote_ident,
+    shorten, translate_functions, translate_tables,
 };
 
 /// Converges the live schema of the connection's current schema onto `target`.
@@ -636,10 +636,7 @@ async fn reconcile_foreign_keys(conn: &mut PgConnection, target: &Schema) -> Res
             quote_ident(&wanted.name),
             quote_ident(&wanted.parent)
         );
-        if !wanted.on_delete.eq_ignore_ascii_case("NO ACTION") {
-            use std::fmt::Write as _;
-            let _ = write!(statement, " ON DELETE {}", wanted.on_delete);
-        }
+        statement.push_str(&on_delete_clause(&wanted.on_delete));
         statement.push_str(" DEFERRABLE INITIALLY IMMEDIATE NOT VALID");
         execute(conn, &statement).await?;
         execute(

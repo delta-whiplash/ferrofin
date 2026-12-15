@@ -10,8 +10,6 @@
 //! `bigint` column, text in a `bytea` column) is an error naming the table and
 //! column, never a silent cast.
 
-use std::fmt::Write as _;
-
 use sqlx::{AssertSqlSafe, PgConnection, QueryBuilder, Row, SqlitePool, TypeInfo};
 use sqlx::{Postgres, Sqlite};
 
@@ -145,10 +143,7 @@ pub fn table_digest(rows: &[Vec<Value>]) -> String {
         hasher.update((row.len() as u64).to_le_bytes());
         hasher.update(&row);
     }
-    hasher.finalize().iter().fold(String::new(), |mut acc, b| {
-        let _ = write!(acc, "{b:02x}");
-        acc
-    })
+    crate::pg_schema::hex_bytes(&hasher.finalize())
 }
 
 /// Rows read from the source at a time. Peak memory in a table copy is
