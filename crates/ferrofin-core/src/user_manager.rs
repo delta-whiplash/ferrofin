@@ -62,9 +62,10 @@ use crate::auth_providers::{
     DEFAULT_AUTH_PROVIDER_ID, DefaultAuthenticationProvider, InvalidAuthProvider,
 };
 use crate::password_reset::{DEFAULT_PASSWORD_RESET_PROVIDER_NAME, DefaultPasswordResetProvider};
-#[cfg(test)]
-use crate::user_entity_ext::has_permission;
-use crate::user_entity_ext::{seed_defaults, set_permission_tx, set_preference_tx};
+use crate::user_entity_ext::{
+    has_permission, is_parental_schedule_allowed, seed_defaults, set_permission_tx,
+    set_preference_tx,
+};
 
 /// The C# type name of the default password-reset provider, stored on
 /// `User.PasswordResetProviderId` for a freshly created user. The built-in
@@ -859,27 +860,6 @@ impl FerrofinUserManager {
         Ok(rows.first().map(UserEntity::from_db_row))
     }
 
-    /// Whether `user_id` holds permission `kind`, read on any executor.
-    async fn permission_on(
-        conn: &mut dyn ferrofin_db::executor::DbExec,
-        user_id: &str,
-        kind: PermissionKind,
-    ) -> Result<bool, ServiceError> {
-        let mut sql =
-            Sql::new(r#"SELECT "Value" FROM "Permissions" WHERE "UserId" = ?1 AND "Kind" = ?2"#);
-        sql.bind(DbValue::Text(user_id.to_owned()));
-        sql.bind(DbValue::Integer(i64::from(i32::from(kind))));
-        let rows = conn
-            .fetch_all(&sql)
-            .await
-            .map_err(|e| ServiceError::Backend(e.to_string()))?;
-        Ok(rows.first().is_some_and(|row| match row.get("Value") {
-            Some(DbValue::Integer(v)) => *v != 0,
-            Some(DbValue::Text(v)) => v == "1" || v.eq_ignore_ascii_case("true"),
-            _ => false,
-        }))
-    }
-
     /// A user's access schedules, read on any executor.
     async fn access_schedules_on(
         conn: &mut dyn ferrofin_db::executor::DbExec,
@@ -939,37 +919,6 @@ impl FerrofinUserManager {
                 .map_err(|e| ServiceError::Backend(e.to_string()))?;
         }
         Ok(())
-    }
-
-    /// Whether `user_id` is within an access schedule at `now`, on any executor.
-    async fn parental_schedule_allowed_on(
-        conn: &mut dyn ferrofin_db::executor::DbExec,
-        user_id: &str,
-        now: chrono::DateTime<chrono::Local>,
-    ) -> Result<bool, ServiceError> {
-        use chrono::{Datelike as _, Timelike as _};
-        let mut sql = Sql::new(
-            r#"SELECT "DayOfWeek", "StartHour", "EndHour" FROM "AccessSchedules" WHERE "UserId" = ?1"#,
-        );
-        sql.bind(DbValue::Text(user_id.to_owned()));
-        let rows = conn
-            .fetch_all(&sql)
-            .await
-            .map_err(|e| ServiceError::Backend(e.to_string()))?;
-        if rows.is_empty() {
-            return Ok(true);
-        }
-        let hour = (f64::from(now.num_seconds_from_midnight())
-            + f64::from(now.nanosecond()) / 1_000_000_000.0)
-            / 3600.0;
-        let weekday = now.date_naive().weekday();
-        Ok(rows.iter().any(|row| {
-            let day =
-                i32::try_from(row.integer("DayOfWeek").unwrap_or_default()).unwrap_or_default();
-            day_matches(day, weekday)
-                && hour >= real_column(row, "StartHour")
-                && hour <= real_column(row, "EndHour")
-        }))
     }
 
     /// Moves a user's profile image from `{dir}/{old_name}/` to `{dir}/{new_name}/`
@@ -1164,15 +1113,11 @@ impl FerrofinUserManager {
             .begin_write()
             .await
             .map_err(|e| ServiceError::Backend(e.to_string()))?;
-        let was_disabled = Self::permission_on(&mut tx, &id, PermissionKind::IsDisabled).await?;
+        let was_disabled = has_permission(&mut tx, &id, PermissionKind::IsDisabled).await?;
         if guarded {
             let state = PolicyGuardState {
-                was_administrator: Self::permission_on(
-                    &mut tx,
-                    &id,
-                    PermissionKind::IsAdministrator,
-                )
-                .await?,
+                was_administrator: has_permission(&mut tx, &id, PermissionKind::IsAdministrator)
+                    .await?,
                 was_disabled,
                 administrators: Self::admin_count_on(&mut tx).await?,
                 enabled_users: user_repository::enabled_count(&mut tx).await?,
@@ -1685,7 +1630,7 @@ impl UserManager for FerrofinUserManager {
             )));
         }
 
-        if Self::permission_on(&mut tx, &user.id, PermissionKind::IsAdministrator).await?
+        if has_permission(&mut tx, &user.id, PermissionKind::IsAdministrator).await?
             && Self::admin_count_on(&mut tx).await? == 1
         {
             return Err(ServiceError::invalid_input(format!(
@@ -1740,7 +1685,7 @@ impl UserManager for FerrofinUserManager {
                 .acquire()
                 .await
                 .map_err(|e| ServiceError::Backend(e.to_string()))?;
-            Self::permission_on(&mut connection, &user.id, PermissionKind::IsAdministrator).await?
+            has_permission(&mut connection, &user.id, PermissionKind::IsAdministrator).await?
         } else {
             false
         };
@@ -1856,7 +1801,7 @@ impl UserManager for FerrofinUserManager {
             .acquire()
             .await
             .map_err(|e| ServiceError::Backend(e.to_string()))?;
-        if Self::permission_on(&mut connection, &user.id, PermissionKind::IsDisabled).await? {
+        if has_permission(&mut connection, &user.id, PermissionKind::IsDisabled).await? {
             tracing::warn!(username, user_id = %user.id, reason = "disabled", "login failed");
             return Err(ServiceError::Forbidden(format!(
                 "The {username} account is currently disabled. Please consult with your administrator."
@@ -1864,7 +1809,7 @@ impl UserManager for FerrofinUserManager {
         }
 
         if !self.is_local_client(remote_endpoint)
-            && !Self::permission_on(
+            && !has_permission(
                 &mut connection,
                 &user.id,
                 PermissionKind::EnableRemoteAccess,
@@ -1877,9 +1822,7 @@ impl UserManager for FerrofinUserManager {
             ));
         }
 
-        if !Self::parental_schedule_allowed_on(&mut connection, &user.id, chrono::Local::now())
-            .await?
-        {
+        if !is_parental_schedule_allowed(&mut connection, &user.id, chrono::Local::now()).await? {
             tracing::warn!(username, user_id = %user.id, reason = "parental_schedule", "login failed");
             return Err(ServiceError::Forbidden(
                 "User is not allowed access at this time.".to_owned(),
@@ -2249,9 +2192,7 @@ impl UserManager for FerrofinUserManager {
         let user = Self::fetch_user_on(&mut tx, user_id)
             .await?
             .ok_or_else(|| ServiceError::not_found(format!("user {user_id}")))?;
-        if Self::permission_on(&mut tx, &id, PermissionKind::IsAdministrator).await?
-            == administrator
-        {
+        if has_permission(&mut tx, &id, PermissionKind::IsAdministrator).await? == administrator {
             return Ok(AdminFlagOutcome::Unchanged);
         }
         if !administrator && Self::admin_count_on(&mut tx).await? <= 1 {
@@ -2532,29 +2473,6 @@ fn real_column(row: &ferrofin_db::executor::DbRow, name: &str) -> f64 {
         Some(DbValue::Real(v)) => *v,
         Some(DbValue::Integer(v)) => *v as f64,
         _ => 0.0,
-    }
-}
-
-/// Whether a stored `DynamicDayOfWeek` covers `weekday` (C# `Contains`).
-fn day_matches(day: i32, weekday: chrono::Weekday) -> bool {
-    use chrono::Weekday;
-    match day {
-        7 => true,
-        8 => !matches!(weekday, Weekday::Sat | Weekday::Sun),
-        9 => matches!(weekday, Weekday::Sat | Weekday::Sun),
-        d @ 0..=6 => {
-            let target = [
-                Weekday::Sun,
-                Weekday::Mon,
-                Weekday::Tue,
-                Weekday::Wed,
-                Weekday::Thu,
-                Weekday::Fri,
-                Weekday::Sat,
-            ][usize::try_from(d).unwrap_or(0)];
-            weekday == target
-        }
-        _ => false,
     }
 }
 
