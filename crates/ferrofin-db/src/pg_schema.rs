@@ -134,7 +134,11 @@ pub fn shorten(name: &str) -> String {
         let _ = write!(acc, "{b:02x}");
         acc
     });
-    let keep = MAX_IDENTIFIER - suffix.len() - 1;
+    let mut keep = MAX_IDENTIFIER - suffix.len() - 1;
+    // A multibyte character may straddle the cut; floor to its start.
+    while keep > 0 && !name.is_char_boundary(keep) {
+        keep -= 1;
+    }
     format!("{}_{suffix}", &name[..keep])
 }
 
@@ -809,7 +813,7 @@ pub async fn read_postgres(
 
 #[cfg(test)]
 mod tests {
-    use super::quote_ident;
+    use super::{quote_ident, shorten};
 
     #[test]
     fn quote_ident_quotes_a_plain_name() {
@@ -826,5 +830,27 @@ mod tests {
     #[test]
     fn quote_ident_quotes_an_empty_name() {
         assert_eq!(quote_ident(""), "\"\"");
+    }
+
+    #[test]
+    fn shorten_floors_a_cut_inside_a_multibyte_character() {
+        // `keep` is byte 54 (`63 - 8 - 1`): 53 ASCII bytes put the two-byte
+        // `é` at bytes 53..55, so byte 54 falls inside it.
+        let name = format!("{}é{}", "a".repeat(53), "b".repeat(20));
+        assert!(name.len() > 63);
+        let shortened = shorten(&name);
+        assert!(shortened.len() <= 63, "{shortened}");
+        assert!(
+            shortened.starts_with(&format!("{}_", "a".repeat(53))),
+            "{shortened}"
+        );
+        assert!(!shortened.contains('é'), "{shortened}");
+    }
+
+    #[test]
+    fn shorten_leaves_a_name_within_the_limit_alone() {
+        assert_eq!(shorten("IndexOnBaseItems"), "IndexOnBaseItems");
+        let exact = "a".repeat(63);
+        assert_eq!(shorten(&exact), exact);
     }
 }
