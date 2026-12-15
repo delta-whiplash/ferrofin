@@ -1987,12 +1987,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
         // playlist no boot has imported yet is imported first, so its
         // open-access and share changes land on its own rows.
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.begin_write().await.map_err(|e| db_err(e.into()))?;
         item_data::import_playlist_meta_if_missing_in(&mut tx, request.id).await?;
         if let Some(name) = &request.name {
             crate::item_persistence_service::rename_named_item_in(
@@ -2004,22 +1999,24 @@ impl PlaylistManager for FerrofinPlaylistManager {
             .await?;
         }
         if let Some(public) = request.public {
-            sqlx::query(
+            let mut update = Sql::new(
                 r#"UPDATE "FerrofinPlaylists" SET "OpenAccess" = ?2 WHERE "PlaylistId" = ?1"#,
-            )
-            .bind(guid_to_db(request.id))
-            .bind(i64::from(public))
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            );
+            update.bind(Value::Text(guid_to_db(request.id)));
+            update.bind(Value::Integer(i64::from(public)));
+            tx.execute(&update)
+                .await
+                .map_err(|e| db_err(e.into()))?;
         }
         if let Some(users) = &request.users {
             // C# replaces `Shares` wholesale on update.
-            sqlx::query(r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1"#)
-                .bind(guid_to_db(request.id))
-                .execute(&mut *tx)
+            let mut delete = Sql::new(
+                r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1"#,
+            );
+            delete.bind(Value::Text(guid_to_db(request.id)));
+            tx.execute(&delete)
                 .await
-                .map_err(db_err)?;
+                .map_err(|e| db_err(e.into()))?;
             item_data::add_listed_shares_in(
                 &mut tx,
                 &guid_to_db(request.id),
@@ -2043,7 +2040,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
             }
         }
         item_data::sync_container_data_in(&mut tx, request.id).await?;
-        tx.commit().await.map_err(db_err)?;
+        tx.commit().await.map_err(|e| db_err(e.into()))?;
         let refreshes = entries.as_ref().is_some_and(|entries| !entries.is_empty());
         let rated = if refreshes {
             self.update_rating_to_items(request.id).await
