@@ -3,6 +3,9 @@
 //! cannot revive an obsolete GUID alias. Every operation uses its caller's
 //! transaction, including the compatible mirror's cleanup.
 
+use ferrofin_db::dialect::{Sql, insert_or_ignore, json_array_values};
+use ferrofin_db::executor::DbExec;
+use ferrofin_db::transfer::Value as DbValue;
 use ferrofin_traits::error::ServiceError;
 use sqlx::SqliteConnection;
 
@@ -14,18 +17,19 @@ fn json<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, ServiceError>
 }
 
 pub(crate) async fn capture(
-    tx: &mut SqliteConnection,
+    tx: &mut dyn DbExec,
     ids: &[String],
     retained_at: &str,
 ) -> Result<(), ServiceError> {
-    let snapshots: Vec<(i64, String, String)> = sqlx::query_as(
+    let dialect = tx.dialect();
+    let mut insert = Sql::new(format!(
         r#"WITH ranked AS (
             SELECT *, ROW_NUMBER() OVER (
                 PARTITION BY "ItemId", "UserId"
                 ORDER BY ("CustomDataKey" = lower("ItemId")) DESC,
                     "LastPlayedDate" DESC, "PlayCount" DESC, "CustomDataKey"
             ) AS priority FROM "UserData"
-            WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND "ItemId" <> ?2
+            WHERE "ItemId" IN ({}) AND "ItemId" <> ?2
         )
         INSERT INTO "FerrofinUserDataRetentionSnapshots" (
             "ItemId", "UserId", "CustomDataKey", "AudioStreamIndex", "IsFavorite",
@@ -36,13 +40,25 @@ pub(crate) async fn capture(
             "Played", "Rating", ?3, "SubtitleStreamIndex"
         FROM ranked WHERE priority = 1
         RETURNING "SnapshotId", "ItemId", "UserId""#,
-    )
-    .bind(json(ids)?)
-    .bind(PLACEHOLDER_ID)
-    .bind(retained_at)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(db_err)?;
+        json_array_values("?1", dialect, "text")
+    ));
+    insert
+        .bind(DbValue::Text(json(ids)?))
+        .bind_typed(DbValue::Text(PLACEHOLDER_ID.to_owned()), "text")
+        .bind(DbValue::Text(retained_at.to_owned()));
+    let snapshots: Vec<(i64, String, String)> = tx
+        .fetch_all(&insert)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .iter()
+        .filter_map(|row| {
+            Some((
+                row.integer("SnapshotId")?,
+                row.text("ItemId")?.to_owned(),
+                row.text("UserId")?.to_owned(),
+            ))
+        })
+        .collect();
     let mut sources: Vec<String> = snapshots.iter().map(|s| s.1.clone()).collect();
     sources.sort_unstable();
     sources.dedup();
@@ -53,27 +69,31 @@ pub(crate) async fn capture(
             .map(|identity| (identity.id, identity.retention_keys))
             .collect();
     for (snapshot, item, user) in snapshots {
-        sqlx::query(
+        let mut mirror = Sql::new(
             r#"INSERT INTO "FerrofinUserDataRetentionKeys" ("SnapshotId", "Kind", "Key")
             SELECT ?1, 'mirror', "CustomDataKey" FROM "UserData"
             WHERE "ItemId" = ?2 AND "UserId" = ?3"#,
-        )
-        .bind(snapshot)
-        .bind(&item)
-        .bind(user)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        if let Some(keys) = identities.get(&item) {
-            sqlx::query(
-                r#"INSERT OR IGNORE INTO "FerrofinUserDataRetentionKeys" ("SnapshotId", "Kind", "Key")
-                SELECT ?1, 'identity', value FROM json_each(?2)"#,
-            )
-            .bind(snapshot)
-            .bind(json(keys)?)
-            .execute(&mut *tx)
+        );
+        mirror
+            .bind(DbValue::Integer(snapshot))
+            .bind(DbValue::Text(item.clone()))
+            .bind(DbValue::Text(user));
+        tx.execute(&mirror)
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        if let Some(keys) = identities.get(&item) {
+            let body = format!(
+                r#"INTO "FerrofinUserDataRetentionKeys" ("SnapshotId", "Kind", "Key")
+                SELECT ?1, 'identity', value FROM ({}) AS e(value)"#,
+                json_array_values("?2", dialect, "text")
+            );
+            let mut identity_sql = Sql::new(insert_or_ignore(&body, dialect));
+            identity_sql
+                .bind(DbValue::Integer(snapshot))
+                .bind(DbValue::Text(json(keys)?));
+            tx.execute(&identity_sql)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
         }
     }
     Ok(())

@@ -18,7 +18,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use ferrofin_db::Database;
 use ferrofin_db::backend::DbDialect;
-use ferrofin_db::dialect::{Sql, insert_or_ignore};
+use ferrofin_db::dialect::{Sql, insert_or_ignore, json_array_values};
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::executor::DbExec;
 use ferrofin_db::store::{datetime_to_db, guid_to_db, opt_datetime_to_db};
@@ -3060,14 +3060,14 @@ pub(crate) fn scan_save_changes_row(
 /// An identity repair knows the survivor. Move history directly, translating
 /// its GUID key, and preserve any state already recorded for that user there.
 pub(crate) async fn move_user_data(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut dyn DbExec,
     old: &str,
     new: &str,
 ) -> Result<(), ServiceError> {
     if old == new {
         return Ok(());
     }
-    sqlx::query(
+    let mut move_sql = Sql::new(
         r#"WITH incoming AS MATERIALIZED (
             SELECT * FROM "UserData" old WHERE "ItemId" = ?1
             AND NOT EXISTS (SELECT 1 FROM "UserData" current
@@ -3083,17 +3083,18 @@ pub(crate) async fn move_user_data(
             "PlaybackPositionTicks", "Played", "Rating", NULL, "SubtitleStreamIndex"
         FROM incoming WHERE true
         ON CONFLICT("ItemId", "UserId", "CustomDataKey") DO NOTHING"#,
-    )
-    .bind(old)
-    .bind(new)
-    .execute(&mut *tx)
-    .await
-    .map_err(db_err)?;
-    sqlx::query(r#"DELETE FROM "UserData" WHERE "ItemId" = ?1"#)
-        .bind(old)
-        .execute(&mut *tx)
+    );
+    move_sql
+        .bind(Value::Text(old.to_owned()))
+        .bind(Value::Text(new.to_owned()));
+    tx.execute(&move_sql)
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut delete = Sql::new(r#"DELETE FROM "UserData" WHERE "ItemId" = ?1"#);
+    delete.bind(Value::Text(old.to_owned()));
+    tx.execute(&delete)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 
@@ -3112,7 +3113,7 @@ pub(crate) async fn remove_person_items(
 /// Preserve history before any member of a deletion set can cascade away.
 /// The caller owns the transaction covering both detachment and deletion.
 pub(crate) async fn detach_user_data(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut dyn DbExec,
     ids: &[String],
 ) -> Result<(), ServiceError> {
     if ids.is_empty() {
@@ -3123,14 +3124,15 @@ pub(crate) async fn detach_user_data(
     // Bind the entire deletion set as one JSON array, so ranking is global
     // even when the BaseItems deletion itself crosses SQL bind chunks.
     let ids = serde_json::to_string(ids).map_err(|e| ServiceError::Backend(e.to_string()))?;
-    sqlx::query(
+    let dialect = tx.dialect();
+    let mut insert = Sql::new(format!(
         r#"WITH ranked AS (
             SELECT *, ROW_NUMBER() OVER (
                 PARTITION BY "UserId", "CustomDataKey"
                 ORDER BY "LastPlayedDate" DESC, "PlayCount" DESC, "ItemId" ASC
             ) AS priority
             FROM "UserData"
-            WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND "ItemId" <> ?2
+            WHERE "ItemId" IN ({}) AND "ItemId" <> ?2
         )
         INSERT INTO "UserData" (
             "ItemId", "UserId", "CustomDataKey", "AudioStreamIndex", "IsFavorite",
@@ -3151,23 +3153,27 @@ pub(crate) async fn detach_user_data(
             "Rating" = excluded."Rating",
             "RetentionDate" = excluded."RetentionDate",
             "SubtitleStreamIndex" = excluded."SubtitleStreamIndex""#,
-    )
-    .bind(&ids)
-    .bind(PLACEHOLDER_ID)
-    .bind(retained_at)
-    .execute(&mut *tx)
-    .await
-    .map_err(db_err)?;
+        json_array_values("?1", dialect, "text")
+    ));
+    insert
+        .bind(Value::Text(ids.clone()))
+        .bind(Value::Text(PLACEHOLDER_ID.to_owned()))
+        .bind(Value::Text(retained_at));
+    tx.execute(&insert)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     // Incoming history replaces an older detached copy, just as upstream.
-    sqlx::query(
+    let mut delete = Sql::new(format!(
         r#"DELETE FROM "UserData"
-           WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND "ItemId" <> ?2"#,
-    )
-    .bind(&ids)
-    .bind(PLACEHOLDER_ID)
-    .execute(&mut *tx)
-    .await
-    .map_err(db_err)?;
+           WHERE "ItemId" IN ({}) AND "ItemId" <> ?2"#,
+        json_array_values("?1", dialect, "text")
+    ));
+    delete
+        .bind(Value::Text(ids))
+        .bind(Value::Text(PLACEHOLDER_ID.to_owned()));
+    tx.execute(&delete)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 
