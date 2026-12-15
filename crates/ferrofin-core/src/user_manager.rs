@@ -46,7 +46,7 @@ use ferrofin_model::configuration::{SubtitlePlaybackMode, UserConfiguration};
 use ferrofin_model::data::UnratedItem;
 use ferrofin_model::dto::{NameIdPair, UserDto};
 use ferrofin_model::users::{
-    ForgotPasswordResult, PinRedeemResult, SyncPlayUserAccessType, UserPolicy,
+    AccessSchedule, ForgotPasswordResult, PinRedeemResult, SyncPlayUserAccessType, UserPolicy,
 };
 use ferrofin_util::string_extensions::upper_invariant;
 use uuid::Uuid;
@@ -61,12 +61,10 @@ use ferrofin_traits::security::{AuthenticationManager, PasswordResetManager};
 use crate::auth_providers::{
     DEFAULT_AUTH_PROVIDER_ID, DefaultAuthenticationProvider, InvalidAuthProvider,
 };
-use crate::db_error::db_err;
 use crate::password_reset::{DEFAULT_PASSWORD_RESET_PROVIDER_NAME, DefaultPasswordResetProvider};
-use crate::user_entity_ext::{
-    has_permission, is_parental_schedule_allowed, seed_defaults, set_permission_tx,
-    set_preference_tx,
-};
+#[cfg(test)]
+use crate::user_entity_ext::has_permission;
+use crate::user_entity_ext::{seed_defaults, set_permission_tx, set_preference_tx};
 
 /// The C# type name of the default password-reset provider, stored on
 /// `User.PasswordResetProviderId` for a freshly created user. The built-in
@@ -313,9 +311,12 @@ impl FerrofinUserManager {
             if let Some(user) = &mut resolved
                 && !user.authentication_provider_id.eq_ignore_ascii_case(id)
             {
-                user_repository::set_authentication_provider(self.db.writer(), &user.id, id)
+                let mut connection = self
+                    .db
+                    .acquire_writer()
                     .await
-                    .map_err(db_err)?;
+                    .map_err(|e| ServiceError::Backend(e.to_string()))?;
+                user_repository::set_authentication_provider(&mut connection, &user.id, id).await?;
                 id.clone_into(&mut user.authentication_provider_id);
                 self.users_changed();
             }
@@ -333,6 +334,68 @@ impl FerrofinUserManager {
             return Ok((resolved, true));
         }
         Ok((user, false))
+    }
+
+    /// Migrates a legacy password hash to the current default once the
+    /// password has verified (upstream's default provider).
+    async fn migrate_legacy_hash(
+        &self,
+        user: &mut UserEntity,
+        password: &str,
+    ) -> Result<(), ServiceError> {
+        if user
+            .authentication_provider_id
+            .eq_ignore_ascii_case(DEFAULT_AUTH_PROVIDER_ID)
+            && let Some(stored) = user.password.as_deref()
+            && let Some(hash) = self
+                .default_provider
+                .upgraded_hash(stored, password)
+                .await?
+        {
+            let mut connection = self
+                .db
+                .acquire_writer()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            user_repository::set_password(&mut connection, &user.id, Some(&hash)).await?;
+            tracing::info!(user_id = %user.id, "migrated password hash to the current default");
+            user.password = Some(hash);
+        }
+        Ok(())
+    }
+
+    /// Resets the failure counter after a successful login, stamping the
+    /// login/activity dates for a real user session.
+    async fn stamp_successful_login(
+        &self,
+        user_id: &str,
+        is_user_session: bool,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), ServiceError> {
+        let mut connection = self
+            .db
+            .acquire_writer()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let sql = if is_user_session {
+            let mut sql = Sql::new(
+                r#"UPDATE "Users" SET "InvalidLoginAttemptCount" = 0,
+                    "LastActivityDate" = ?2, "LastLoginDate" = ?2 WHERE "Id" = ?1"#,
+            );
+            sql.bind(DbValue::Text(user_id.to_owned()));
+            sql.bind(DbValue::Text(datetime_to_db(now)));
+            sql
+        } else {
+            let mut sql =
+                Sql::new(r#"UPDATE "Users" SET "InvalidLoginAttemptCount" = 0 WHERE "Id" = ?1"#);
+            sql.bind(DbValue::Text(user_id.to_owned()));
+            sql
+        };
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        Ok(())
     }
 
     /// Records a failed login: increments the invalid-attempt counter, locks the
@@ -362,9 +425,7 @@ impl FerrofinUserManager {
             .login_attempts_before_lockout
             .is_some_and(|max| attempts >= max)
         {
-            user_repository::lock_out(self.db.writer(), &user.id)
-                .await
-                .map_err(db_err)?;
+            user_repository::lock_out(&self.db, &user.id).await?;
             // A locked-out account's cached auth must not outlive the lock.
             self.users_changed();
             tracing::warn!(
@@ -390,12 +451,19 @@ impl FerrofinUserManager {
                 tracing::warn!(user_id = %user.id, %error, "could not record the lockout in the activity log");
             }
         }
-        sqlx::query(r#"UPDATE "Users" SET "InvalidLoginAttemptCount" = ?2 WHERE "Id" = ?1"#)
-            .bind(&user.id)
-            .bind(attempts)
-            .execute(self.db.writer())
+        let mut connection = self
+            .db
+            .acquire_writer()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql =
+            Sql::new(r#"UPDATE "Users" SET "InvalidLoginAttemptCount" = ?2 WHERE "Id" = ?1"#);
+        sql.bind(DbValue::Text(user.id.clone()));
+        sql.bind(DbValue::Integer(attempts));
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         // Only this user's row changed (a lockout cleared everything above);
         // a wholesale clear here would let a stream of wrong passwords for one
         // account keep every other user's cached auth cold.
@@ -791,6 +859,119 @@ impl FerrofinUserManager {
         Ok(rows.first().map(UserEntity::from_db_row))
     }
 
+    /// Whether `user_id` holds permission `kind`, read on any executor.
+    async fn permission_on(
+        conn: &mut dyn ferrofin_db::executor::DbExec,
+        user_id: &str,
+        kind: PermissionKind,
+    ) -> Result<bool, ServiceError> {
+        let mut sql =
+            Sql::new(r#"SELECT "Value" FROM "Permissions" WHERE "UserId" = ?1 AND "Kind" = ?2"#);
+        sql.bind(DbValue::Text(user_id.to_owned()));
+        sql.bind(DbValue::Integer(i64::from(i32::from(kind))));
+        let rows = conn
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        Ok(rows.first().is_some_and(|row| match row.get("Value") {
+            Some(DbValue::Integer(v)) => *v != 0,
+            Some(DbValue::Text(v)) => v == "1" || v.eq_ignore_ascii_case("true"),
+            _ => false,
+        }))
+    }
+
+    /// A user's access schedules, read on any executor.
+    async fn access_schedules_on(
+        conn: &mut dyn ferrofin_db::executor::DbExec,
+        user_id: &str,
+        uid: Uuid,
+    ) -> Result<Vec<AccessSchedule>, ServiceError> {
+        let mut sql = Sql::new(
+            r#"SELECT "Id", "DayOfWeek", "StartHour", "EndHour"
+               FROM "AccessSchedules" WHERE "UserId" = ?1"#,
+        );
+        sql.bind(DbValue::Text(user_id.to_owned()));
+        let rows = conn
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        Ok(rows
+            .iter()
+            .map(|row| AccessSchedule {
+                id: row
+                    .integer("Id")
+                    .and_then(|v| i32::try_from(v).ok())
+                    .unwrap_or(i32::MAX),
+                user_id: uid,
+                day_of_week: crate::access_schedule_repository::day_from_i32(
+                    i32::try_from(row.integer("DayOfWeek").unwrap_or_default()).unwrap_or_default(),
+                ),
+                start_hour: real_column(row, "StartHour"),
+                end_hour: real_column(row, "EndHour"),
+            })
+            .collect())
+    }
+
+    /// Replaces a user's access-schedule rows on any executor.
+    async fn replace_access_schedules_on(
+        conn: &mut dyn ferrofin_db::executor::DbExec,
+        user_id: &str,
+        schedules: &[AccessSchedule],
+    ) -> Result<(), ServiceError> {
+        let mut delete = Sql::new(r#"DELETE FROM "AccessSchedules" WHERE "UserId" = ?1"#);
+        delete.bind(DbValue::Text(user_id.to_owned()));
+        conn.execute(&delete)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        for schedule in schedules {
+            let mut insert = Sql::new(
+                r#"INSERT INTO "AccessSchedules" ("DayOfWeek", "StartHour", "EndHour", "UserId")
+                   VALUES (?1, ?2, ?3, ?4)"#,
+            );
+            insert.bind(DbValue::Integer(i64::from(
+                crate::access_schedule_repository::day_to_i32(schedule.day_of_week),
+            )));
+            insert.bind(DbValue::Real(schedule.start_hour));
+            insert.bind(DbValue::Real(schedule.end_hour));
+            insert.bind(DbValue::Text(user_id.to_owned()));
+            conn.execute(&insert)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Whether `user_id` is within an access schedule at `now`, on any executor.
+    async fn parental_schedule_allowed_on(
+        conn: &mut dyn ferrofin_db::executor::DbExec,
+        user_id: &str,
+        now: chrono::DateTime<chrono::Local>,
+    ) -> Result<bool, ServiceError> {
+        use chrono::{Datelike as _, Timelike as _};
+        let mut sql = Sql::new(
+            r#"SELECT "DayOfWeek", "StartHour", "EndHour" FROM "AccessSchedules" WHERE "UserId" = ?1"#,
+        );
+        sql.bind(DbValue::Text(user_id.to_owned()));
+        let rows = conn
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        if rows.is_empty() {
+            return Ok(true);
+        }
+        let hour = (f64::from(now.num_seconds_from_midnight())
+            + f64::from(now.nanosecond()) / 1_000_000_000.0)
+            / 3600.0;
+        let weekday = now.date_naive().weekday();
+        Ok(rows.iter().any(|row| {
+            let day =
+                i32::try_from(row.integer("DayOfWeek").unwrap_or_default()).unwrap_or_default();
+            day_matches(day, weekday)
+                && hour >= real_column(row, "StartHour")
+                && hour <= real_column(row, "EndHour")
+        }))
+    }
+
     /// Moves a user's profile image from `{dir}/{old_name}/` to `{dir}/{new_name}/`
     /// and rebases its `ImageInfos` row on `conn` (the rename's transaction). An
     /// image stored anywhere else (an adopted path, the earlier
@@ -798,7 +979,7 @@ impl FerrofinUserManager {
     /// moved, so the caller can move it back if the transaction fails.
     async fn move_profile_image_on(
         &self,
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut dyn ferrofin_db::executor::DbExec,
         user_id: Uuid,
         old_name: &str,
         new_name: &str,
@@ -808,9 +989,7 @@ impl FerrofinUserManager {
         };
         let base = base.resolve();
         let user_id = guid_to_db(user_id);
-        let image = user_repository::profile_image(&mut *conn, &user_id)
-            .await
-            .map_err(db_err)?;
+        let image = user_repository::profile_image(conn, &user_id).await?;
         let Some(from) = image.map(|i| std::path::PathBuf::from(i.path)) else {
             return Ok(None);
         };
@@ -822,9 +1001,7 @@ impl FerrofinUserManager {
         };
         let to_dir = base.join(new_name);
         let to = to_dir.join(file_name);
-        user_repository::set_profile_image_path(&mut *conn, &user_id, &to.to_string_lossy())
-            .await
-            .map_err(db_err)?;
+        user_repository::set_profile_image_path(conn, &user_id, &to.to_string_lossy()).await?;
         tokio::fs::create_dir_all(&to_dir)
             .await
             .map_err(|e| ServiceError::backend(format!("create profile-image dir: {e}")))?;
@@ -981,59 +1158,39 @@ impl FerrofinUserManager {
             n => Some(i64::from(n)),
         };
 
-        // Reads before it writes: lock first (see `Database::writer`).
+        // Reads before it writes: lock first (see `Database::begin_write`).
         let mut tx = self
             .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
+            .begin_write()
             .await
-            .map_err(db_err)?;
-        let was_disabled = has_permission(&mut *tx, &id, PermissionKind::IsDisabled).await?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let was_disabled = Self::permission_on(&mut tx, &id, PermissionKind::IsDisabled).await?;
         if guarded {
             let state = PolicyGuardState {
-                was_administrator: has_permission(&mut *tx, &id, PermissionKind::IsAdministrator)
-                    .await?,
+                was_administrator: Self::permission_on(
+                    &mut tx,
+                    &id,
+                    PermissionKind::IsAdministrator,
+                )
+                .await?,
                 was_disabled,
-                administrators: Self::admin_count_on(&mut *tx).await?,
-                enabled_users: user_repository::enabled_count(&mut *tx)
-                    .await
-                    .map_err(db_err)?,
+                administrators: Self::admin_count_on(&mut tx).await?,
+                enabled_users: user_repository::enabled_count(&mut tx).await?,
             };
             if let Some(refusal) = policy_update_refusal(state, policy) {
                 return Err(ServiceError::Forbidden(refusal.to_owned()));
             }
         }
-        sqlx::query(
-            r#"UPDATE "Users" SET
-                "MaxActiveSessions" = ?2, "MaxParentalRatingScore" = ?3,
-                "MaxParentalRatingSubScore" = ?4, "LoginAttemptsBeforeLockout" = ?5,
-                "EnableUserPreferenceAccess" = ?6, "InvalidLoginAttemptCount" = ?7,
-                "RemoteClientBitrateLimit" = ?8, "AuthenticationProviderId" = ?9,
-                "PasswordResetProviderId" = ?10, "SyncPlayAccess" = ?11,
-                "RowVersion" = "RowVersion" + 1
-               WHERE "Id" = ?1"#,
-        )
-        .bind(&id)
-        .bind(i64::from(policy.max_active_sessions))
-        .bind(policy.max_parental_rating.map(i64::from))
-        .bind(policy.max_parental_sub_rating.map(i64::from))
-        .bind(max_login_attempts)
-        .bind(policy.enable_user_preference_access)
-        .bind(i64::from(policy.invalid_login_attempt_count))
-        .bind(i64::from(policy.remote_client_bitrate_limit))
-        .bind(&policy.authentication_provider_id)
-        .bind(&policy.password_reset_provider_id)
-        .bind(policy.sync_play_access.json_value())
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        let update = policy_update_sql(&id, policy, max_login_attempts);
+        tx.execute(&update)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
 
         for (kind, value) in policy_permissions(policy) {
             set_permission_tx(&mut tx, &id, kind, value).await?;
         }
 
-        crate::access_schedule_repository::replace_tx(&mut tx, &id, &policy.access_schedules)
-            .await?;
+        Self::replace_access_schedules_on(&mut tx, &id, &policy.access_schedules).await?;
 
         // `policy.BlockUnratedItems ?? Array.Empty<UnratedItem>()` and the six
         // list preferences; each stored as the delimited value list C# writes.
@@ -1067,7 +1224,9 @@ impl FerrofinUserManager {
             set_preference_tx(&mut tx, &id, kind, &values).await?;
         }
         // One `SaveChangesAsync`: all or nothing.
-        tx.commit().await.map_err(db_err)?;
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         self.users_changed();
         drop(login_guard);
         self.announce_user_updated(user_id).await;
@@ -1254,23 +1413,36 @@ impl UserManager for FerrofinUserManager {
     }
 
     async fn get_first_user(&self) -> Result<Option<UserEntity>, ServiceError> {
-        sqlx::query_as::<_, UserEntity>(r#"SELECT * FROM "Users" ORDER BY "InternalId" LIMIT 1"#)
-            .fetch_optional(self.db.pool())
+        let mut connection = self
+            .db
+            .acquire()
             .await
-            .map_err(db_err)
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let rows = connection
+            .fetch_all(&Sql::new(
+                r#"SELECT * FROM "Users" ORDER BY "InternalId" LIMIT 1"#,
+            ))
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        Ok(rows.first().map(UserEntity::from_db_row))
     }
 
     async fn get_user_by_name(&self, name: &str) -> Result<Option<UserEntity>, ServiceError> {
         // 12.0 `UserManager.GetUserByName` (:163): an exact match on
         // `NormalizedUsername` against `name.ToUpperInvariant()` — which is
         // also how `AuthenticateUser` re-finds the user (:588, :594).
-        sqlx::query_as::<_, UserEntity>(
-            r#"SELECT * FROM "Users" WHERE "NormalizedUsername" = ?1 LIMIT 1"#,
-        )
-        .bind(upper_invariant(name))
-        .fetch_optional(self.db.pool())
-        .await
-        .map_err(db_err)
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(r#"SELECT * FROM "Users" WHERE "NormalizedUsername" = ?1 LIMIT 1"#);
+        sql.bind(DbValue::Text(upper_invariant(name)));
+        let rows = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        Ok(rows.first().map(UserEntity::from_db_row))
     }
 
     async fn rename_user(
@@ -1293,11 +1465,10 @@ impl UserManager for FerrofinUserManager {
         // Reads before it writes: lock first (see `Database::writer`).
         let mut tx = self
             .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
+            .begin_write()
             .await
-            .map_err(db_err)?;
-        if Self::user_id_by_name_on(&mut *tx, new_name, Some(guid_to_db(user_id)))
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        if Self::user_id_by_name_on(&mut tx, new_name, Some(guid_to_db(user_id)))
             .await?
             .is_some()
         {
@@ -1307,22 +1478,22 @@ impl UserManager for FerrofinUserManager {
         }
 
         // Ensure the user exists before updating (C# throws ResourceNotFound).
-        if Self::fetch_user_on(&mut *tx, user_id).await?.is_none() {
+        if Self::fetch_user_on(&mut tx, user_id).await?.is_none() {
             return Err(ServiceError::not_found(format!("user {user_id}")));
         }
-        sqlx::query(
+        let mut update = Sql::new(
             // `UpdateUserInternalAsync` marks the user `Modified`, so EF bumps `RowVersion`.
             r#"UPDATE "Users" SET "Username" = ?2, "NormalizedUsername" = ?3,
                 "RowVersion" = "RowVersion" + 1
                WHERE "Id" = ?1"#,
-        )
-        .bind(guid_to_db(user_id))
-        .bind(new_name)
+        );
+        update.bind(DbValue::Text(guid_to_db(user_id)));
+        update.bind(DbValue::Text(new_name.to_owned()));
         // 12.0 `RenameUser` (:201-202): `NormalizedUsername = Username.ToUpperInvariant()`.
-        .bind(upper_invariant(new_name))
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        update.bind(DbValue::Text(upper_invariant(new_name)));
+        tx.execute(&update)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         // Divergence from upstream, which leaves the file: the profile image
         // directory is keyed by username, so it follows the rename. Otherwise a
         // new user taking the old name would overwrite this user's avatar.
@@ -1335,7 +1506,7 @@ impl UserManager for FerrofinUserManager {
             {
                 tracing::warn!(user_id = %user_id, error = %undo, "restoring profile image after failed rename");
             }
-            return Err(db_err(e));
+            return Err(ServiceError::Backend(e.to_string()));
         }
         self.users_changed();
         self.announce_user_updated(user_id).await;
@@ -1352,14 +1523,13 @@ impl UserManager for FerrofinUserManager {
         let id = Uuid::parse_str(&user.id)
             .map_err(|_| ServiceError::invalid_input("user id is not a valid guid"))?;
 
-        // Reads before it writes: lock first (see `Database::writer`).
+        // Reads before it writes: lock first (see `Database::begin_write`).
         let mut tx = self
             .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
+            .begin_write()
             .await
-            .map_err(db_err)?;
-        let stored = Self::fetch_user_on(&mut *tx, id)
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let stored = Self::fetch_user_on(&mut tx, id)
             .await?
             .ok_or_else(|| ServiceError::not_found(format!("user {id}")))?;
         // `SetValues` marks the user `Modified`, and EF bumps `RowVersion`, only
@@ -1377,7 +1547,7 @@ impl UserManager for FerrofinUserManager {
             ..user.clone()
         };
         let bump = i64::from(saved != stored);
-        if Self::user_id_by_name_on(&mut *tx, &user.username, Some(user.id.clone()))
+        if Self::user_id_by_name_on(&mut tx, &user.username, Some(user.id.clone()))
             .await?
             .is_some()
         {
@@ -1386,65 +1556,13 @@ impl UserManager for FerrofinUserManager {
                 user.username
             )));
         }
-        sqlx::query(
-            r#"UPDATE "Users" SET
-                "AudioLanguagePreference" = ?2, "AuthenticationProviderId" = ?3,
-                "CastReceiverId" = ?4, "DisplayCollectionsView" = ?5,
-                "DisplayMissingEpisodes" = ?6, "EnableAutoLogin" = ?7,
-                "EnableLocalPassword" = ?8, "EnableNextEpisodeAutoPlay" = ?9,
-                "EnableUserPreferenceAccess" = ?10, "HidePlayedInLatest" = ?11,
-                "InternalId" = ?12, "InvalidLoginAttemptCount" = ?13,
-                "LastActivityDate" = CASE
-                    WHEN ?14 IS NULL OR "LastActivityDate" > ?14 THEN "LastActivityDate"
-                    ELSE ?14 END,
-                "LastLoginDate" = ?15,
-                "LoginAttemptsBeforeLockout" = ?16, "MaxActiveSessions" = ?17,
-                "MaxParentalRatingScore" = ?18, "MaxParentalRatingSubScore" = ?19,
-                "MustUpdatePassword" = ?20,
-                "Password" = ?21, "PasswordResetProviderId" = ?22,
-                "PlayDefaultAudioTrack" = ?23, "RememberAudioSelections" = ?24,
-                "RememberSubtitleSelections" = ?25, "RemoteClientBitrateLimit" = ?26,
-                "SubtitleLanguagePreference" = ?27, "SubtitleMode" = ?28,
-                "SyncPlayAccess" = ?29, "Username" = ?30, "NormalizedUsername" = ?31,
-                "RowVersion" = "RowVersion" + ?32
-               WHERE "Id" = ?1"#,
-        )
-        .bind(&user.id)
-        .bind(&user.audio_language_preference)
-        .bind(&user.authentication_provider_id)
-        .bind(&user.cast_receiver_id)
-        .bind(user.display_collections_view)
-        .bind(user.display_missing_episodes)
-        .bind(user.enable_auto_login)
-        .bind(user.enable_local_password)
-        .bind(user.enable_next_episode_auto_play)
-        .bind(user.enable_user_preference_access)
-        .bind(user.hide_played_in_latest)
-        .bind(user.internal_id)
-        .bind(user.invalid_login_attempt_count)
-        .bind(opt_datetime_to_db(user.last_activity_date))
-        .bind(opt_datetime_to_db(user.last_login_date))
-        .bind(user.login_attempts_before_lockout)
-        .bind(user.max_active_sessions)
-        .bind(user.max_parental_rating_score)
-        .bind(user.max_parental_rating_sub_score)
-        .bind(user.must_update_password)
-        .bind(&user.password)
-        .bind(&user.password_reset_provider_id)
-        .bind(user.play_default_audio_track)
-        .bind(user.remember_audio_selections)
-        .bind(user.remember_subtitle_selections)
-        .bind(user.remote_client_bitrate_limit)
-        .bind(&user.subtitle_language_preference)
-        .bind(user.subtitle_mode)
-        .bind(user.sync_play_access)
-        .bind(&saved.username)
-        .bind(&saved.normalized_username)
-        .bind(bump)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)?;
+        let update = user_update_sql(user, &saved, bump);
+        tx.execute(&update)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         self.users_changed();
         Ok(())
     }
@@ -1549,18 +1667,17 @@ impl UserManager for FerrofinUserManager {
         // account and its data gone, with no admin left to recover through).
         // The row deletions are in the same transaction, so a failure part-way
         // no longer strands a user's permissions/preferences either.
-        // Reads before it writes: lock first (see `Database::writer`).
+        // Reads before it writes: lock first (see `Database::begin_write`).
         let mut tx = self
             .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
+            .begin_write()
             .await
-            .map_err(db_err)?;
-        let user = Self::fetch_user_on(&mut *tx, user_id)
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let user = Self::fetch_user_on(&mut tx, user_id)
             .await?
             .ok_or_else(|| ServiceError::not_found(format!("user {user_id}")))?;
 
-        if Self::user_count_on(&mut *tx).await? == 1 {
+        if Self::user_count_on(&mut tx).await? == 1 {
             return Err(ServiceError::invalid_input(format!(
                 "The user '{}' cannot be deleted because there must be at least one user \
                  in the system.",
@@ -1568,8 +1685,8 @@ impl UserManager for FerrofinUserManager {
             )));
         }
 
-        if has_permission(&mut *tx, &user.id, PermissionKind::IsAdministrator).await?
-            && Self::admin_count_on(&mut *tx).await? == 1
+        if Self::permission_on(&mut tx, &user.id, PermissionKind::IsAdministrator).await?
+            && Self::admin_count_on(&mut tx).await? == 1
         {
             return Err(ServiceError::invalid_input(format!(
                 "The user '{}' cannot be deleted because there must be at least one admin \
@@ -1589,19 +1706,20 @@ impl UserManager for FerrofinUserManager {
             "ImageInfos",
             "FerrofinExternalIdentities",
         ] {
-            let sql = format!(r#"DELETE FROM "{table}" WHERE "UserId" = ?1"#);
-            sqlx::query(sqlx::AssertSqlSafe(sql))
-                .bind(guid_to_db(user_id))
-                .execute(&mut *tx)
+            let mut sql = Sql::new(format!(r#"DELETE FROM "{table}" WHERE "UserId" = ?1"#));
+            sql.bind(DbValue::Text(guid_to_db(user_id)));
+            tx.execute(&sql)
                 .await
-                .map_err(db_err)?;
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
         }
-        sqlx::query(r#"DELETE FROM "Users" WHERE "Id" = ?1"#)
-            .bind(guid_to_db(user_id))
-            .execute(&mut *tx)
+        let mut delete = Sql::new(r#"DELETE FROM "Users" WHERE "Id" = ?1"#);
+        delete.bind(DbValue::Text(guid_to_db(user_id)));
+        tx.execute(&delete)
             .await
-            .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         self.users_changed();
         Ok(())
     }
@@ -1616,9 +1734,17 @@ impl UserManager for FerrofinUserManager {
         let login_guard = login_lock.lock().await;
         let user = self.require_user(user_id).await?;
 
-        if new_password.trim().is_empty()
-            && has_permission(self.db.pool(), &user.id, PermissionKind::IsAdministrator).await?
-        {
+        let is_admin_empty = if new_password.trim().is_empty() {
+            let mut connection = self
+                .db
+                .acquire()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            Self::permission_on(&mut connection, &user.id, PermissionKind::IsAdministrator).await?
+        } else {
+            false
+        };
+        if is_admin_empty {
             return Err(ServiceError::invalid_input(
                 "Admin user passwords must not be empty",
             ));
@@ -1698,51 +1824,17 @@ impl UserManager for FerrofinUserManager {
             return Ok(None);
         }
 
-        // Upstream's default provider migrates a legacy hash once the password
-        // verified ("Migrate old hashes to the new default"); the entity it
-        // changed is saved with the successful login.
-        if user
-            .authentication_provider_id
-            .eq_ignore_ascii_case(DEFAULT_AUTH_PROVIDER_ID)
-            && let Some(stored) = user.password.as_deref()
-            && let Some(hash) = self
-                .default_provider
-                .upgraded_hash(stored, password)
-                .await?
-        {
-            let mut connection = self
-                .db
-                .acquire_writer()
-                .await
-                .map_err(|e| ServiceError::Backend(e.to_string()))?;
-            user_repository::set_password(&mut connection, &user.id, Some(&hash)).await?;
-            tracing::info!(user_id = %user.id, "migrated password hash to the current default");
-            user.password = Some(hash);
-        }
+        self.migrate_legacy_hash(&mut user, password).await?;
 
         // Success: reset the failure counter and, for a real user session, stamp
         // the login/activity dates.
         let now = chrono::Utc::now();
+        self.stamp_successful_login(&user.id, is_user_session, now)
+            .await?;
+        user.invalid_login_attempt_count = 0;
         if is_user_session {
-            sqlx::query(
-                r#"UPDATE "Users" SET "InvalidLoginAttemptCount" = 0,
-                    "LastActivityDate" = ?2, "LastLoginDate" = ?2 WHERE "Id" = ?1"#,
-            )
-            .bind(&user.id)
-            .bind(datetime_to_db(now))
-            .execute(self.db.writer())
-            .await
-            .map_err(db_err)?;
-            user.invalid_login_attempt_count = 0;
             user.last_activity_date = Some(now);
             user.last_login_date = Some(now);
-        } else {
-            sqlx::query(r#"UPDATE "Users" SET "InvalidLoginAttemptCount" = 0 WHERE "Id" = ?1"#)
-                .bind(&user.id)
-                .execute(self.db.writer())
-                .await
-                .map_err(db_err)?;
-            user.invalid_login_attempt_count = 0;
         }
 
         tracing::info!(user_id = %user.id, username = %user.username, "login succeeded");
@@ -1759,7 +1851,12 @@ impl UserManager for FerrofinUserManager {
     ) -> Result<(), ServiceError> {
         // The account's name: a sign-in without a password has no typed one.
         let username = user.username.as_str();
-        if has_permission(self.db.pool(), &user.id, PermissionKind::IsDisabled).await? {
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        if Self::permission_on(&mut connection, &user.id, PermissionKind::IsDisabled).await? {
             tracing::warn!(username, user_id = %user.id, reason = "disabled", "login failed");
             return Err(ServiceError::Forbidden(format!(
                 "The {username} account is currently disabled. Please consult with your administrator."
@@ -1767,7 +1864,12 @@ impl UserManager for FerrofinUserManager {
         }
 
         if !self.is_local_client(remote_endpoint)
-            && !has_permission(self.db.pool(), &user.id, PermissionKind::EnableRemoteAccess).await?
+            && !Self::permission_on(
+                &mut connection,
+                &user.id,
+                PermissionKind::EnableRemoteAccess,
+            )
+            .await?
         {
             tracing::warn!(username, user_id = %user.id, reason = "remote_access", "login failed");
             return Err(ServiceError::Forbidden(
@@ -1775,7 +1877,9 @@ impl UserManager for FerrofinUserManager {
             ));
         }
 
-        if !is_parental_schedule_allowed(self.db.pool(), &user.id, chrono::Local::now()).await? {
+        if !Self::parental_schedule_allowed_on(&mut connection, &user.id, chrono::Local::now())
+            .await?
+        {
             tracing::warn!(username, user_id = %user.id, reason = "parental_schedule", "login failed");
             return Err(ServiceError::Forbidden(
                 "User is not allowed access at this time.".to_owned(),
@@ -1896,7 +2000,6 @@ impl UserManager for FerrofinUserManager {
         server_id: Option<String>,
     ) -> Result<UserDto, ServiceError> {
         let id = &user.id;
-        let pool = self.db.pool();
 
         // Read-through DTO cache (the other half of Jellyfin's in-memory
         // UserManager): a hit skips both round-trips below. Validated against
@@ -1926,7 +2029,16 @@ impl UserManager for FerrofinUserManager {
         // build otherwise fans out (an N+1 that convoyed the pool under
         // concurrent load; the pair of loads was then fused, this is a
         // per-request hot path via /Users/Me and authenticate).
-        let (perms, prefs) = load_permission_and_preference_maps(pool, id).await?;
+        let (perms, prefs, schedules) = {
+            let mut connection = self
+                .db
+                .acquire()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            let maps = load_permission_and_preference_maps(&mut connection, id).await?;
+            let schedules = Self::access_schedules_on(&mut connection, id, user_uuid).await?;
+            (maps.0, maps.1, schedules)
+        };
 
         // Config-only list-valued preferences → the DTO's Guid collections.
         let ordered_views = guid_pref(&prefs, PreferenceKind::OrderedViews);
@@ -1959,7 +2071,7 @@ impl UserManager for FerrofinUserManager {
                 .await,
         };
 
-        let policy = build_user_policy(pool, user, user_uuid, &perms, &prefs).await?;
+        let policy = build_user_policy(user, &perms, &prefs, schedules);
 
         // `GetImageCacheTag(User)`: the profile image's OWN path with its
         // `LastModified`, the one tag upstream does not take from an item.
@@ -2037,8 +2149,12 @@ impl UserManager for FerrofinUserManager {
         // One writer transaction, as upstream's single `SaveChangesAsync`. It
         // starts with the UPDATE, so it holds the write lock from its first
         // statement and never reads a snapshot a scan write could invalidate.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        sqlx::query(
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut update = Sql::new(
             r#"UPDATE "Users" SET
                 "AudioLanguagePreference" = ?2, "PlayDefaultAudioTrack" = ?3,
                 "SubtitleLanguagePreference" = ?4, "DisplayMissingEpisodes" = ?5,
@@ -2049,23 +2165,31 @@ impl UserManager for FerrofinUserManager {
                 "CastReceiverId" = coalesce(?13, "CastReceiverId"),
                 "RowVersion" = "RowVersion" + 1
                WHERE "Id" = ?1"#,
-        )
-        .bind(&id)
-        .bind(&config.audio_language_preference)
-        .bind(config.play_default_audio_track)
-        .bind(&config.subtitle_language_preference)
-        .bind(config.display_missing_episodes)
-        .bind(config.subtitle_mode.json_value())
-        .bind(config.display_collections_view)
-        .bind(config.enable_local_password)
-        .bind(config.hide_played_in_latest)
-        .bind(config.remember_audio_selections)
-        .bind(config.remember_subtitle_selections)
-        .bind(config.enable_next_episode_auto_play)
-        .bind(cast_receiver_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        );
+        update.bind(DbValue::Text(id.clone()));
+        bind_opt_text(&mut update, config.audio_language_preference.clone());
+        update.bind(DbValue::Integer(i64::from(config.play_default_audio_track)));
+        bind_opt_text(&mut update, config.subtitle_language_preference.clone());
+        update.bind(DbValue::Integer(i64::from(config.display_missing_episodes)));
+        update.bind(DbValue::Integer(i64::from(
+            config.subtitle_mode.json_value(),
+        )));
+        update.bind(DbValue::Integer(i64::from(config.display_collections_view)));
+        update.bind(DbValue::Integer(i64::from(config.enable_local_password)));
+        update.bind(DbValue::Integer(i64::from(config.hide_played_in_latest)));
+        update.bind(DbValue::Integer(i64::from(
+            config.remember_audio_selections,
+        )));
+        update.bind(DbValue::Integer(i64::from(
+            config.remember_subtitle_selections,
+        )));
+        update.bind(DbValue::Integer(i64::from(
+            config.enable_next_episode_auto_play,
+        )));
+        bind_opt_text(&mut update, cast_receiver_id.map(str::to_owned));
+        tx.execute(&update)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
 
         // The list-valued configuration fields are stored as user preferences,
         // as the hyphenated strings C# persists.
@@ -2081,7 +2205,9 @@ impl UserManager for FerrofinUserManager {
             let strings: Vec<String> = values.iter().map(Uuid::to_string).collect();
             set_preference_tx(&mut tx, &id, kind, &strings).await?;
         }
-        tx.commit().await.map_err(db_err)?;
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         self.users_changed();
         Ok(())
     }
@@ -2117,17 +2243,18 @@ impl UserManager for FerrofinUserManager {
         // Reads before it writes: lock first (see `Database::writer`).
         let mut tx = self
             .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
+            .begin_write()
             .await
-            .map_err(db_err)?;
-        let user = Self::fetch_user_on(&mut *tx, user_id)
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let user = Self::fetch_user_on(&mut tx, user_id)
             .await?
             .ok_or_else(|| ServiceError::not_found(format!("user {user_id}")))?;
-        if has_permission(&mut *tx, &id, PermissionKind::IsAdministrator).await? == administrator {
+        if Self::permission_on(&mut tx, &id, PermissionKind::IsAdministrator).await?
+            == administrator
+        {
             return Ok(AdminFlagOutcome::Unchanged);
         }
-        if !administrator && Self::admin_count_on(&mut *tx).await? <= 1 {
+        if !administrator && Self::admin_count_on(&mut tx).await? <= 1 {
             tracing::warn!(
                 user_id = %user.id,
                 username = %user.username,
@@ -2136,7 +2263,9 @@ impl UserManager for FerrofinUserManager {
             return Ok(AdminFlagOutcome::KeptLastAdministrator);
         }
         set_permission_tx(&mut tx, &id, PermissionKind::IsAdministrator, administrator).await?;
-        tx.commit().await.map_err(db_err)?;
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         self.users_changed();
         tracing::info!(
             user_id = %user.id,
@@ -2176,11 +2305,15 @@ impl UserManager for FerrofinUserManager {
         std::fs::write(&dest, content)
             .map_err(|e| ServiceError::backend(format!("write profile image: {e}")))?;
         // One image per user: replace any existing row (unique index on UserId).
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        user_repository::replace_profile_image(&mut tx, &user.id, &dest.to_string_lossy())
+        let mut tx = self
+            .db
+            .begin()
             .await
-            .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        user_repository::replace_profile_image(&mut tx, &user.id, &dest.to_string_lossy()).await?;
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         self.users_changed();
         Ok(())
     }
@@ -2188,10 +2321,12 @@ impl UserManager for FerrofinUserManager {
     async fn clear_profile_image(&self, user: &UserEntity) -> Result<(), ServiceError> {
         // `DeleteUserImage`: delete the file, then the row. The row delete is held
         // open so a failure C# lets escape keeps it, as upstream does.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        let path = user_repository::delete_profile_image(&mut *tx, &user.id)
+        let mut tx = self
+            .db
+            .begin()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let path = user_repository::delete_profile_image(&mut tx, &user.id).await?;
         if let Some(path) = path {
             match tokio::fs::remove_file(&path).await {
                 // C# `File.Delete` ignores a missing file.
@@ -2212,7 +2347,9 @@ impl UserManager for FerrofinUserManager {
                 Ok(()) => {}
             }
         }
-        tx.commit().await.map_err(db_err)?;
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         self.users_changed();
         Ok(())
     }
@@ -2221,9 +2358,12 @@ impl UserManager for FerrofinUserManager {
         &self,
         user_id: Uuid,
     ) -> Result<Option<ferrofin_traits::options::ItemImageInfo>, ServiceError> {
-        let row = user_repository::profile_image(self.db.pool(), &guid_to_db(user_id))
+        let mut connection = self
+            .db
+            .acquire()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let row = user_repository::profile_image(&mut connection, &guid_to_db(user_id)).await?;
         Ok(row.map(|r| ferrofin_traits::options::ItemImageInfo {
             path: r.path,
             image_type: ferrofin_model::entities::ImageType::Profile,
@@ -2254,24 +2394,30 @@ impl UserManager for FerrofinUserManager {
 /// `Permissions.Value` is an INTEGER bool; `CAST(… AS TEXT)` unifies the value
 /// column ("0"/"1") across the union.
 async fn load_permission_and_preference_maps(
-    pool: &sqlx::sqlite::SqlitePool,
+    conn: &mut dyn ferrofin_db::executor::DbExec,
     user_id: &str,
 ) -> Result<(HashMap<i32, bool>, HashMap<i32, String>), ServiceError> {
-    let rows: Vec<(i64, i32, String)> = sqlx::query_as(
+    let mut sql = Sql::new(
         r#"SELECT 0 AS "Src", "Kind", CAST("Value" AS TEXT) AS "Value"
            FROM "Permissions" WHERE "UserId" = ?1
            UNION ALL
            SELECT 1, "Kind", "Value" FROM "Preferences" WHERE "UserId" = ?1"#,
-    )
-    .bind(user_id)
-    .fetch_all(pool)
-    .await
-    .map_err(db_err)?;
+    );
+    sql.bind(DbValue::Text(user_id.to_owned()));
+    let rows = conn
+        .fetch_all(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     let mut perms = HashMap::new();
     let mut prefs = HashMap::new();
-    for (src, kind, value) in rows {
+    for row in &rows {
+        let src = row.integer("Src").unwrap_or_default();
+        let Some(kind) = row.integer("Kind").and_then(|v| i32::try_from(v).ok()) else {
+            continue;
+        };
+        let value = row.text("Value").unwrap_or_default().to_owned();
         if src == 0 {
-            perms.insert(kind, value == "1");
+            perms.insert(kind, value == "1" || value.eq_ignore_ascii_case("true"));
         } else {
             prefs.insert(kind, value);
         }
@@ -2303,15 +2449,12 @@ fn guid_pref(map: &HashMap<i32, String>, kind: PreferenceKind) -> Vec<Uuid> {
         .collect()
 }
 
-async fn build_user_policy(
-    pool: &sqlx::sqlite::SqlitePool,
+fn build_user_policy(
     user: &UserEntity,
-    user_uuid: Uuid,
     perms: &HashMap<i32, bool>,
     prefs: &HashMap<i32, String>,
-) -> Result<UserPolicy, ServiceError> {
-    let id = &user.id;
-
+    schedules: Vec<AccessSchedule>,
+) -> UserPolicy {
     let blocked_tags = pref(prefs, PreferenceKind::BlockedTags);
     let allowed_tags = pref(prefs, PreferenceKind::AllowedTags);
     let enabled_channels = guid_pref(prefs, PreferenceKind::EnabledChannels);
@@ -2325,7 +2468,7 @@ async fn build_user_policy(
         .filter_map(|v| parse_unrated_item(v))
         .collect();
 
-    Ok(UserPolicy {
+    UserPolicy {
         max_parental_rating: user.max_parental_rating_score.map(cast_i32),
         max_parental_sub_rating: user.max_parental_rating_sub_score.map(cast_i32),
         enable_user_preference_access: user.enable_user_preference_access,
@@ -2368,7 +2511,7 @@ async fn build_user_policy(
         enable_collection_management: perm(perms, PermissionKind::EnableCollectionManagement),
         enable_subtitle_management: perm(perms, PermissionKind::EnableSubtitleManagement),
         enable_lyric_management: perm(perms, PermissionKind::EnableLyricManagement),
-        access_schedules: crate::access_schedule_repository::list(pool, id, user_uuid).await?,
+        access_schedules: schedules,
         blocked_tags,
         allowed_tags,
         enabled_channels,
@@ -2379,7 +2522,64 @@ async fn build_user_policy(
         blocked_channels: Some(blocked_channels),
         blocked_media_folders: Some(blocked_media_folders),
         block_unrated_items,
-    })
+    }
+}
+
+/// A real-valued column of a neutral row, whether stored as real or integer.
+#[allow(clippy::cast_precision_loss)]
+fn real_column(row: &ferrofin_db::executor::DbRow, name: &str) -> f64 {
+    match row.get(name) {
+        Some(DbValue::Real(v)) => *v,
+        Some(DbValue::Integer(v)) => *v as f64,
+        _ => 0.0,
+    }
+}
+
+/// Whether a stored `DynamicDayOfWeek` covers `weekday` (C# `Contains`).
+fn day_matches(day: i32, weekday: chrono::Weekday) -> bool {
+    use chrono::Weekday;
+    match day {
+        7 => true,
+        8 => !matches!(weekday, Weekday::Sat | Weekday::Sun),
+        9 => matches!(weekday, Weekday::Sat | Weekday::Sun),
+        d @ 0..=6 => {
+            let target = [
+                Weekday::Sun,
+                Weekday::Mon,
+                Weekday::Tue,
+                Weekday::Wed,
+                Weekday::Thu,
+                Weekday::Fri,
+                Weekday::Sat,
+            ][usize::try_from(d).unwrap_or(0)];
+            weekday == target
+        }
+        _ => false,
+    }
+}
+
+/// Binds an optional text value, typed for PostgreSQL when `None`.
+fn bind_opt_text(sql: &mut Sql, value: Option<String>) {
+    match value {
+        Some(v) => {
+            sql.bind(DbValue::Text(v));
+        }
+        None => {
+            sql.bind_typed(DbValue::Null, "text");
+        }
+    }
+}
+
+/// Binds an optional integer value, typed for PostgreSQL when `None`.
+fn bind_opt_i64(sql: &mut Sql, value: Option<i64>) {
+    match value {
+        Some(v) => {
+            sql.bind(DbValue::Integer(v));
+        }
+        None => {
+            sql.bind_typed(DbValue::Null, "bigint");
+        }
+    }
 }
 
 /// Narrows a stored `i64` column to the DTO's `i32`, clamping on overflow.
@@ -2390,6 +2590,106 @@ fn cast_i32(value: i64) -> i32 {
 /// Preserves the stored C# enum value, including unnamed integer values.
 fn subtitle_mode_from_i32(value: i32) -> SubtitlePlaybackMode {
     SubtitlePlaybackMode::from_json_value(value)
+}
+
+/// The full-column `Users` UPDATE of a user save, binds included.
+fn user_update_sql(user: &UserEntity, saved: &UserEntity, bump: i64) -> Sql {
+    let mut update = Sql::new(
+        r#"UPDATE "Users" SET
+            "AudioLanguagePreference" = ?2, "AuthenticationProviderId" = ?3,
+            "CastReceiverId" = ?4, "DisplayCollectionsView" = ?5,
+            "DisplayMissingEpisodes" = ?6, "EnableAutoLogin" = ?7,
+            "EnableLocalPassword" = ?8, "EnableNextEpisodeAutoPlay" = ?9,
+            "EnableUserPreferenceAccess" = ?10, "HidePlayedInLatest" = ?11,
+            "InternalId" = ?12, "InvalidLoginAttemptCount" = ?13,
+            "LastActivityDate" = CASE
+                WHEN ?14 IS NULL OR "LastActivityDate" > ?14 THEN "LastActivityDate"
+                ELSE ?14 END,
+            "LastLoginDate" = ?15,
+            "LoginAttemptsBeforeLockout" = ?16, "MaxActiveSessions" = ?17,
+            "MaxParentalRatingScore" = ?18, "MaxParentalRatingSubScore" = ?19,
+            "MustUpdatePassword" = ?20,
+            "Password" = ?21, "PasswordResetProviderId" = ?22,
+            "PlayDefaultAudioTrack" = ?23, "RememberAudioSelections" = ?24,
+            "RememberSubtitleSelections" = ?25, "RemoteClientBitrateLimit" = ?26,
+            "SubtitleLanguagePreference" = ?27, "SubtitleMode" = ?28,
+            "SyncPlayAccess" = ?29, "Username" = ?30, "NormalizedUsername" = ?31,
+            "RowVersion" = "RowVersion" + ?32
+           WHERE "Id" = ?1"#,
+    );
+    update.bind(DbValue::Text(user.id.clone()));
+    bind_opt_text(&mut update, user.audio_language_preference.clone());
+    update.bind(DbValue::Text(user.authentication_provider_id.clone()));
+    bind_opt_text(&mut update, user.cast_receiver_id.clone());
+    update.bind(DbValue::Integer(i64::from(user.display_collections_view)));
+    update.bind(DbValue::Integer(i64::from(user.display_missing_episodes)));
+    update.bind(DbValue::Integer(i64::from(user.enable_auto_login)));
+    update.bind(DbValue::Integer(i64::from(user.enable_local_password)));
+    update.bind(DbValue::Integer(i64::from(
+        user.enable_next_episode_auto_play,
+    )));
+    update.bind(DbValue::Integer(i64::from(
+        user.enable_user_preference_access,
+    )));
+    update.bind(DbValue::Integer(i64::from(user.hide_played_in_latest)));
+    update.bind(DbValue::Integer(user.internal_id));
+    update.bind(DbValue::Integer(user.invalid_login_attempt_count));
+    bind_opt_text(&mut update, opt_datetime_to_db(user.last_activity_date));
+    bind_opt_text(&mut update, opt_datetime_to_db(user.last_login_date));
+    bind_opt_i64(&mut update, user.login_attempts_before_lockout);
+    update.bind(DbValue::Integer(user.max_active_sessions));
+    bind_opt_i64(&mut update, user.max_parental_rating_score);
+    bind_opt_i64(&mut update, user.max_parental_rating_sub_score);
+    update.bind(DbValue::Integer(i64::from(user.must_update_password)));
+    bind_opt_text(&mut update, user.password.clone());
+    update.bind(DbValue::Text(user.password_reset_provider_id.clone()));
+    update.bind(DbValue::Integer(i64::from(user.play_default_audio_track)));
+    update.bind(DbValue::Integer(i64::from(user.remember_audio_selections)));
+    update.bind(DbValue::Integer(i64::from(
+        user.remember_subtitle_selections,
+    )));
+    bind_opt_i64(&mut update, user.remote_client_bitrate_limit);
+    bind_opt_text(&mut update, user.subtitle_language_preference.clone());
+    update.bind(DbValue::Integer(i64::from(user.subtitle_mode)));
+    update.bind(DbValue::Integer(i64::from(user.sync_play_access)));
+    update.bind(DbValue::Text(saved.username.clone()));
+    update.bind(DbValue::Text(saved.normalized_username.clone()));
+    update.bind(DbValue::Integer(bump));
+    update
+}
+
+/// The `Users`-column UPDATE of a policy save, binds included.
+fn policy_update_sql(id: &str, policy: &UserPolicy, max_login_attempts: Option<i64>) -> Sql {
+    let mut update = Sql::new(
+        r#"UPDATE "Users" SET
+            "MaxActiveSessions" = ?2, "MaxParentalRatingScore" = ?3,
+            "MaxParentalRatingSubScore" = ?4, "LoginAttemptsBeforeLockout" = ?5,
+            "EnableUserPreferenceAccess" = ?6, "InvalidLoginAttemptCount" = ?7,
+            "RemoteClientBitrateLimit" = ?8, "AuthenticationProviderId" = ?9,
+            "PasswordResetProviderId" = ?10, "SyncPlayAccess" = ?11,
+            "RowVersion" = "RowVersion" + 1
+           WHERE "Id" = ?1"#,
+    );
+    update.bind(DbValue::Text(id.to_owned()));
+    update.bind(DbValue::Integer(i64::from(policy.max_active_sessions)));
+    bind_opt_i64(&mut update, policy.max_parental_rating.map(i64::from));
+    bind_opt_i64(&mut update, policy.max_parental_sub_rating.map(i64::from));
+    bind_opt_i64(&mut update, max_login_attempts);
+    update.bind(DbValue::Integer(i64::from(
+        policy.enable_user_preference_access,
+    )));
+    update.bind(DbValue::Integer(i64::from(
+        policy.invalid_login_attempt_count,
+    )));
+    update.bind(DbValue::Integer(i64::from(
+        policy.remote_client_bitrate_limit,
+    )));
+    update.bind(DbValue::Text(policy.authentication_provider_id.clone()));
+    update.bind(DbValue::Text(policy.password_reset_provider_id.clone()));
+    update.bind(DbValue::Integer(i64::from(
+        policy.sync_play_access.json_value(),
+    )));
+    update
 }
 
 /// Every permission flag a [`UserPolicy`] carries, paired with its
@@ -4017,6 +4317,237 @@ mod tests {
         // But the non-admin can be deleted.
         mgr.delete_user(other_id).await.expect("delete non-admin");
         assert_eq!(mgr.get_users().await.expect("users").len(), 1);
+    }
+
+    /// Backend-independent observations of one user lifecycle.
+    #[derive(Debug, PartialEq)]
+    struct LifecycleObservations {
+        authenticated: Option<String>,
+        wrong_none: bool,
+        by_name_matches: bool,
+        enabled_folders: Vec<Uuid>,
+        blocked_tags: Vec<String>,
+        max_active_sessions: i32,
+        login_attempts_before_lockout: i32,
+        schedules_len: usize,
+        schedule_start: f64,
+        schedule_end: f64,
+        ordered_views: Vec<Uuid>,
+        audio_preference: Option<String>,
+        subtitle_preference: Option<String>,
+        renamed_username: Option<String>,
+        first_username: Option<String>,
+        remaining_users: usize,
+        alice_gone: bool,
+    }
+
+    /// One user's whole lifecycle on `db`, reduced to observations that do
+    /// not depend on the backend (no generated ids, hashes or timestamps).
+    #[allow(clippy::too_many_lines)]
+    async fn exercise_user_lifecycle(db: &Database) -> LifecycleObservations {
+        let mgr = FerrofinUserManager::new(db.clone());
+        let keeper = mgr.create_user("keeper-pg").await.expect("create keeper");
+        let alice = mgr.create_user("alice-pg").await.expect("create alice");
+        let alice_id = Uuid::parse_str(&alice.id).expect("alice uuid");
+        mgr.change_password(alice_id, "secret-pg")
+            .await
+            .expect("set password");
+        let wrong_none = mgr
+            .authenticate_user("alice-pg", "wrong", "127.0.0.1", true)
+            .await
+            .expect("wrong password attempt")
+            .is_none();
+        let authenticated = mgr
+            .authenticate_user("alice-pg", "secret-pg", "127.0.0.1", true)
+            .await
+            .expect("authenticate")
+            .map(|u| u.username);
+        let by_name_matches = mgr
+            .get_user_by_name("ALICE-PG")
+            .await
+            .expect("by name")
+            .is_some_and(|u| u.id == alice.id);
+        let folder = Uuid::from_u128(0xF3);
+        let view = Uuid::from_u128(0xF4);
+        let mut policy = mgr
+            .get_user_dto(&alice, None)
+            .await
+            .expect("dto")
+            .policy
+            .expect("policy");
+        policy.enabled_folders = vec![folder];
+        policy.enable_all_folders = false;
+        policy.blocked_tags = vec!["tag1".to_owned()];
+        policy.max_active_sessions = 7;
+        policy.login_attempts_before_lockout = 5;
+        policy.access_schedules = vec![AccessSchedule {
+            day_of_week: ferrofin_model::users::DynamicDayOfWeek::Everyday,
+            start_hour: 9.5,
+            end_hour: 10.5,
+            ..Default::default()
+        }];
+        mgr.update_policy(alice_id, &policy)
+            .await
+            .expect("policy save");
+        let configuration = UserConfiguration {
+            audio_language_preference: Some("en".to_owned()),
+            subtitle_language_preference: Some("de".to_owned()),
+            ordered_views: vec![view],
+            ..UserConfiguration::default()
+        };
+        mgr.update_configuration(alice_id, &configuration)
+            .await
+            .expect("configuration save");
+        let mut entity = mgr
+            .get_user_by_id(alice_id)
+            .await
+            .expect("reload")
+            .expect("alice present");
+        entity.subtitle_language_preference = Some("fr".to_owned());
+        mgr.update_user(&entity).await.expect("user save");
+        // A successful sign-in after the rename, then delete past the keeper.
+        mgr.rename_user(alice_id, "alice-pg", "alice-renamed")
+            .await
+            .expect("rename");
+        let renamed = mgr
+            .get_user_by_id(alice_id)
+            .await
+            .expect("reload renamed")
+            .expect("renamed present");
+        let dto = mgr.get_user_dto(&renamed, None).await.expect("renamed dto");
+        let read_policy = dto.policy.expect("renamed policy");
+        let read_config = dto.configuration.expect("renamed configuration");
+        let first_username = mgr
+            .get_first_user()
+            .await
+            .expect("first user")
+            .map(|u| u.username);
+        let schedule_start = read_policy
+            .access_schedules
+            .first()
+            .map_or(0.0, |s| s.start_hour);
+        let schedule_end = read_policy
+            .access_schedules
+            .first()
+            .map_or(0.0, |s| s.end_hour);
+        let observations = (
+            authenticated,
+            wrong_none,
+            by_name_matches,
+            read_policy.enabled_folders.clone(),
+            read_policy.blocked_tags.clone(),
+            read_policy.max_active_sessions,
+            read_policy.login_attempts_before_lockout,
+            read_policy.access_schedules.len(),
+            schedule_start,
+            schedule_end,
+            read_config.ordered_views.clone(),
+            read_config.audio_language_preference.clone(),
+            renamed.subtitle_language_preference.clone(),
+            Some(renamed.username.clone()),
+            first_username,
+            2usize,
+            false,
+        );
+        mgr.delete_user(alice_id).await.expect("delete alice");
+        let alice_gone = mgr
+            .get_user_by_id(alice_id)
+            .await
+            .expect("alice after delete")
+            .is_none();
+        let remaining = mgr.get_users().await.expect("remaining users");
+        let keeper_id = Uuid::parse_str(&keeper.id).expect("keeper uuid");
+        assert_eq!(
+            remaining.first().map(|u| u.id.clone()),
+            Some(guid_to_db(keeper_id)),
+            "only the keeper remains"
+        );
+        LifecycleObservations {
+            authenticated: observations.0,
+            wrong_none: observations.1,
+            by_name_matches: observations.2,
+            enabled_folders: observations.3,
+            blocked_tags: observations.4,
+            max_active_sessions: observations.5,
+            login_attempts_before_lockout: observations.6,
+            schedules_len: observations.7,
+            schedule_start: observations.8,
+            schedule_end: observations.9,
+            ordered_views: observations.10,
+            audio_preference: observations.11,
+            subtitle_preference: observations.12,
+            renamed_username: observations.13,
+            first_username: observations.14,
+            remaining_users: remaining.len(),
+            alice_gone,
+        }
+    }
+
+    /// The user lifecycle runs identically on SQLite and PostgreSQL.
+    #[tokio::test]
+    async fn user_lifecycle_runs_on_both_backends() {
+        use ferrofin_db::executor::DbExec as _;
+        use sqlx::Connection as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
+        let sqlite = test_db().await;
+        let expected = exercise_user_lifecycle(&sqlite).await;
+        assert_eq!(expected.authenticated.as_deref(), Some("alice-pg"));
+        assert!(
+            expected.wrong_none && expected.by_name_matches,
+            "wrong refused, by-name found"
+        );
+        assert_eq!(expected.max_active_sessions, 7);
+        assert_eq!(expected.login_attempts_before_lockout, 5);
+        assert_eq!(expected.schedules_len, 1);
+        assert_eq!(expected.remaining_users, 1);
+        assert!(expected.alice_gone, "alice deleted");
+
+        let Ok(url) = std::env::var("FERROFIN_TEST_DATABASE_URL") else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        let schema = format!(
+            "usermgr_{}_{}",
+            std::process::id(),
+            NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut admin = sqlx::PgConnection::connect(&url)
+            .await
+            .expect("admin connection");
+        for statement in [
+            format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"),
+            format!("CREATE SCHEMA \"{schema}\""),
+        ] {
+            admin
+                .execute(&Sql::new(statement))
+                .await
+                .expect("admin statement");
+        }
+        let pg_db = Database::connect_postgres_in_schema(&url, &schema)
+            .await
+            .expect("postgres database");
+        let model_db = Database::connect_in_memory().await.expect("sqlite model");
+        model_db.run_migrations().await.expect("migrate model");
+        let model = ferrofin_db::pg_schema::read_sqlite(model_db.pool())
+            .await
+            .expect("read schema");
+        {
+            let mut connection = pg_db.acquire().await.expect("acquire");
+            for statement in ferrofin_db::pg_schema::translate(&model) {
+                connection
+                    .execute(&Sql::new(statement))
+                    .await
+                    .expect("apply schema");
+            }
+        }
+        let actual = exercise_user_lifecycle(&pg_db).await;
+        drop(pg_db);
+        admin
+            .execute(&Sql::new(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+            .await
+            .ok();
+        assert_eq!(expected, actual, "the user lifecycle agrees");
     }
 
     #[tokio::test]

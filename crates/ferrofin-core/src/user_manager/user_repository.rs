@@ -1,43 +1,53 @@
 //! Persistence operations for accounts: authentication and the profile image.
 
+use ferrofin_db::Database;
 use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::users::ImageInfoEntity;
 use ferrofin_db::enums::PermissionKind;
-use ferrofin_db::store::datetime_to_db;
+use ferrofin_db::executor::DbExec;
+use ferrofin_db::store::{datetime_from_db, datetime_to_db};
 use ferrofin_db::transfer::Value;
-use sqlx::{SqliteExecutor, SqlitePool};
+use ferrofin_traits::error::ServiceError;
+#[cfg(test)]
+use sqlx::SqlitePool;
 
 /// The count of users who are not disabled, from any executor (C#
 /// `GetUsers().Count(i => !i.HasPermission(PermissionKind.IsDisabled))`, the
 /// policy guard's). A user with no `IsDisabled` row counts as enabled, as
 /// `has_permission` reads a missing row as `false`.
-pub(super) async fn enabled_count<'e, E>(executor: E) -> Result<i64, sqlx::Error>
-where
-    E: SqliteExecutor<'e>,
-{
-    sqlx::query_scalar::<_, i64>(
-        r#"SELECT COUNT(*) FROM "Users" u
+pub(super) async fn enabled_count(conn: &mut dyn DbExec) -> Result<i64, ServiceError> {
+    let mut sql = Sql::new(
+        r#"SELECT COUNT(*) AS "Count" FROM "Users" u
            WHERE NOT EXISTS (
                SELECT 1 FROM "Permissions" p
                WHERE p."UserId" = u."Id" AND p."Kind" = ?1 AND p."Value" = 1
            )"#,
-    )
-    .bind(i32::from(PermissionKind::IsDisabled))
-    .fetch_one(executor)
-    .await
+    );
+    sql.bind(Value::Integer(i64::from(i32::from(
+        PermissionKind::IsDisabled,
+    ))));
+    let rows = conn
+        .fetch_all(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    Ok(rows
+        .first()
+        .and_then(|row| row.integer("Count"))
+        .unwrap_or(0))
 }
 
 /// Changes only the selected provider, preserving concurrent preference edits.
 pub(super) async fn set_authentication_provider(
-    pool: &SqlitePool,
+    conn: &mut dyn DbExec,
     user_id: &str,
     provider_id: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(r#"UPDATE "Users" SET "AuthenticationProviderId" = ?2 WHERE "Id" = ?1"#)
-        .bind(user_id)
-        .bind(provider_id)
-        .execute(pool)
-        .await?;
+) -> Result<(), ServiceError> {
+    let mut sql = Sql::new(r#"UPDATE "Users" SET "AuthenticationProviderId" = ?2 WHERE "Id" = ?1"#);
+    sql.bind(Value::Text(user_id.to_owned()));
+    sql.bind(Value::Text(provider_id.to_owned()));
+    conn.execute(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 
@@ -69,38 +79,47 @@ pub(super) async fn set_providers(
 /// one of its `Permissions` and `Preferences` rows. Upstream's user is the
 /// untracked graph `UserQuery` loaded, so `dbContext.Update(user)` marks all of
 /// it `Modified` before the one `SaveChangesAsync`.
-pub(super) async fn lock_out(pool: &SqlitePool, user_id: &str) -> Result<(), sqlx::Error> {
-    let disabled = i32::from(PermissionKind::IsDisabled);
-    let mut tx = pool.begin().await?;
-    sqlx::query(
+pub(super) async fn lock_out(db: &Database, user_id: &str) -> Result<(), ServiceError> {
+    let disabled = i64::from(i32::from(PermissionKind::IsDisabled));
+    let mut tx = db
+        .begin_write()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut update = Sql::new(
         r#"UPDATE "Permissions" SET "RowVersion" = "RowVersion" + 1,
                "Value" = CASE WHEN "Kind" = ?2 THEN 1 ELSE "Value" END
            WHERE "UserId" = ?1"#,
-    )
-    .bind(user_id)
-    .bind(disabled)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
+    );
+    update.bind(Value::Text(user_id.to_owned()));
+    update.bind(Value::Integer(disabled));
+    tx.execute(&update)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut insert = Sql::new(
         r#"INSERT INTO "Permissions" ("Kind", "RowVersion", "UserId", "Value")
            SELECT ?2, 0, ?1, 1
            WHERE NOT EXISTS (
                SELECT 1 FROM "Permissions" WHERE "UserId" = ?1 AND "Kind" = ?2
            )"#,
-    )
-    .bind(user_id)
-    .bind(disabled)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(r#"UPDATE "Preferences" SET "RowVersion" = "RowVersion" + 1 WHERE "UserId" = ?1"#)
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(r#"UPDATE "Users" SET "RowVersion" = "RowVersion" + 1 WHERE "Id" = ?1"#)
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await
+    );
+    insert.bind(Value::Text(user_id.to_owned()));
+    insert.bind(Value::Integer(disabled));
+    tx.execute(&insert)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    for statement in [
+        r#"UPDATE "Preferences" SET "RowVersion" = "RowVersion" + 1 WHERE "UserId" = ?1"#,
+        r#"UPDATE "Users" SET "RowVersion" = "RowVersion" + 1 WHERE "Id" = ?1"#,
+    ] {
+        let mut sql = Sql::new(statement);
+        sql.bind(Value::Text(user_id.to_owned()));
+        tx.execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    }
+    tx.commit()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))
 }
 
 /// Stores a user's password hash (`None` for a password-less user), bumping
@@ -143,66 +162,76 @@ pub(super) async fn refuse_password_writes(pool: &SqlitePool) -> Result<(), sqlx
 }
 
 /// A user's `ImageInfos` row, or `None` when they have no profile image.
-pub(super) async fn profile_image<'e, E>(
-    executor: E,
+pub(super) async fn profile_image(
+    conn: &mut dyn DbExec,
     user_id: &str,
-) -> Result<Option<ImageInfoEntity>, sqlx::Error>
-where
-    E: SqliteExecutor<'e>,
-{
-    sqlx::query_as(r#"SELECT * FROM "ImageInfos" WHERE "UserId" = ?1 LIMIT 1"#)
-        .bind(user_id)
-        .fetch_optional(executor)
+) -> Result<Option<ImageInfoEntity>, ServiceError> {
+    let mut sql = Sql::new(r#"SELECT * FROM "ImageInfos" WHERE "UserId" = ?1 LIMIT 1"#);
+    sql.bind(Value::Text(user_id.to_owned()));
+    let rows = conn
+        .fetch_all(&sql)
         .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    Ok(rows.first().map(|row| ImageInfoEntity {
+        id: row.integer("Id").unwrap_or_default(),
+        last_modified: row
+            .text("LastModified")
+            .and_then(datetime_from_db)
+            .unwrap_or_default(),
+        path: row.text("Path").unwrap_or_default().to_owned(),
+        user_id: row.text("UserId").map(str::to_owned),
+    }))
 }
 
 /// Replaces a user's `ImageInfos` row with one for `path` (one image per user:
 /// `UserId` is unique).
 pub(super) async fn replace_profile_image(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     user_id: &str,
     path: &str,
-) -> Result<(), sqlx::Error> {
-    delete_profile_image(&mut *conn, user_id).await?;
-    sqlx::query(
+) -> Result<(), ServiceError> {
+    delete_profile_image(conn, user_id).await?;
+    let mut insert = Sql::new(
         r#"INSERT INTO "ImageInfos" ("LastModified", "Path", "UserId") VALUES (?1, ?2, ?3)"#,
-    )
-    .bind(datetime_to_db(chrono::Utc::now()))
-    .bind(path)
-    .bind(user_id)
-    .execute(conn)
-    .await?;
+    );
+    insert.bind(Value::Text(datetime_to_db(chrono::Utc::now())));
+    insert.bind(Value::Text(path.to_owned()));
+    insert.bind(Value::Text(user_id.to_owned()));
+    conn.execute(&insert)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 
 /// Deletes a user's `ImageInfos` row, returning the path it held.
-pub(super) async fn delete_profile_image<'e, E>(
-    executor: E,
+pub(super) async fn delete_profile_image(
+    conn: &mut dyn DbExec,
     user_id: &str,
-) -> Result<Option<String>, sqlx::Error>
-where
-    E: SqliteExecutor<'e>,
-{
-    sqlx::query_scalar(r#"DELETE FROM "ImageInfos" WHERE "UserId" = ?1 RETURNING "Path""#)
-        .bind(user_id)
-        .fetch_optional(executor)
+) -> Result<Option<String>, ServiceError> {
+    let mut sql = Sql::new(r#"DELETE FROM "ImageInfos" WHERE "UserId" = ?1 RETURNING "Path""#);
+    sql.bind(Value::Text(user_id.to_owned()));
+    let rows = conn
+        .fetch_all(&sql)
         .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    Ok(rows
+        .first()
+        .and_then(|row| row.text("Path"))
+        .map(str::to_owned))
 }
 
 /// Points a user's `ImageInfos` row at `path`.
-pub(super) async fn set_profile_image_path<'e, E>(
-    executor: E,
+pub(super) async fn set_profile_image_path(
+    conn: &mut dyn DbExec,
     user_id: &str,
     path: &str,
-) -> Result<(), sqlx::Error>
-where
-    E: SqliteExecutor<'e>,
-{
-    sqlx::query(r#"UPDATE "ImageInfos" SET "Path" = ?2 WHERE "UserId" = ?1"#)
-        .bind(user_id)
-        .bind(path)
-        .execute(executor)
-        .await?;
+) -> Result<(), ServiceError> {
+    let mut sql = Sql::new(r#"UPDATE "ImageInfos" SET "Path" = ?2 WHERE "UserId" = ?1"#);
+    sql.bind(Value::Text(user_id.to_owned()));
+    sql.bind(Value::Text(path.to_owned()));
+    conn.execute(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 
