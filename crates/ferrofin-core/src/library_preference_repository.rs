@@ -99,7 +99,7 @@ pub(crate) async fn rewrite_preferences(
         };
         let mut changed = false;
         for &kind in kinds {
-            let values = crate::user_entity_ext::get_preference_in(&mut tx, user, kind).await?;
+            let values = crate::user_entity_ext::get_preference(&mut tx, user, kind).await?;
             if let Some(replacement) = rewrite(user_id, kind, &values) {
                 set_preference_tx(&mut tx, user, kind, &replacement).await?;
                 changed = true;

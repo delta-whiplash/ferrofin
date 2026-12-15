@@ -461,13 +461,15 @@ async fn the_repair_retires_the_bare_row() {
         PreferenceKind::BlockedMediaFolders,
         PreferenceKind::LatestItemExcludes,
     ] {
+        let mut conn = lab.db.acquire().await.expect("acquire");
         assert_eq!(
-            get_preference(lab.db.pool(), &user.id, kind)
+            get_preference(&mut conn, &user.id, kind)
                 .await
                 .expect("preference"),
             [d(other), d(id(LIBRARY_ID))],
             "{kind:?}"
         );
+        drop(conn);
     }
     assert_eq!(
         user_data_items(&lab.db, user_id).await,
@@ -531,13 +533,15 @@ async fn the_repair_merges_a_duplicate_into_the_adopted_library() {
         Some(guid_to_db(id(FOLDER_ID))),
         "the adopted box set stays"
     );
+    let mut conn = lab.db.acquire().await.expect("acquire");
     assert_eq!(
-        get_preference(lab.db.pool(), &user.id, PreferenceKind::EnabledFolders)
+        get_preference(&mut conn, &user.id, PreferenceKind::EnabledFolders)
             .await
             .expect("preference"),
         [library.simple().to_string()],
         "the two ids become one"
     );
+    drop(conn);
     let folder = fetch_item(&lab.db, id(FOLDER_ID)).await;
     assert_eq!(folder.path.as_deref(), Some("%AppDataPath%/collections"));
 }
@@ -640,12 +644,14 @@ async fn a_repair_that_cannot_make_the_library_changes_nothing() {
         fetch_item(&lab.db, box_set).await.parent_id,
         Some(guid_to_db(legacy))
     );
+    let mut conn = lab.db.acquire().await.expect("acquire");
     assert_eq!(
-        get_preference(lab.db.pool(), &user.id, PreferenceKind::EnabledFolders)
+        get_preference(&mut conn, &user.id, PreferenceKind::EnabledFolders)
             .await
             .expect("preference"),
         enabled
     );
+    drop(conn);
     let made = lab.create("Still works").await;
     assert_eq!(made.parent_id, Some(guid_to_db(legacy)));
     assert_eq!(
@@ -699,12 +705,14 @@ async fn a_failed_move_leaves_the_box_sets_where_they_were() {
     lab.assert_under(box_set, id(FOLDER_ID), id(LIBRARY_ID))
         .await;
     assert_eq!(lab.library_names().await, ["Collections"]);
+    let mut conn = lab.db.acquire().await.expect("acquire");
     assert_eq!(
-        get_preference(lab.db.pool(), &user.id, PreferenceKind::EnabledFolders)
+        get_preference(&mut conn, &user.id, PreferenceKind::EnabledFolders)
             .await
             .expect("preference"),
         [id(LIBRARY_ID).hyphenated().to_string()]
     );
+    drop(conn);
 }
 
 /// The database file goes aside before anything moves, and only when there is

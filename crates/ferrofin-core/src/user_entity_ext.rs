@@ -20,7 +20,6 @@ use ferrofin_db::dialect::Sql;
 use ferrofin_db::enums::{PermissionKind, PreferenceKind};
 use ferrofin_db::executor::DbExec;
 use ferrofin_db::transfer::Value;
-use sqlx::SqliteExecutor;
 
 use crate::db_error::db_err;
 use ferrofin_traits::error::ServiceError;
@@ -235,33 +234,7 @@ pub async fn set_permission(
 ///
 /// # Errors
 /// Returns [`ServiceError::Db`] if the query fails.
-pub async fn get_preference<'e, E>(
-    executor: E,
-    user_id: &str,
-    kind: PreferenceKind,
-) -> Result<Vec<String>, ServiceError>
-where
-    E: SqliteExecutor<'e>,
-{
-    let value: Option<String> = sqlx::query_scalar(
-        r#"SELECT "Value" FROM "Preferences" WHERE "UserId" = ?1 AND "Kind" = ?2"#,
-    )
-    .bind(user_id)
-    .bind(i32::from(kind))
-    .fetch_optional(executor)
-    .await
-    .map_err(db_err)?;
-    Ok(match value {
-        Some(v) if !v.is_empty() => v.split(PREFERENCE_DELIMITER).map(str::to_owned).collect(),
-        _ => Vec::new(),
-    })
-}
-
-/// [`get_preference`] on a neutral connection.
-///
-/// # Errors
-/// Returns [`ServiceError::Db`] if the query fails.
-pub async fn get_preference_in(
+pub async fn get_preference(
     conn: &mut dyn DbExec,
     user_id: &str,
     kind: PreferenceKind,

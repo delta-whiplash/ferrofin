@@ -2550,7 +2550,8 @@ mod tests {
         user: &str,
         kind: ferrofin_db::enums::PreferenceKind,
     ) -> Vec<String> {
-        crate::user_entity_ext::get_preference(db.pool(), user, kind)
+        let mut conn = db.acquire().await.expect("acquire");
+        crate::user_entity_ext::get_preference(&mut conn, user, kind)
             .await
             .expect("preference")
     }
