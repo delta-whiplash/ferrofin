@@ -377,11 +377,17 @@ impl FerrofinMediaSegmentManager {
         Ok(stored)
     }
     async fn clear_stored(&self, item: Uuid) -> Result<(), ServiceError> {
-        sqlx::query(r#"DELETE FROM "MediaSegments" WHERE "ItemId" = ?1"#)
-            .bind(guid_to_db(item))
-            .execute(self.db.writer())
+        let mut statement = Sql::new(r#"DELETE FROM "MediaSegments" WHERE "ItemId" = ?1"#);
+        statement.bind(DbValue::Text(guid_to_db(item)));
+        let mut connection = self
+            .db
+            .acquire_writer()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| db_err(e.into()))?;
+        connection
+            .execute(&statement)
+            .await
+            .map_err(|e| db_err(e.into()))?;
         Ok(())
     }
     async fn run_provider(
