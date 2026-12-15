@@ -4611,16 +4611,33 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         else {
             return Ok(Vec::new());
         };
-        let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
-            r#"SELECT b."Id", b."Data", m."Value" FROM "BaseItems" b
-               LEFT JOIN "FerrofinMeta" m ON m."Key" = ?2 || upper(b."Id")
-               WHERE b."Type" = ?1"#,
-        )
-        .bind(type_name)
-        .bind(LIBRARY_SCANNED_KEY_PREFIX)
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
+        let rows: Vec<(String, Option<String>, Option<String>)> = {
+            let mut conn = self
+                .db
+                .acquire()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            let mut query = Sql::new(
+                r#"SELECT b."Id", b."Data", m."Value" AS "ScannedBy" FROM "BaseItems" b
+                   LEFT JOIN "FerrofinMeta" m ON m."Key" = ?2 || upper(b."Id")
+                   WHERE b."Type" = ?1"#,
+            );
+            query
+                .bind(Value::Text(type_name.to_owned()))
+                .bind(Value::Text(LIBRARY_SCANNED_KEY_PREFIX.to_owned()));
+            conn.fetch_all(&query)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?
+                .iter()
+                .map(|row| {
+                    (
+                        row.text("Id").unwrap_or_default().to_owned(),
+                        row.text("Data").map(str::to_owned),
+                        row.text("ScannedBy").map(str::to_owned),
+                    )
+                })
+                .collect()
+        };
         Ok(rows
             .into_iter()
             .filter_map(|(id, data, scanned_by)| {
@@ -4665,20 +4682,32 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
     }
 
     async fn version_links(&self, primary: Uuid) -> Result<Vec<(Uuid, i32)>, ServiceError> {
-        let rows: Vec<(String, i32)> = sqlx::query_as(
+        let mut conn = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut query = Sql::new(
             r#"SELECT "ChildId", "ChildType" FROM "LinkedChildren"
                WHERE "ParentId" = ?1 AND "ChildType" IN (?2, ?3)
                ORDER BY "ChildType", "SortOrder""#,
-        )
-        .bind(guid_to_db(primary))
-        .bind(LOCAL_ALTERNATE_VERSION)
-        .bind(LINKED_ALTERNATE_VERSION)
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
+        );
+        query
+            .bind(Value::Text(guid_to_db(primary)))
+            .bind(Value::Integer(LOCAL_ALTERNATE_VERSION))
+            .bind(Value::Integer(LINKED_ALTERNATE_VERSION));
+        let rows = conn
+            .fetch_all(&query)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(rows
-            .into_iter()
-            .filter_map(|(id, child_type)| Uuid::parse_str(&id).ok().map(|id| (id, child_type)))
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    Uuid::parse_str(row.text("ChildId")?).ok()?,
+                    i32::try_from(row.integer("ChildType")?).ok()?,
+                ))
+            })
             .collect())
     }
 
@@ -5060,23 +5089,36 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
     }
 
     async fn touch_item_updated(&self, item_id: Uuid) -> Result<bool, ServiceError> {
-        let written = sqlx::query(r#"UPDATE "BaseItems" SET "DateLastSaved" = ?2 WHERE "Id" = ?1"#)
-            .bind(guid_to_db(item_id))
-            .bind(datetime_to_db(chrono::Utc::now()))
-            .execute(self.db.writer())
-            .await
-            .map_err(db_err)?
-            .rows_affected()
-            > 0;
+        let written = {
+            let mut conn = self
+                .db
+                .acquire_writer()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            let mut sql =
+                Sql::new(r#"UPDATE "BaseItems" SET "DateLastSaved" = ?2 WHERE "Id" = ?1"#);
+            sql.bind(Value::Text(guid_to_db(item_id)))
+                .bind(Value::Text(datetime_to_db(chrono::Utc::now())));
+            conn.execute(&sql)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?
+                > 0
+        };
         if written && let Some(changed) = self.changed.get() {
             // `ItemUpdated`, as every other repository save announces it.
-            let item =
-                sqlx::query_as::<_, BaseItemEntity>(r#"SELECT * FROM "BaseItems" WHERE "Id" = ?1"#)
-                    .bind(guid_to_db(item_id))
-                    .fetch_optional(self.db.pool())
-                    .await
-                    .map_err(db_err)?;
-            if let Some(item) = item {
+            let mut conn = self
+                .db
+                .acquire()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            let mut sql = Sql::new(r#"SELECT * FROM "BaseItems" WHERE "Id" = ?1"#);
+            sql.bind(Value::Text(guid_to_db(item_id)));
+            let rows = conn
+                .fetch_all(&sql)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            if let Some(row) = rows.first() {
+                let item = BaseItemEntity::from_db_row(row);
                 changed.record_updated(&[item]);
             }
         }
@@ -5255,11 +5297,23 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
                 r#"SELECT "ItemId", "Id" FROM "BaseItemMetadataFields"
                    WHERE "ItemId" IN ({placeholders}) ORDER BY "ItemId", "Id""#
             );
-            let mut query = sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(sql.as_str()));
+            let mut query = Sql::new(sql);
             for id in chunk {
-                query = query.bind(guid_to_db(*id));
+                query.bind(Value::Text(guid_to_db(*id)));
             }
-            for (item, field) in query.fetch_all(self.db.pool()).await.map_err(db_err)? {
+            let mut conn = self
+                .db
+                .acquire()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            let found = conn
+                .fetch_all(&query)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            for (item, field) in found
+                .iter()
+                .filter_map(|row| Some((row.text("ItemId")?.to_owned(), row.integer("Id")?)))
+            {
                 let Ok(id) = Uuid::parse_str(&item) else {
                     continue;
                 };

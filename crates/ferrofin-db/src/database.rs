@@ -980,17 +980,25 @@ impl Database {
         ids: &[String],
     ) -> Result<Vec<(String, String, String)>> {
         let mut out = Vec::new();
+        let mut connection = self.acquire().await?;
         for chunk in crate::padded_in_chunks(ids) {
             let placeholders = crate::numbered_placeholders(1..=chunk.len());
-            let sql = format!(
+            let mut query = crate::dialect::Sql::new(format!(
                 r#"SELECT "ItemId", "ProviderId", "ProviderValue" FROM "BaseItemProviders"
                    WHERE "ItemId" IN ({placeholders})"#,
-            );
-            let mut query = sqlx::query_as::<_, (String, String, String)>(sqlx::AssertSqlSafe(sql));
+            ));
             for id in chunk {
-                query = query.bind(id);
+                query.bind(crate::transfer::Value::Text(id.clone()));
             }
-            out.extend(query.fetch_all(self.pool()).await?);
+            for row in connection.fetch_all(&query).await? {
+                if let (Some(item), Some(provider), Some(value)) = (
+                    row.text("ItemId"),
+                    row.text("ProviderId"),
+                    row.text("ProviderValue"),
+                ) {
+                    out.push((item.to_owned(), provider.to_owned(), value.to_owned()));
+                }
+            }
         }
         Ok(out)
     }

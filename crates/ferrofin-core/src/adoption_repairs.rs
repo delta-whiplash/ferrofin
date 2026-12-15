@@ -4342,11 +4342,18 @@ async fn stale_file_items(
             .acquire()
             .await
             .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        // `NOT <bigint>` is not PostgreSQL: the flags compare to 0 there.
+        let flags = match connection.dialect() {
+            ferrofin_db::backend::DbDialect::Sqlite => r#"NOT "IsFolder" AND NOT "IsVirtualItem""#,
+            ferrofin_db::backend::DbDialect::Postgres => {
+                r#""IsFolder" = 0 AND "IsVirtualItem" = 0"#
+            }
+        };
         let stored = connection
-            .fetch_all(&Sql::new(
+            .fetch_all(&Sql::new(format!(
                 r#"SELECT "Id", "Path" FROM "BaseItems"
-                   WHERE "Path" IS NOT NULL AND "Path" <> '' AND NOT "IsFolder" AND NOT "IsVirtualItem""#,
-            ))
+                   WHERE "Path" IS NOT NULL AND "Path" <> '' AND {flags}"#
+            )))
             .await
             .map_err(|e| ServiceError::Backend(e.to_string()))?;
         for row in &stored {
@@ -13848,6 +13855,170 @@ mod postgres_repairs_tests {
             (
                 media_type,
                 i64::try_from(result.stamped + result.expanded).unwrap_or_default(),
+            )
+        })
+        .await;
+    }
+    #[tokio::test]
+    async fn sweep_missing_items_on_both_backends() {
+        both(|db| async move {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let location = dir.path().join("media/movies");
+            std::fs::create_dir_all(&location).expect("location");
+            std::fs::write(location.join("Here.mkv"), b"").expect("file");
+            let views = dir.path().join("root/default");
+            let definition = views.join("Movies");
+            std::fs::create_dir_all(&definition).expect("definition");
+            std::fs::write(
+                definition.join("Movies.mblink"),
+                location.to_string_lossy().as_bytes(),
+            )
+            .expect("shortcut");
+            db.record_adoption("10.11.11").await.expect("record");
+            // The placeholder row Jellyfin's seed inserts (0001), which the
+            // translated PostgreSQL schema starts without: detached user
+            // data is kept under it.
+            let placeholder = Uuid::parse_str(PLACEHOLDER_ID).expect("placeholder");
+            if count_of(
+                &db,
+                r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#,
+                placeholder,
+            )
+            .await
+                == 0
+            {
+                seed_item_on(&db, placeholder, BaseItemKind::Folder, Seed::default()).await;
+            }
+            let user = Uuid::from_u128(0x2c01);
+            seed_user_on(&db, user, "u").await;
+            let (gone, here) = (Uuid::from_u128(0x2c02), Uuid::from_u128(0x2c03));
+            for (id, file) in [(gone, "Gone.mkv"), (here, "Here.mkv")] {
+                seed_item_on(
+                    &db,
+                    id,
+                    BaseItemKind::Movie,
+                    Seed {
+                        path: Some(location.join(file).to_string_lossy().into_owned()),
+                        ..Seed::default()
+                    },
+                )
+                .await;
+                let mut conn = db.acquire().await.expect("acquire");
+                let mut sql = Sql::new(
+                    r#"INSERT INTO "UserData"
+                       ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
+                        "PlaybackPositionTicks", "Played")
+                       VALUES (?, ?, ?, 0, 1, 0, 1)"#,
+                );
+                sql.bind(DbValue::Text(guid_to_db(id)))
+                    .bind(DbValue::Text(guid_to_db(user)))
+                    .bind(DbValue::Text(id.to_string()));
+                conn.execute(&sql).await.expect("seed user data");
+            }
+            let library = crate::test_support::library_manager_over(db.clone());
+            let folders = crate::FerrofinVirtualFolderManager::new(views.clone());
+            let swept = sweep_missing_items(
+                &db,
+                library.as_ref(),
+                &folders,
+                &VirtualPathExpander::identity(),
+                &dir.path().join("metadata").to_string_lossy(),
+                &views.to_string_lossy(),
+            )
+            .await
+            .expect("sweep");
+            let gone_left = count_of(
+                &db,
+                r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#,
+                gone,
+            )
+            .await;
+            let here_left = count_of(
+                &db,
+                r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#,
+                here,
+            )
+            .await;
+            (
+                format!("{gone_left}:{here_left}"),
+                i64::try_from(swept.stale).unwrap_or_default(),
+            )
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn save_playlist_xml_once_on_both_backends() {
+        both(|db| async move {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path();
+            let paths = std::sync::Arc::new(crate::app_paths::FerrofinServerApplicationPaths::new(
+                root,
+                root.join("log"),
+                root.join("config"),
+                root.join("cache"),
+                root.join("web"),
+            ));
+            let playlist = Uuid::from_u128(0x2d01);
+            let movie = Uuid::from_u128(0x2d02);
+            let folder = std::path::PathBuf::from(paths.data_path()).join("playlists/Made");
+            std::fs::create_dir_all(&folder).expect("folder");
+            seed_item_on(
+                &db,
+                playlist,
+                BaseItemKind::Playlist,
+                Seed {
+                    name: Some("Made".into()),
+                    path: Some(folder.to_string_lossy().into_owned()),
+                    data: Some("{}".into()),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            seed_item_on(&db, movie, BaseItemKind::Movie, Seed::default()).await;
+            seed_link_on(&db, playlist, movie, 0, 0).await;
+            let manager = crate::FerrofinPlaylistManager::new(
+                db.clone(),
+                crate::test_support::library_manager_over(db.clone()),
+                crate::test_support::item_repository_over(db.clone()),
+                std::sync::Arc::clone(&paths)
+                    as std::sync::Arc<dyn ferrofin_traits::system::ServerApplicationPaths>,
+            );
+            let persistence: std::sync::Arc<
+                dyn ferrofin_traits::persistence::ItemPersistenceService,
+            > = std::sync::Arc::new(
+                crate::item_persistence_service::FerrofinItemPersistenceService::new(db.clone()),
+            );
+            let config = crate::configuration_manager::FerrofinServerConfigurationManager::load(
+                std::sync::Arc::clone(&paths),
+            )
+            .await
+            .expect("config");
+            let saver = ferrofin_providers::container_xml::ContainerXmlSaver::new(
+                crate::test_support::item_repository_over(db.clone()),
+                std::sync::Arc::clone(&persistence),
+                std::sync::Arc::new(crate::people_repository::FerrofinPeopleRepository::new(
+                    db.clone(),
+                )),
+                std::sync::Arc::new(
+                    crate::linked_children_service::FerrofinLinkedChildrenService::new(db.clone()),
+                ),
+                std::sync::Arc::new(crate::FerrofinVirtualFolderManager::new(
+                    paths.default_user_views_path(),
+                )),
+                std::sync::Arc::new(config),
+            );
+            let result = save_playlist_xml_once(&db, &manager, &saver, persistence.as_ref())
+                .await
+                .expect("save xml");
+            let written = folder.join("playlist.xml").exists();
+            (
+                if written {
+                    "written".into()
+                } else {
+                    "missing".into()
+                },
+                i64::try_from(result.written).unwrap_or_default(),
             )
         })
         .await;
