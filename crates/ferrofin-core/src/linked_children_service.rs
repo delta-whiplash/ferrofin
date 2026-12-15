@@ -218,56 +218,65 @@ impl LinkedChildrenService for FerrofinLinkedChildrenService {
         to_child_id: Uuid,
     ) -> Result<Vec<Uuid>, ServiceError> {
         let _edits = self.entry_edits.lock().await;
-        // Reads before it writes: lock first (see `Database::writer`).
+        // Reads before it writes: lock first (see `Database::begin_write`).
         let mut tx = self
             .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
+            .begin_write()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
 
-        let affected: Vec<String> = sqlx::query_scalar(
+        let mut select = Sql::new(
             r#"SELECT DISTINCT "ParentId" FROM "LinkedChildren"
                WHERE "ChildId" = ?1 AND "ChildType" = ?2"#,
-        )
-        .bind(guid_to_db(from_child_id))
-        .bind(i64::from(MANUAL_CHILD_TYPE))
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        );
+        select.bind(DbValue::Text(guid_to_db(from_child_id)));
+        select.bind(DbValue::Integer(i64::from(MANUAL_CHILD_TYPE)));
+        let affected_rows = tx
+            .fetch_all(&select)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let affected: Vec<String> = affected_rows
+            .iter()
+            .filter_map(|row| row.text("ParentId"))
+            .map(str::to_owned)
+            .collect();
 
         if affected.is_empty() {
-            tx.commit().await.map_err(db_err)?;
+            tx.commit()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
             return Ok(Vec::new());
         }
 
         // Delete edges whose parent already links the target (would collide on the
         // (ParentId, ChildId) primary key), then retarget the rest.
-        sqlx::query(
+        let mut delete = Sql::new(
             r#"DELETE FROM "LinkedChildren"
                WHERE "ChildId" = ?1 AND "ChildType" = ?2
                  AND "ParentId" IN (SELECT "ParentId" FROM "LinkedChildren"
                      WHERE "ChildId" = ?3 AND "ChildType" = ?2)"#,
-        )
-        .bind(guid_to_db(from_child_id))
-        .bind(i64::from(MANUAL_CHILD_TYPE))
-        .bind(guid_to_db(to_child_id))
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        );
+        delete.bind(DbValue::Text(guid_to_db(from_child_id)));
+        delete.bind(DbValue::Integer(i64::from(MANUAL_CHILD_TYPE)));
+        delete.bind(DbValue::Text(guid_to_db(to_child_id)));
+        tx.execute(&delete)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
 
-        sqlx::query(
+        let mut update = Sql::new(
             r#"UPDATE "LinkedChildren" SET "ChildId" = ?1
                WHERE "ChildId" = ?2 AND "ChildType" = ?3"#,
-        )
-        .bind(guid_to_db(to_child_id))
-        .bind(guid_to_db(from_child_id))
-        .bind(i64::from(MANUAL_CHILD_TYPE))
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        );
+        update.bind(DbValue::Text(guid_to_db(to_child_id)));
+        update.bind(DbValue::Text(guid_to_db(from_child_id)));
+        update.bind(DbValue::Integer(i64::from(MANUAL_CHILD_TYPE)));
+        tx.execute(&update)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
 
-        tx.commit().await.map_err(db_err)?;
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         // No `Data` sync: 12.0 keeps membership out of `Data` (`[JsonIgnore]`).
         Ok(affected
             .iter()
