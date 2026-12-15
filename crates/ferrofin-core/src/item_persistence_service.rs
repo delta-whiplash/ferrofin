@@ -3875,11 +3875,20 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         };
         // Read on the pool first: the steady state (already recorded) must not
         // touch the single writer connection.
-        let current: Option<Option<String>> = sqlx::query_scalar(READ)
-            .bind(&id)
-            .fetch_optional(self.db.pool())
-            .await
-            .map_err(db_err)?;
+        let current: Option<Option<String>> = {
+            let mut conn = self
+                .db
+                .acquire()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            let mut query = Sql::new(READ);
+            query.bind(Value::Text(id.clone()));
+            let rows = conn
+                .fetch_all(&query)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            rows.first().map(|row| row.text("Data").map(str::to_owned))
+        };
         if merged(current).is_none() {
             return Ok(());
         }
@@ -3888,25 +3897,29 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         // and one-shot repairs").
         let mut tx = self
             .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
+            .begin_write()
             .await
-            .map_err(db_err)?;
-        let current: Option<Option<String>> = sqlx::query_scalar(READ)
-            .bind(&id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let current: Option<Option<String>> = {
+            let mut query = Sql::new(READ);
+            query.bind(Value::Text(id.clone()));
+            let rows = tx
+                .fetch_all(&query)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            rows.first().map(|row| row.text("Data").map(str::to_owned))
+        };
         let Some(data) = merged(current) else {
             return Ok(());
         };
-        sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
-            .bind(&id)
-            .bind(data)
-            .execute(&mut *tx)
+        let mut update = Sql::new(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#);
+        update.bind(Value::Text(id.clone())).bind(Value::Text(data));
+        tx.execute(&update)
             .await
-            .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         note_written(&self.db, std::slice::from_ref(&id), false);
         Ok(())
     }
@@ -4101,22 +4114,34 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
     }
 
     async fn item_exists(&self, id: Uuid) -> Result<bool, ServiceError> {
-        let exists: Option<i64> =
-            sqlx::query_scalar(r#"SELECT 1 FROM "BaseItems" WHERE "Id" = ?1"#)
-                .bind(guid_to_db(id))
-                .fetch_optional(self.db.pool())
-                .await
-                .map_err(db_err)?;
-        Ok(exists.is_some())
+        let mut conn = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut query = Sql::new(r#"SELECT 1 AS "One" FROM "BaseItems" WHERE "Id" = ?1"#);
+        query.bind(Value::Text(guid_to_db(id)));
+        let rows = conn
+            .fetch_all(&query)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        Ok(!rows.is_empty())
     }
 
     async fn item_path(&self, id: Uuid) -> Result<Option<Option<String>>, ServiceError> {
+        let mut conn = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut query = Sql::new(r#"SELECT "Path" FROM "BaseItems" WHERE "Id" = ?1"#);
+        query.bind(Value::Text(guid_to_db(id)));
+        let rows = conn
+            .fetch_all(&query)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         let stored: Option<Option<String>> =
-            sqlx::query_scalar(r#"SELECT "Path" FROM "BaseItems" WHERE "Id" = ?1"#)
-                .bind(guid_to_db(id))
-                .fetch_optional(self.db.pool())
-                .await
-                .map_err(db_err)?;
+            rows.first().map(|row| row.text("Path").map(str::to_owned));
         // Read expanded, as `set_item_path` stores it reversed (gl-1581).
         Ok(stored.map(|path| self.virtual_paths.expand_opt(path.as_deref())))
     }
@@ -4130,35 +4155,43 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         let id = guid_to_db(item_id);
         // One transaction so the clear+rewrite is atomic on a single connection —
         // otherwise the DELETE and INSERTs land on different pool connections and
-        // can interleave with a concurrent rebuild, and `INSERT OR IGNORE` makes
-        // a duplicate ancestor (or a lost race) a no-op instead of a UNIQUE 500.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        sqlx::query(r#"DELETE FROM "AncestorIds" WHERE "ItemId" = ?1"#)
-            .bind(&id)
-            .execute(&mut *tx)
+        // can interleave with a concurrent rebuild, and ignoring a duplicate
+        // ancestor (or a lost race) is a no-op instead of a UNIQUE 500.
+        let mut tx = self
+            .db
+            .begin()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut delete = Sql::new(r#"DELETE FROM "AncestorIds" WHERE "ItemId" = ?1"#);
+        delete.bind(Value::Text(id.clone()));
+        tx.execute(&delete)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         // The whole closure in one statement (gl-1084): the scan writes every
         // item's ancestors, one awaited statement per ancestor otherwise.
         for chunk in ancestor_ids.chunks(ferrofin_db::BATCH_BIND_CHUNK) {
-            let mut sql = String::from(
-                r#"INSERT OR IGNORE INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES "#,
-            );
+            let mut values = String::new();
             // `?1` is the item, each ancestor the next number.
             for bind in 2..chunk.len() + 2 {
                 if bind > 2 {
-                    sql.push_str(", ");
+                    values.push_str(", ");
                 }
                 // Writing to a String cannot fail.
-                let _ = write!(sql, "(?1, ?{bind})");
+                let _ = write!(values, "(?1, ?{bind})");
             }
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(&id);
+            let text = format!(r#"INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES {values}"#);
+            let mut query = Sql::new(insert_or_ignore(&text, tx.dialect()));
+            query.bind(Value::Text(id.clone()));
             for ancestor in chunk {
-                query = query.bind(guid_to_db(*ancestor));
+                query.bind(Value::Text(guid_to_db(*ancestor)));
             }
-            query.execute(&mut *tx).await.map_err(db_err)?;
+            tx.execute(&query)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
         }
-        tx.commit().await.map_err(db_err)
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))
     }
 
     async fn set_parent_ancestors(&self, item_ids: &[Uuid]) -> Result<(), ServiceError> {

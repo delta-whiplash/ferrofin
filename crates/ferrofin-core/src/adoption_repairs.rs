@@ -12558,6 +12558,7 @@ mod postgres_repairs_tests {
         data: Option<String>,
         owner: Option<Uuid>,
         parent: Option<Uuid>,
+        top_parent: Option<Uuid>,
         series_id: Option<Uuid>,
         season_id: Option<Uuid>,
         series_name: Option<String>,
@@ -12586,13 +12587,13 @@ mod postgres_repairs_tests {
         let mut conn = db.acquire().await.expect("acquire");
         let mut sql = Sql::new(
             r#"INSERT INTO "BaseItems"
-               ("Id", "Type", "Name", "Path", "Data", "OwnerId", "ParentId",
+               ("Id", "Type", "Name", "Path", "Data", "OwnerId", "ParentId", "TopParentId",
                 "SeriesId", "SeasonId", "SeriesName", "SeasonName",
                 "PrimaryVersionId", "PresentationUniqueKey", "ExtraType",
                 "IndexNumber", "IsFolder", "IsInMixedFolder", "IsLocked",
                 "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem",
                 "DateCreated", "DateLastRefreshed")
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, ?, ?)"#,
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, ?, ?)"#,
         );
         sql.bind(DbValue::Text(guid_to_db(id)));
         sql.bind(DbValue::Text(
@@ -12603,6 +12604,7 @@ mod postgres_repairs_tests {
         bind_opt(&mut sql, seed.data);
         bind_opt(&mut sql, seed.owner.map(guid_to_db));
         bind_opt(&mut sql, seed.parent.map(guid_to_db));
+        bind_opt(&mut sql, seed.top_parent.map(guid_to_db));
         bind_opt(&mut sql, seed.series_id.map(guid_to_db));
         bind_opt(&mut sql, seed.season_id.map(guid_to_db));
         bind_opt(&mut sql, seed.series_name);
@@ -14019,6 +14021,99 @@ mod postgres_repairs_tests {
                     "missing".into()
                 },
                 i64::try_from(result.written).unwrap_or_default(),
+            )
+        })
+        .await;
+    }
+    #[tokio::test]
+    async fn rebase_program_data_paths_on_both_backends() {
+        both(|db| async move {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let pd = dir.path().join("pd");
+            let old = dir.path().join("old");
+            let dirs = ProgramDataDirs {
+                root: pd.join("root").to_string_lossy().into_owned(),
+                metadata: pd.join("metadata").to_string_lossy().into_owned(),
+                data: pd.join("data").to_string_lossy().into_owned(),
+                config: format!("{}/", pd.join("config").to_string_lossy()),
+            };
+            let derivation = IdDerivation::from_meta(None, Some(pd.to_string_lossy().into_owned()));
+            for new_dir in [
+                pd.join("root"),
+                pd.join("root/default"),
+                pd.join("root/default/Movies"),
+            ] {
+                std::fs::create_dir_all(&new_dir).expect("dir");
+            }
+            let aggregate = crate::item_type_lookup::aggregate_folder_id(&derivation, &dirs.root)
+                .expect("aggregate");
+            let user_root = crate::item_type_lookup::user_root_folder_id(
+                &derivation,
+                &pd.join("root/default").to_string_lossy(),
+            )
+            .expect("user root");
+            seed_item_on(
+                &db,
+                aggregate,
+                BaseItemKind::AggregateFolder,
+                Seed {
+                    path: Some(old.join("root").to_string_lossy().into_owned()),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            seed_item_on(
+                &db,
+                user_root,
+                BaseItemKind::UserRootFolder,
+                Seed {
+                    path: Some(old.join("root/default").to_string_lossy().into_owned()),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            let library = crate::item_type_lookup::derive_item_id_with(
+                &derivation,
+                BaseItemKind::CollectionFolder,
+                &pd.join("root/default/Movies").to_string_lossy(),
+            )
+            .expect("library");
+            seed_item_on(
+                &db,
+                library,
+                BaseItemKind::CollectionFolder,
+                Seed {
+                    path: Some(
+                        old.join("root/default/Movies")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            let rebased = rebase_program_data_paths(&db, &derivation, &dirs)
+                .await
+                .expect("rebase");
+            let path = text_of(
+                &db,
+                r#"SELECT "Path" FROM "BaseItems" WHERE "Id" = ?1"#,
+                library,
+            )
+            .await
+            .unwrap_or_default();
+            let expected = pd
+                .join("root/default/Movies")
+                .to_string_lossy()
+                .into_owned();
+            (
+                if path == expected {
+                    "rebased".into()
+                } else {
+                    path
+                },
+                i64::try_from(rebased.map(|rebased| rebased.rows).unwrap_or_default())
+                    .unwrap_or_default(),
             )
         })
         .await;
