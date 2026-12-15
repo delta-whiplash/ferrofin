@@ -1883,11 +1883,17 @@ impl TrickplayManager for FerrofinTrickplayManager {
     }
 
     async fn delete_trickplay_data(&self, item_id: Uuid) -> Result<(), ServiceError> {
-        sqlx::query(r#"DELETE FROM "TrickplayInfos" WHERE "ItemId" = ?1"#)
-            .bind(guid_to_db(item_id))
-            .execute(self.db.writer())
+        let mut sql = Sql::new(r#"DELETE FROM "TrickplayInfos" WHERE "ItemId" = ?1"#);
+        sql.bind(DbValue::Text(guid_to_db(item_id)));
+        let mut connection = self
+            .db
+            .acquire_writer()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(())
     }
 
