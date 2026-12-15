@@ -18,7 +18,6 @@ use uuid::Uuid;
 
 use ferrofin_traits::error::ServiceError;
 
-use crate::db_error::db_err;
 use crate::translate_query::ALTERNATE_VERSION_HIDDEN;
 use crate::user_entity_ext::{cached_guid_preference, cached_permission};
 
@@ -125,22 +124,23 @@ impl SimilarItemsRepository {
             return Ok(Vec::new());
         }
         let seeds = ferrofin_db::padded_in_list(seed_ids);
-        let sql = weighted_scores_sql(seeds.len(), candidate_types.len());
-        let mut query = sqlx::query_as::<_, (String, String, i64)>(sqlx::AssertSqlSafe(sql));
+        let mut connection = self.db.acquire().await.map_err(exec_err)?;
+        let sql = weighted_scores_sql(connection.dialect(), seeds.len(), candidate_types.len());
+        let mut query = Sql::new(sql);
         for seed in seeds {
-            query = query.bind(guid_to_db(*seed));
+            query.bind(Value::Text(guid_to_db(*seed)));
         }
         for type_name in candidate_types {
-            query = query.bind((*type_name).to_owned());
+            query.bind(Value::Text((*type_name).to_owned()));
         }
-        let rows = query.fetch_all(self.db.pool()).await.map_err(db_err)?;
+        let rows = connection.fetch_all(&query).await.map_err(exec_err)?;
         Ok(rows
-            .into_iter()
-            .filter_map(|(seed, candidate, score)| {
+            .iter()
+            .filter_map(|row| {
                 Some((
-                    Uuid::parse_str(&seed).ok()?,
-                    Uuid::parse_str(&candidate).ok()?,
-                    score,
+                    Uuid::parse_str(row.text("seed")?).ok()?,
+                    Uuid::parse_str(row.text("cand")?).ok()?,
+                    row.integer("score")?,
                 ))
             })
             .collect())
@@ -489,9 +489,27 @@ fn weighted_similar_sql(dialect: DbDialect, type_count: usize, exclude_count: us
 /// The statement of [`SimilarItemsRepository::weighted_scores`] for
 /// `seed_count` seeds and `type_count` candidate types. Binds: the seeds
 /// (`?1`…, both arms read them), then the types.
-fn weighted_scores_sql(seed_count: usize, type_count: usize) -> String {
+fn weighted_scores_sql(dialect: DbDialect, seed_count: usize, type_count: usize) -> String {
     let seeds = ferrofin_db::numbered_placeholders(1..=seed_count);
     let types = ferrofin_db::numbered_placeholders(seed_count + 1..=seed_count + type_count);
+    // PostgreSQL has no `CROSS JOIN ... ON`: the join conditions move to
+    // the `WHERE`, and SQLite's null-safe `IS` between the two library ids
+    // is `IS NOT DISTINCT FROM` there.
+    let (genre_join, genre_join_where, top_parent_same) = match dialect {
+        DbDialect::Sqlite => (
+            r#"CROSS JOIN "ItemValues" iv0 ON iv0."ItemValueId" = ivm0."ItemValueId"
+                    CROSS JOIN "ItemValuesMap" ivm2 ON ivm2."ItemValueId" = ivm0."ItemValueId""#,
+            "",
+            r#"p."TopParentId" IS v."TopParentId""#,
+        ),
+        DbDialect::Postgres => (
+            r#"CROSS JOIN "ItemValues" iv0
+                    CROSS JOIN "ItemValuesMap" ivm2"#,
+            r#" AND iv0."ItemValueId" = ivm0."ItemValueId"
+                    AND ivm2."ItemValueId" = ivm0."ItemValueId""#,
+            r#"p."TopParentId" IS NOT DISTINCT FROM v."TopParentId""#,
+        ),
+    };
     // `CROSS JOIN`: each seed's own values drive the genre arm. From 8
     // (padded) seeds on, the planner otherwise starts from every genre, tag
     // and studio row and probes the map for each seed. The type set filters
@@ -509,9 +527,8 @@ fn weighted_scores_sql(seed_count: usize, type_count: usize) -> String {
                    SELECT ivm0."ItemId" AS "seed", ivm2."ItemId" AS "cand",
                           {ITEM_VALUE_WEIGHT} AS "w"
                    FROM "ItemValuesMap" ivm0
-                   CROSS JOIN "ItemValues" iv0 ON iv0."ItemValueId" = ivm0."ItemValueId"
-                   CROSS JOIN "ItemValuesMap" ivm2 ON ivm2."ItemValueId" = ivm0."ItemValueId"
-                   WHERE ivm0."ItemId" IN ({seeds}) AND iv0."Type" IN (2, 3, 4)
+                   {genre_join}
+                   WHERE ivm0."ItemId" IN ({seeds}) AND iv0."Type" IN (2, 3, 4){genre_join_where}
                    UNION ALL
                    SELECT pm0."ItemId", pm2."ItemId", {PERSON_WEIGHT}
                    FROM (SELECT DISTINCT "ItemId", "PeopleId" FROM "PeopleBaseItemMap"
@@ -528,7 +545,7 @@ fn weighted_scores_sql(seed_count: usize, type_count: usize) -> String {
                                   WHERE v."PrimaryVersionId" IS NOT NULL
                                     AND EXISTS (SELECT 1 FROM "BaseItems" p
                                                 WHERE p."Id" = v."PrimaryVersionId"
-                                                  AND p."TopParentId" IS v."TopParentId"))"#
+                                                  AND {top_parent_same}))"#
     )
 }
 
@@ -628,7 +645,10 @@ mod tests {
         db.run_migrations().await.expect("migrations");
         // Eight seeds: the padded list a default request (5 + 5 baselines)
         // binds, and the size from which an unpinned join order flips.
-        let explain = format!("EXPLAIN QUERY PLAN {}", super::weighted_scores_sql(8, 3));
+        let explain = format!(
+            "EXPLAIN QUERY PLAN {}",
+            super::weighted_scores_sql(ferrofin_db::backend::DbDialect::Sqlite, 8, 3)
+        );
         let mut query = sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(explain));
         for seed in 0..8 {
             query = query.bind(format!("seed-{seed}"));
@@ -975,6 +995,114 @@ mod tests {
         assert_eq!(
             expected, actual,
             "the weighted scorer answers the same on both"
+        );
+    }
+    /// Seeds the batched scorer's scenario, a hidden version included, then
+    /// runs `weighted_scores` against `db`.
+    #[allow(clippy::too_many_lines)] // one linear scenario over the repository
+    async fn exercise_scores(db: &Database) -> Vec<String> {
+        let seed = Uuid::from_u128(0x71);
+        let both = Uuid::from_u128(0x72);
+        let genre_only = Uuid::from_u128(0x73);
+        let version = Uuid::from_u128(0x74);
+
+        let mut connection = db.acquire_writer().await.expect("writer");
+        for (id, name, top, primary) in [
+            (seed, "Seed", Some("top-1"), None),
+            (both, "Both", None, None),
+            (genre_only, "GenreOnly", None, None),
+            (version, "Version", Some("top-1"), Some(seed)),
+        ] {
+            let mut insert = Sql::new(
+                r#"INSERT INTO "BaseItems"
+                   ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+                    "IsSeries", "IsVirtualItem", "Type", "Name", "TopParentId", "PrimaryVersionId")
+                   VALUES (?, 0, 0, 0, 0, 0, 0, 0, 'Movie', ?, ?, ?)"#,
+            );
+            insert.bind(Value::Text(guid_to_db(id)));
+            insert.bind(Value::Text(name.to_owned()));
+            match top {
+                Some(top) => insert.bind(Value::Text(top.to_owned())),
+                None => insert.bind_typed(Value::Null, "text"),
+            };
+            match primary {
+                Some(primary) => insert.bind(Value::Text(guid_to_db(primary))),
+                None => insert.bind_typed(Value::Null, "text"),
+            };
+            connection.execute(&insert).await.expect("item");
+        }
+        let value = Sql::new(
+            r#"INSERT INTO "ItemValues" ("ItemValueId", "CleanValue", "Type", "Value")
+               VALUES ('iv-scifi', 'scifi', 2, 'SciFi')"#,
+        );
+        connection.execute(&value).await.expect("value");
+        for item in [seed, both, genre_only, version] {
+            let mut map = Sql::new(
+                r#"INSERT INTO "ItemValuesMap" ("ItemValueId", "ItemId") VALUES ('iv-scifi', ?)"#,
+            );
+            map.bind(Value::Text(guid_to_db(item)));
+            connection.execute(&map).await.expect("genre map");
+        }
+        let person = Sql::new(
+            r#"INSERT INTO "Peoples" ("Id", "Name", "PersonType")
+               VALUES ('person-director', 'Dee Director', 'Director')"#,
+        );
+        connection.execute(&person).await.expect("person");
+        for item in [seed, both] {
+            let mut credit = Sql::new(
+                r#"INSERT INTO "PeopleBaseItemMap"
+                   ("ItemId", "PeopleId", "Role", "ListOrder", "SortOrder")
+                   VALUES (?, 'person-director', 'Director', 0, 0)"#,
+            );
+            credit.bind(Value::Text(guid_to_db(item)));
+            connection.execute(&credit).await.expect("credit");
+        }
+        drop(connection);
+
+        let repository = SimilarItemsRepository::new(db.clone());
+        let mut out = Vec::new();
+        let mut scores: Vec<(String, String, i64)> = repository
+            .weighted_scores(&[seed], &["Movie"])
+            .await
+            .expect("scores")
+            .into_iter()
+            .map(|(seed, cand, score)| (seed.to_string(), cand.to_string(), score))
+            .collect();
+        scores.sort();
+        note(&mut out, "scores", scores);
+        note(
+            &mut out,
+            "scores empty seeds",
+            repository
+                .weighted_scores(&[], &["Movie"])
+                .await
+                .expect("empty"),
+        );
+        out
+    }
+
+    #[tokio::test]
+    async fn weighted_scores_round_trip_on_both_backends() {
+        let sqlite = Database::connect_in_memory().await.expect("sqlite");
+        sqlite.run_migrations().await.expect("migrate");
+        let expected = exercise_scores(&sqlite).await;
+        assert!(expected[0].contains(", 60)"), "{expected:?}");
+        assert!(expected[0].contains(", 10)"), "{expected:?}");
+        assert!(
+            !expected[0].contains("00000074"),
+            "the hidden version is never scored: {expected:?}"
+        );
+        assert!(expected[1].ends_with("[]"), "{expected:?}");
+
+        let Some(test) = crate::postgres_backend_tests::PostgresTest::new().await else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        let actual = exercise_scores(&test.db).await;
+        test.cleanup().await;
+        assert_eq!(
+            expected, actual,
+            "the batched scorer answers the same on both"
         );
     }
 }
