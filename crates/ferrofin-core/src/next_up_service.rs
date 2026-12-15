@@ -66,8 +66,11 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::users::UserEntity;
-use ferrofin_db::store::{datetime_to_db, guid_to_db};
+use ferrofin_db::executor::DbRow;
+use ferrofin_db::store::{datetime_from_db, datetime_to_db, guid_to_db};
+use ferrofin_db::transfer::Value as DbValue;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities_media::airs_numbers;
 use ferrofin_util::string_extensions::equals_ordinal_ignore_case;
@@ -163,17 +166,27 @@ impl FerrofinNextUpService {
             return Ok(map);
         }
         let ids = ferrofin_db::padded_in_list(ids);
-        let mut sql = String::from(r#"SELECT * FROM "BaseItems" WHERE "Id" IN ("#);
-        push_key_placeholders(&mut sql, ids.len());
-        sql.push(')');
-        let mut query = sqlx::query_as::<_, BaseItemEntity>(sqlx::AssertSqlSafe(sql));
+        let mut sql = Sql::new(r#"SELECT * FROM "BaseItems" WHERE "Id" IN ("#);
+        let mut text = String::new();
+        push_key_placeholders(&mut text, ids.len());
+        sql.push(text);
+        sql.push(")");
         for id in ids {
-            query = query.bind(guid_to_db(*id));
+            sql.bind(DbValue::Text(guid_to_db(*id)));
         }
-        let rows = query.fetch_all(self.db.pool()).await.map_err(db_err)?;
-        for row in rows {
-            if let Ok(id) = Uuid::parse_str(&row.id) {
-                map.insert(id, row);
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let rows = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        for row in &rows {
+            let entity = strict_base_item_row(row)?;
+            if let Ok(id) = Uuid::parse_str(&entity.id) {
+                map.insert(id, entity);
             }
         }
         Ok(map)
@@ -276,6 +289,34 @@ impl FerrofinNextUpService {
         };
         Ok(Some((top_parents, roots)))
     }
+}
+
+/// One `BaseItems` row from the neutral row model, refusing one whose stored
+/// datetime text does not parse — the strict decode the pool read gave,
+/// which [`BaseItemEntity::from_db_row`]'s absent-on-unparsable read would
+/// otherwise hide (see `item_repository::base_item_row`).
+fn strict_base_item_row(row: &DbRow) -> Result<BaseItemEntity, ServiceError> {
+    for column in [
+        "DateCreated",
+        "DateLastMediaAdded",
+        "DateLastRefreshed",
+        "DateLastSaved",
+        "DateModified",
+        "EndDate",
+        "PremiereDate",
+        "StartDate",
+    ] {
+        if let Some(text) = row.text(column)
+            && datetime_from_db(text).is_none()
+        {
+            return Err(ServiceError::Db(ferrofin_db::DbError::from(
+                sqlx::Error::Decode(
+                    format!("column `{column}` is not a stored datetime: {text:?}").into(),
+                ),
+            )));
+        }
+    }
+    Ok(BaseItemEntity::from_db_row(row))
 }
 
 /// A lightweight `(id, season, episode, premiere date)` projection used to pick
