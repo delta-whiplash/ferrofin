@@ -84,7 +84,7 @@ pub(crate) async fn capture(
         if let Some(keys) = identities.get(&item) {
             let body = format!(
                 r#"INTO "FerrofinUserDataRetentionKeys" ("SnapshotId", "Kind", "Key")
-                SELECT ?1, 'identity', value FROM ({}) AS e(value)"#,
+                SELECT ?1, 'identity', value FROM ({}) "#,
                 json_array_values("?2", dialect, "text")
             );
             let mut identity_sql = Sql::new(insert_or_ignore(&body, dialect));

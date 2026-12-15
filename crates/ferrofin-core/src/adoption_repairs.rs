@@ -263,7 +263,13 @@ pub async fn import_membership_once(
             r#"SELECT "Id", "Type", "Path", "IsFolder", "Data" FROM "BaseItems"
                WHERE "Data" IS NOT NULL AND "Type" IN (?1, ?2, ?3, ?4, ?5)"#,
         );
-        for value in [playlist, boxset, video_types[0], video_types[1], video_types[2]] {
+        for value in [
+            playlist,
+            boxset,
+            video_types[0],
+            video_types[1],
+            video_types[2],
+        ] {
             sql.bind(DbValue::Text(value.to_owned()));
         }
         connection
@@ -554,7 +560,7 @@ async fn restore_playlist_children_once(
         .begin_write()
         .await
         .map_err(|e| ServiceError::Backend(e.to_string()))?;
-    let order = match tx.dialect() {
+    let row_order = match tx.dialect() {
         ferrofin_db::backend::DbDialect::Sqlite => "rowid",
         ferrofin_db::backend::DbDialect::Postgres => r#""Id""#,
     };
@@ -593,7 +599,7 @@ async fn restore_playlist_children_once(
             // Upstream's map takes the first row of each `Path`, as stored.
             let child: Option<String> = {
                 let mut sql = Sql::new(format!(
-                    r#"SELECT "Id" FROM "BaseItems" WHERE "Path" = ?1 ORDER BY {order} LIMIT 1"#
+                    r#"SELECT "Id" FROM "BaseItems" WHERE "Path" = ?1 ORDER BY {row_order} LIMIT 1"#
                 ));
                 sql.bind(DbValue::Text(entry.clone()));
                 tx.fetch_all(&sql)
@@ -615,9 +621,9 @@ async fn restore_playlist_children_once(
                 .bind(DbValue::Text(id.clone()))
                 .bind(DbValue::Integer(order))
                 .bind(DbValue::Text(child))
-                .bind(DbValue::Integer(i64::from(
+                .bind(DbValue::Integer(i64::from(i32::from(
                     ferrofin_db::enums::LinkedChildType::Manual,
-                )));
+                ))));
             tx.execute(&insert)
                 .await
                 .map_err(|e| ServiceError::Backend(e.to_string()))?;
@@ -847,12 +853,11 @@ pub async fn fix_owner_id_relationships(db: &Database) -> Result<usize, ServiceE
     let video = stored_type_name(BaseItemKind::Video).unwrap_or_default();
     let movie = stored_type_name(BaseItemKind::Movie).unwrap_or_default();
     let folder = stored_type_name(BaseItemKind::Folder).unwrap_or_default();
-    // Reads before it writes: lock first (see `Database::writer`).
+    // Reads before it writes: lock first (see `Database::begin_write`).
     let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
+        .begin_write()
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     let deleted = dedupe_paths(&mut tx, folder).await?;
     // Step 2: videos/movies (not extras) owned by a video/movie or by nothing
     // — except the owner's own local versions and stacked parts (its
@@ -862,53 +867,86 @@ pub async fn fix_owner_id_relationships(db: &Database) -> Result<usize, ServiceE
     // `Video.RefreshMetadataForOwnedVideo`, `Video.cs:670-691`): upstream
     // clears their owner here and its scan sets it back, Ferrofin keeps it
     // and [`rehome_local_versions`] completes the shape.
-    let cleared = sqlx::query(
-        r#"UPDATE "BaseItems" SET "OwnerId" = NULL
-           WHERE "OwnerId" IS NOT NULL
-             AND ("ExtraType" IS NULL OR "ExtraType" = 0)
-             AND "Type" IN (?1, ?2)
-             AND (
-               "OwnerId" NOT IN (SELECT "Id" FROM "BaseItems")
-               OR "OwnerId" IN (SELECT "Id" FROM "BaseItems" WHERE "Type" IN (?1, ?2))
-             )
-             AND NOT EXISTS (
-               SELECT 1 FROM "LinkedChildren" lc
-               WHERE lc."ParentId" = "BaseItems"."OwnerId" AND lc."ChildId" = "BaseItems"."Id"
-                 AND lc."ChildType" = 2)
-             AND NOT EXISTS (
-               SELECT 1 FROM "BaseItems" o,
-                    json_each(CASE WHEN json_valid(o."Data") THEN o."Data" ELSE '{}' END,
-                              '$.LocalAlternateVersions') v
-               WHERE o."Id" = "BaseItems"."OwnerId" AND v."value" = "BaseItems"."Path")
-             AND NOT EXISTS (
-               SELECT 1 FROM "BaseItems" o,
-                    json_each(CASE WHEN json_valid(o."Data") THEN o."Data" ELSE '{}' END,
-                              '$.AdditionalParts') v
-               WHERE o."Id" = "BaseItems"."OwnerId" AND v."value" = "BaseItems"."Path")"#,
-    )
-    .bind(video)
-    .bind(movie)
-    .execute(&mut *tx)
-    .await
-    .map_err(db_err)?
-    .rows_affected();
+    let cleared = {
+        let text = match tx.dialect() {
+            ferrofin_db::backend::DbDialect::Sqlite => {
+                r#"UPDATE "BaseItems" SET "OwnerId" = NULL
+                   WHERE "OwnerId" IS NOT NULL
+                     AND ("ExtraType" IS NULL OR "ExtraType" = 0)
+                     AND "Type" IN (?1, ?2)
+                     AND (
+                       "OwnerId" NOT IN (SELECT "Id" FROM "BaseItems")
+                       OR "OwnerId" IN (SELECT "Id" FROM "BaseItems" WHERE "Type" IN (?1, ?2))
+                     )
+                     AND NOT EXISTS (
+                       SELECT 1 FROM "LinkedChildren" lc
+                       WHERE lc."ParentId" = "BaseItems"."OwnerId" AND lc."ChildId" = "BaseItems"."Id"
+                         AND lc."ChildType" = 2)
+                     AND NOT EXISTS (
+                       SELECT 1 FROM "BaseItems" o,
+                            json_each(CASE WHEN json_valid(o."Data") THEN o."Data" ELSE '{}' END,
+                                      '$.LocalAlternateVersions') v
+                       WHERE o."Id" = "BaseItems"."OwnerId" AND v."value" = "BaseItems"."Path")
+                     AND NOT EXISTS (
+                       SELECT 1 FROM "BaseItems" o,
+                            json_each(CASE WHEN json_valid(o."Data") THEN o."Data" ELSE '{}' END,
+                                      '$.AdditionalParts') v
+                       WHERE o."Id" = "BaseItems"."OwnerId" AND v."value" = "BaseItems"."Path")"#
+            }
+            ferrofin_db::backend::DbDialect::Postgres => {
+                r#"UPDATE "BaseItems" SET "OwnerId" = NULL
+                   WHERE "OwnerId" IS NOT NULL
+                     AND ("ExtraType" IS NULL OR "ExtraType" = 0)
+                     AND "Type" IN (?1, ?2)
+                     AND (
+                       "OwnerId" NOT IN (SELECT "Id" FROM "BaseItems")
+                       OR "OwnerId" IN (SELECT "Id" FROM "BaseItems" WHERE "Type" IN (?1, ?2))
+                     )
+                     AND NOT EXISTS (
+                       SELECT 1 FROM "LinkedChildren" lc
+                       WHERE lc."ParentId" = "BaseItems"."OwnerId" AND lc."ChildId" = "BaseItems"."Id"
+                         AND lc."ChildType" = 2)
+                     AND NOT EXISTS (
+                       SELECT 1 FROM "BaseItems" o,
+                            jsonb_array_elements_text(
+                              CASE WHEN o."Data" ~ '^\s*[\{\[]'
+                                   THEN o."Data"::jsonb -> 'LocalAlternateVersions'
+                                   ELSE '[]'::jsonb END) AS v(value)
+                       WHERE o."Id" = "BaseItems"."OwnerId" AND v."value" = "BaseItems"."Path")
+                     AND NOT EXISTS (
+                       SELECT 1 FROM "BaseItems" o,
+                            jsonb_array_elements_text(
+                              CASE WHEN o."Data" ~ '^\s*[\{\[]'
+                                   THEN o."Data"::jsonb -> 'AdditionalParts'
+                                   ELSE '[]'::jsonb END) AS v(value)
+                       WHERE o."Id" = "BaseItems"."OwnerId" AND v."value" = "BaseItems"."Path")"#
+            }
+        };
+        let mut sql = Sql::new(text);
+        sql.bind(DbValue::Text(video.to_owned()))
+            .bind(DbValue::Text(movie.to_owned()));
+        tx.execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+    };
     let reassigned = reattach_orphaned_extras(&mut tx, video, movie).await?;
     // Step 4: the pointer follows the link.
-    let pointed = sqlx::query(
-        r#"UPDATE "BaseItems" SET "PrimaryVersionId" = (
-               SELECT lc."ParentId" FROM "LinkedChildren" lc
-               WHERE lc."ChildId" = "BaseItems"."Id" AND lc."ChildType" IN (2, 3)
-               ORDER BY lc."ParentId", lc."SortOrder" LIMIT 1)
-           WHERE "Id" IN (SELECT "ChildId" FROM "LinkedChildren" WHERE "ChildType" IN (2, 3))
-             AND ("PrimaryVersionId" IS NULL OR "PrimaryVersionId" NOT IN (
-               SELECT lc."ParentId" FROM "LinkedChildren" lc
-               WHERE lc."ChildId" = "BaseItems"."Id" AND lc."ChildType" IN (2, 3)))"#,
-    )
-    .execute(&mut *tx)
-    .await
-    .map_err(db_err)?
-    .rows_affected();
-    tx.commit().await.map_err(db_err)?;
+    let pointed = tx
+        .execute(&Sql::new(
+            r#"UPDATE "BaseItems" SET "PrimaryVersionId" = (
+                   SELECT lc."ParentId" FROM "LinkedChildren" lc
+                   WHERE lc."ChildId" = "BaseItems"."Id" AND lc."ChildType" IN (2, 3)
+                   ORDER BY lc."ParentId", lc."SortOrder" LIMIT 1)
+               WHERE "Id" IN (SELECT "ChildId" FROM "LinkedChildren" WHERE "ChildType" IN (2, 3))
+                 AND ("PrimaryVersionId" IS NULL OR "PrimaryVersionId" NOT IN (
+                   SELECT lc."ParentId" FROM "LinkedChildren" lc
+                   WHERE lc."ChildId" = "BaseItems"."Id" AND lc."ChildType" IN (2, 3)))"#,
+        ))
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     done(db, KEY).await?;
     Ok(usize::try_from(cleared + pointed).unwrap_or(usize::MAX) + reassigned + deleted)
 }
@@ -916,18 +954,26 @@ pub async fn fix_owner_id_relationships(db: &Database) -> Result<usize, ServiceE
 /// `FixIncorrectOwnerIdRelationships` step 3: extras whose owner is gone are
 /// re-attached by directory, else left unowned. Returns how many were updated.
 async fn reattach_orphaned_extras(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut dyn DbExec,
     video: &str,
     movie: &str,
 ) -> Result<usize, ServiceError> {
-    let orphans: Vec<(String, Option<String>)> = sqlx::query_as(
-        r#"SELECT "Id", "Path" FROM "BaseItems"
-           WHERE "ExtraType" IS NOT NULL AND "ExtraType" <> 0 AND "OwnerId" IS NOT NULL
-             AND "OwnerId" NOT IN (SELECT "Id" FROM "BaseItems")"#,
-    )
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(db_err)?;
+    let orphans: Vec<(String, Option<String>)> = tx
+        .fetch_all(&Sql::new(
+            r#"SELECT "Id", "Path" FROM "BaseItems"
+               WHERE "ExtraType" IS NOT NULL AND "ExtraType" <> 0 AND "OwnerId" IS NOT NULL
+                 AND "OwnerId" NOT IN (SELECT "Id" FROM "BaseItems")"#,
+        ))
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .iter()
+        .map(|row| {
+            (
+                row.text("Id").unwrap_or_default().to_owned(),
+                row.text("Path").map(str::to_owned),
+            )
+        })
+        .collect();
     // The new owner is the lowest-Id video or movie whose path starts with the
     // extra's directory, literally and ignoring case: upstream loads the
     // candidates once and matches `StartsWith(dir, OrdinalIgnoreCase)`. Paths
@@ -935,18 +981,25 @@ async fn reattach_orphaned_extras(
     if orphans.is_empty() {
         return Ok(0);
     }
-    let candidates: Vec<(String, String)> = sqlx::query_as::<_, (String, String)>(
-        r#"SELECT "Id", "Path" FROM "BaseItems"
-           WHERE "Type" IN (?1, ?2) AND "Path" IS NOT NULL ORDER BY "Id""#,
-    )
-    .bind(video)
-    .bind(movie)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(db_err)?
-    .into_iter()
-    .map(|(id, path)| (id, ordinal_ignore_case_key(&path)))
-    .collect();
+    let candidates: Vec<(String, String)> = {
+        let mut sql = Sql::new(
+            r#"SELECT "Id", "Path" FROM "BaseItems"
+               WHERE "Type" IN (?1, ?2) AND "Path" IS NOT NULL ORDER BY "Id""#,
+        );
+        sql.bind(DbValue::Text(video.to_owned()))
+            .bind(DbValue::Text(movie.to_owned()));
+        tx.fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    row.text("Id")?.to_owned(),
+                    ordinal_ignore_case_key(row.text("Path")?),
+                ))
+            })
+            .collect()
+    };
     let mut parents: HashMap<String, Option<String>> = HashMap::new();
     let mut reassigned = 0usize;
     for (id, path) in orphans {
@@ -971,35 +1024,49 @@ async fn reattach_orphaned_extras(
                     })
                     .clone()
             });
-        sqlx::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2 WHERE "Id" = ?1"#)
-            .bind(&id)
-            .bind(parent)
-            .execute(&mut *tx)
+        let mut update = Sql::new(r#"UPDATE "BaseItems" SET "OwnerId" = ?2 WHERE "Id" = ?1"#);
+        update.bind(DbValue::Text(id.clone()));
+        match parent {
+            Some(parent) => {
+                update.bind(DbValue::Text(parent));
+            }
+            None => {
+                update.bind_typed(DbValue::Null, "text");
+            }
+        }
+        tx.execute(&update)
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         reassigned += 1;
     }
     Ok(reassigned)
 }
 
 /// `FixIncorrectOwnerIdRelationships` step 1: items sharing a `Path`.
-async fn dedupe_paths(
-    tx: &mut sqlx::SqliteConnection,
-    folder: &str,
-) -> Result<usize, ServiceError> {
+async fn dedupe_paths(tx: &mut dyn DbExec, folder: &str) -> Result<usize, ServiceError> {
     // Step 1: duplicate paths. `(has_children, has_extras, not_folder, created)`
     // sorts the keeper first; the query returns rows newest-first so the
     // last tiebreak is already in order.
-    let dups: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
-        r#"SELECT b."Path", b."Id", b."Type", b."DateCreated" FROM "BaseItems" b
-           WHERE b."Path" IS NOT NULL
-             AND b."Path" IN (SELECT "Path" FROM "BaseItems" WHERE "Path" IS NOT NULL
-                              GROUP BY "Path" HAVING COUNT(*) > 1)
-           ORDER BY b."Path", b."DateCreated" DESC, b."Id""#,
-    )
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(db_err)?;
+    let dups: Vec<(String, String, String, Option<String>)> = tx
+        .fetch_all(&Sql::new(
+            r#"SELECT b."Path", b."Id", b."Type", b."DateCreated" FROM "BaseItems" b
+               WHERE b."Path" IS NOT NULL
+                 AND b."Path" IN (SELECT "Path" FROM "BaseItems" WHERE "Path" IS NOT NULL
+                                  GROUP BY "Path" HAVING COUNT(*) > 1)
+               ORDER BY b."Path", b."DateCreated" DESC, b."Id""#,
+        ))
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .iter()
+        .map(|row| {
+            (
+                row.text("Path").unwrap_or_default().to_owned(),
+                row.text("Id").unwrap_or_default().to_owned(),
+                row.text("Type").unwrap_or_default().to_owned(),
+                row.text("DateCreated").map(str::to_owned),
+            )
+        })
+        .collect();
     let mut deleted = 0usize;
     let mut gone: Vec<DeletedRow> = Vec::new();
     let mut by_path: Vec<(String, Vec<(String, String)>)> = Vec::new();
@@ -1012,18 +1079,27 @@ async fn dedupe_paths(
     for (_, rows) in by_path {
         let mut ranked: Vec<(u8, u8, u8, usize, String)> = Vec::new();
         for (index, (id, type_)) in rows.iter().enumerate() {
-            let children: i64 =
-                sqlx::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "ParentId" = ?1"#)
-                    .bind(id)
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(db_err)?;
-            let extras: i64 =
-                sqlx::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "OwnerId" = ?1"#)
-                    .bind(id)
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(db_err)?;
+            let count_of = |column: &str| {
+                format!(r#"SELECT COUNT(*) AS "N" FROM "BaseItems" WHERE "{column}" = ?1"#)
+            };
+            let mut children_sql = Sql::new(count_of("ParentId"));
+            children_sql.bind(DbValue::Text(id.clone()));
+            let children: i64 = tx
+                .fetch_all(&children_sql)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?
+                .first()
+                .and_then(|row| row.integer("N"))
+                .unwrap_or_default();
+            let mut extras_sql = Sql::new(count_of("OwnerId"));
+            extras_sql.bind(DbValue::Text(id.clone()));
+            let extras: i64 = tx
+                .fetch_all(&extras_sql)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?
+                .first()
+                .and_then(|row| row.integer("N"))
+                .unwrap_or_default();
             ranked.push((
                 u8::from(children > 0),
                 u8::from(extras > 0),
@@ -1049,46 +1125,50 @@ async fn dedupe_paths(
 /// left unowned. Returns the rows deleted (`id` and its descendants), for
 /// the caller to note ([`note_deleted_rows`]).
 async fn fold_into(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut dyn DbExec,
     id: &str,
     keeper: &str,
 ) -> Result<Vec<DeletedRow>, ServiceError> {
     move_user_data(tx, id, keeper).await?;
     // ParentId cascades may reach children even though the repair keeps
     // owned extras by clearing OwnerId below.
-    let gone: Vec<DeletedRow> =
-        sqlx::query_as::<_, (String, Option<String>, bool, Option<String>)>(
+    let gone: Vec<DeletedRow> = {
+        let mut sql = Sql::new(
             r#"WITH RECURSIVE gone("Id") AS (
             SELECT "Id" FROM "BaseItems" WHERE "Id" = ?1
             UNION SELECT b."Id" FROM "BaseItems" b JOIN gone g ON b."ParentId" = g."Id"
         ) SELECT b."Id", b."Path", b."IsFolder", b."Data"
           FROM gone JOIN "BaseItems" b ON b."Id" = gone."Id""#,
-        )
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(db_err)?
-        .into_iter()
-        .map(|(id, path, is_folder, data)| DeletedRow::new(id, path, is_folder, data))
-        .collect();
+        );
+        sql.bind(DbValue::Text(id.to_owned()));
+        tx.fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .map(|row| {
+                DeletedRow::new(
+                    row.text("Id").unwrap_or_default().to_owned(),
+                    row.text("Path").map(str::to_owned),
+                    row.integer("IsFolder").is_some_and(|v| v != 0),
+                    row.text("Data").map(str::to_owned),
+                )
+            })
+            .collect()
+    };
     let descendants: Vec<String> = gone.iter().map(|row| row.id.clone()).collect();
     detach_user_data(tx, &descendants).await?;
 
-    sqlx::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1 OR "ChildId" = ?1"#)
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-    sqlx::query(r#"UPDATE "BaseItems" SET "OwnerId" = NULL WHERE "OwnerId" = ?1"#)
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-    sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+    for text in [
+        r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1 OR "ChildId" = ?1"#,
+        r#"UPDATE "BaseItems" SET "OwnerId" = NULL WHERE "OwnerId" = ?1"#,
+        r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#,
+    ] {
+        let mut sql = Sql::new(text);
+        sql.bind(DbValue::Text(id.to_owned()));
+        tx.execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    }
     Ok(gone)
 }
 
