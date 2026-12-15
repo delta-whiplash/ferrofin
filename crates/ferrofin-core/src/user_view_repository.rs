@@ -399,8 +399,21 @@ async fn pick_source<'a>(
 /// copied too: for the Live TV view it is the view itself, and the caller's
 /// stale → canonical rewrite then lands it on the new id, which is what
 /// `GetTopParent()` computes for a fresh one.
+/// Binds an optional text value, carrying PostgreSQL's type for the NULL
+/// case (PostgreSQL fixes a parameter's type at parse time).
+fn bind_opt_text(sql: &mut Sql, value: Option<&str>) {
+    match value {
+        Some(text) => {
+            sql.bind(DbValue::Text(text.to_owned()));
+        }
+        None => {
+            sql.bind_typed(DbValue::Null, "text");
+        }
+    }
+}
+
 async fn create_canonical_copy(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut dyn DbExec,
     source: &BaseItemEntity,
     canonical_db: &str,
     path: &Path,
@@ -420,7 +433,7 @@ async fn create_canonical_copy(
     let presentation_key = Uuid::parse_str(canonical_db)
         .map(|id| id.as_simple().to_string())
         .map_err(|e| ServiceError::backend(format!("canonical view id: {e}")))?;
-    sqlx::query(concat!(
+    let mut insert = Sql::new(concat!(
         r#"INSERT INTO "BaseItems"
            ("Id", "Type", "Name", "SortName", "ForcedSortName", "Path",
             "DateCreated", "DateModified", "Data", "TopParentId",
@@ -431,24 +444,33 @@ async fn create_canonical_copy(
            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, 0, 0, 0, 0, 0, 0, ?12, "#,
         crate::item_persistence_service::unset_values!(),
         ")"
-    ))
-    .bind(canonical_db)
-    .bind(&source.type_)
-    .bind(&source.name)
-    .bind(&sort_name)
-    .bind(&source.forced_sort_name)
-    .bind(path.to_string_lossy().into_owned())
-    .bind(opt_datetime_to_db(source.date_created))
-    .bind(opt_datetime_to_db(source.date_modified))
-    .bind(&source.data)
-    .bind(&source.top_parent_id)
-    .bind(&presentation_key)
-    .bind(crate::item_persistence_service::unrated_type_name(
-        crate::item_type_lookup::kind_from_type_name(&source.type_).unwrap_or(BaseItemKind::Folder),
-    ))
-    .execute(&mut **tx)
-    .await
-    .map_err(db_err)?;
+    ));
+    insert.bind(DbValue::Text(canonical_db.to_owned()));
+    insert.bind(DbValue::Text(source.type_.clone()));
+    bind_opt_text(&mut insert, source.name.as_deref());
+    bind_opt_text(&mut insert, sort_name.as_deref());
+    bind_opt_text(&mut insert, source.forced_sort_name.as_deref());
+    insert.bind(DbValue::Text(path.to_string_lossy().into_owned()));
+    bind_opt_text(
+        &mut insert,
+        opt_datetime_to_db(source.date_created).as_deref(),
+    );
+    bind_opt_text(
+        &mut insert,
+        opt_datetime_to_db(source.date_modified).as_deref(),
+    );
+    bind_opt_text(&mut insert, source.data.as_deref());
+    bind_opt_text(&mut insert, source.top_parent_id.as_deref());
+    insert.bind(DbValue::Text(presentation_key));
+    insert.bind(DbValue::Text(
+        crate::item_persistence_service::unrated_type_name(
+            crate::item_type_lookup::kind_from_type_name(&source.type_)
+                .unwrap_or(BaseItemKind::Folder),
+        ),
+    ));
+    tx.execute(&insert)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 
