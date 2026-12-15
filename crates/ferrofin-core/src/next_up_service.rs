@@ -94,7 +94,7 @@ use crate::item_repository::{
 use crate::item_type_lookup::{kind_from_type_name, stored_type_name};
 use crate::media_source_manager::FerrofinMediaSourceManager;
 use crate::translate_query::{
-    LINKED_DESCENDANT_IDS, PLACEHOLDER_ID, TopParentTerm, linked_descendant_binds,
+    LINKED_DESCENDANT_IDS, PLACEHOLDER_ID, QuerySink, TopParentTerm, linked_descendant_binds,
     push_access_filter,
 };
 use crate::video_versions::{DbVersionReader, VersionRows};
@@ -366,28 +366,52 @@ impl EpisodePos {
     }
 }
 
-/// A row of the episode projection: `(series key, id, season, episode,
-/// premiere date, is virtual, primary version id, played, resume position,
-/// last played, accessible, played through a linked version, a version has a
-/// Played row, the latest date of those rows)`. The three user-data columns
-/// come off a `LEFT JOIN`, so they are `NULL` for an episode the user has no
-/// data on; the last two are `0, NULL` unless rewatching asked for them.
-type ProjectionRow = (
-    String,
-    String,
-    Option<i64>,
-    Option<i64>,
-    Option<DateTime<Utc>>,
-    bool,
-    Option<String>,
-    Option<bool>,
-    Option<i64>,
-    Option<DateTime<Utc>>,
-    bool,
-    bool,
-    bool,
-    Option<DateTime<Utc>>,
-);
+/// The text at projection column `index`, `None` when absent or not text.
+fn row_text_at(row: &DbRow, index: usize) -> Option<&str> {
+    match row.at(index) {
+        Some(DbValue::Text(text)) => Some(text),
+        _ => None,
+    }
+}
+
+/// The integer at projection column `index`, `None` when absent or not an
+/// integer.
+fn row_int_at(row: &DbRow, index: usize) -> Option<i64> {
+    match row.at(index) {
+        Some(DbValue::Integer(integer)) => Some(*integer),
+        _ => None,
+    }
+}
+
+/// The stored boolean at projection column `index`: an integer other than
+/// zero (PostgreSQL's `BOOL` arms arrive mapped to `0`/`1` integers).
+fn row_bool_at(row: &DbRow, index: usize) -> bool {
+    row_int_at(row, index).is_some_and(|value| value != 0)
+}
+
+/// The stored boolean at projection column `index`, `None` when the column
+/// is `NULL` (the `LEFT JOIN`'s user-data facts).
+fn row_opt_bool_at(row: &DbRow, index: usize) -> Option<bool> {
+    row_int_at(row, index).map(|value| value != 0)
+}
+
+/// The stored datetime at projection column `index`, refusing text that is
+/// no stored datetime — the strict decode the pool read gave, which a
+/// corrupt `LastPlayedDate` must still fail (see `strict_base_item_row`).
+fn strict_row_date(
+    row: &DbRow,
+    index: usize,
+    column: &str,
+) -> Result<Option<DateTime<Utc>>, ServiceError> {
+    match row_text_at(row, index) {
+        Some(text) => datetime_from_db(text).map(Some).ok_or_else(|| {
+            ServiceError::Db(ferrofin_db::DbError::from(sqlx::Error::Decode(
+                format!("column `{column}` is not a stored datetime: {text:?}").into(),
+            )))
+        }),
+        None => Ok(None),
+    }
+}
 
 /// One episode of the projection after the per-id merge (a Jellyfin database
 /// holds one `UserData` row per user-data *key* — id, provider id, series
@@ -759,35 +783,42 @@ impl FerrofinNextUpService {
         access: &Access<'_>,
         rewatching: bool,
     ) -> Result<Vec<ProjectedEpisode>, ServiceError> {
-        let rows: Vec<ProjectionRow> =
-            projection_query(episode_type, user_id, series_keys, access, rewatching)
-                .build_query_as()
-                .fetch_all(self.db.pool())
-                .await
-                .map_err(db_err)?;
+        let mut sql = Sql::new("").with_dialect(self.db.dialect());
+        projection_query_into(&mut sql, episode_type, user_id, series_keys, access, rewatching);
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let rows = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
 
         let mut out: Vec<ProjectedEpisode> = Vec::new();
         let mut slot_of: HashMap<Uuid, usize> = HashMap::new();
-        for (
-            key,
-            id,
-            season,
-            episode,
-            premiere,
-            is_virtual,
-            primary,
-            played,
-            ticks,
-            last_played,
-            accessible,
-            linked_version_played,
-            version_played,
-            version_last_played,
-        ) in rows
-        {
-            let Ok(id) = Uuid::parse_str(&id) else {
+        for row in &rows {
+            // Positional reads: the projection's column names are not stable
+            // across backends (the CASE and EXISTS arms especially).
+            let premiere = strict_row_date(row, 4, "PremiereDate")?;
+            let last_played = strict_row_date(row, 9, "LastPlayedDate")?;
+            let version_last_played = strict_row_date(row, 13, "LastPlayedDate")?;
+            let key = row_text_at(row, 0).unwrap_or_default().to_owned();
+            let Some(id_text) = row_text_at(row, 1) else {
                 continue;
             };
+            let Ok(id) = Uuid::parse_str(id_text) else {
+                continue;
+            };
+            let season = row_int_at(row, 2);
+            let episode = row_int_at(row, 3);
+            let is_virtual = row_bool_at(row, 5);
+            let primary = row_text_at(row, 6).map(str::to_owned);
+            let played = row_opt_bool_at(row, 7);
+            let ticks = row_int_at(row, 8);
+            let accessible = row_bool_at(row, 10);
+            let linked_version_played = row_bool_at(row, 11);
+            let version_played = row_bool_at(row, 12);
             let user_data = NextUpEpisodeUserData {
                 played: played.unwrap_or(false),
                 playback_position_ticks: ticks.unwrap_or(0),
@@ -880,6 +911,90 @@ fn chain_root(id: Uuid, primary_of: &HashMap<Uuid, Uuid>) -> Uuid {
 /// are probed only for `rewatching`, their one reader
 /// (`last_played_per_series`), as C# builds `playedByGroupPrimary` only then;
 /// otherwise they are `0, NULL`.
+fn projection_query_into<S: QuerySink>(
+    sink: &mut S,
+    episode_type: &'static str,
+    user_id: &str,
+    series_keys: &[String],
+    access: &Access<'_>,
+    rewatching: bool,
+) {
+    sink.push(
+        r#"SELECT bi."SeriesPresentationUniqueKey", bi."Id",
+                  bi."ParentIndexNumber", bi."IndexNumber", bi."PremiereDate",
+                  bi."IsVirtualItem", bi."PrimaryVersionId",
+                  ud."Played", ud."PlaybackPositionTicks", ud."LastPlayedDate",
+                  CASE WHEN 1 = 1"#,
+    );
+    push_access(sink, access);
+    sink.push(
+        r#" THEN 1 ELSE 0 END,
+            EXISTS (SELECT 1 FROM "LinkedChildren" lc
+                    JOIN "UserData" cu ON cu."ItemId" = lc."ChildId"
+                    WHERE lc."ParentId" = bi."Id" AND lc."ChildType" IN ("#,
+    )
+    .push_bind_i64(i64::from(i32::from(LinkedChildType::LocalAlternateVersion)))
+    .push(", ")
+    .push_bind_i64(i64::from(i32::from(LinkedChildType::LinkedAlternateVersion)))
+    .push(r#") AND cu."UserId" = "#)
+    .push_bind_owned(user_id.to_owned())
+    .push(r#" AND cu."Played" = 1),"#);
+    if rewatching {
+        // `CROSS JOIN`: a plan pin. Left to itself the planner starts the two
+        // version probes from every Played row of the user's and filters by
+        // `PrimaryVersionId`, costing each episode the whole watch history;
+        // pinned, they seek the episode's versions and then each version's row.
+        // PostgreSQL rejects `ON` on a cross join, so there the join condition
+        // rides in the `WHERE` (which it is spelled as in `push_is_played_by`).
+        match sink.dialect() {
+            DbDialect::Sqlite => {
+                sink.push(
+                    r#"
+            EXISTS (SELECT 1 FROM "BaseItems" v CROSS JOIN "UserData" r ON r."ItemId" = v."Id"
+                    WHERE v."PrimaryVersionId" = bi."Id" AND r."UserId" = "#,
+                )
+                .push_bind_owned(user_id.to_owned())
+                .push(
+                    r#" AND r."Played" = 1),
+            (SELECT MAX(r."LastPlayedDate") FROM "BaseItems" v
+             CROSS JOIN "UserData" r ON r."ItemId" = v."Id"
+             WHERE v."PrimaryVersionId" = bi."Id" AND r."UserId" = "#,
+                )
+                .push_bind_owned(user_id.to_owned())
+                .push(r#" AND r."Played" = 1)"#);
+            }
+            DbDialect::Postgres => {
+                sink.push(
+                    r#"
+            EXISTS (SELECT 1 FROM "BaseItems" v CROSS JOIN "UserData" r
+                    WHERE r."ItemId" = v."Id" AND v."PrimaryVersionId" = bi."Id" AND r."UserId" = "#,
+                )
+                .push_bind_owned(user_id.to_owned())
+                .push(
+                    r#" AND r."Played" = 1),
+            (SELECT MAX(r."LastPlayedDate") FROM "BaseItems" v
+             CROSS JOIN "UserData" r
+             WHERE r."ItemId" = v."Id" AND v."PrimaryVersionId" = bi."Id" AND r."UserId" = "#,
+                )
+                .push_bind_owned(user_id.to_owned())
+                .push(r#" AND r."Played" = 1)"#);
+            }
+        }
+    } else {
+        sink.push(" 0, NULL");
+    }
+    sink.push(
+        r#"
+           FROM "BaseItems" bi
+           LEFT JOIN "UserData" ud ON ud."ItemId" = bi."Id" AND ud."UserId" = "#,
+    )
+    .push_bind_owned(user_id.to_owned())
+    .push(r#" WHERE bi."Type" = "#)
+    .push_bind_str(episode_type);
+    push_series_keys(sink, series_keys);
+}
+
+/// [`projection_query_into`] on a SQLite builder, for the plan pin.
 fn projection_query(
     episode_type: &'static str,
     user_id: &str,
@@ -887,57 +1002,8 @@ fn projection_query(
     access: &Access<'_>,
     rewatching: bool,
 ) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
-        r#"SELECT bi."SeriesPresentationUniqueKey", bi."Id",
-                  bi."ParentIndexNumber", bi."IndexNumber", bi."PremiereDate",
-                  bi."IsVirtualItem", bi."PrimaryVersionId",
-                  ud."Played", ud."PlaybackPositionTicks", ud."LastPlayedDate",
-                  CASE WHEN 1 = 1"#,
-    );
-    push_access(&mut qb, access);
-    qb.push(
-        r#" THEN 1 ELSE 0 END,
-            EXISTS (SELECT 1 FROM "LinkedChildren" lc
-                    JOIN "UserData" cu ON cu."ItemId" = lc."ChildId"
-                    WHERE lc."ParentId" = bi."Id" AND lc."ChildType" IN ("#,
-    )
-    .push_bind(i32::from(LinkedChildType::LocalAlternateVersion))
-    .push(", ")
-    .push_bind(i32::from(LinkedChildType::LinkedAlternateVersion))
-    .push(r#") AND cu."UserId" = "#)
-    .push_bind(user_id.to_owned())
-    .push(r#" AND cu."Played" = 1),"#);
-    if rewatching {
-        // `CROSS JOIN`: a plan pin. Left to itself the planner starts the two
-        // version probes from every Played row of the user's and filters by
-        // `PrimaryVersionId`, costing each episode the whole watch history;
-        // pinned, they seek the episode's versions and then each version's row.
-        qb.push(
-            r#"
-            EXISTS (SELECT 1 FROM "BaseItems" v CROSS JOIN "UserData" r ON r."ItemId" = v."Id"
-                    WHERE v."PrimaryVersionId" = bi."Id" AND r."UserId" = "#,
-        )
-        .push_bind(user_id.to_owned())
-        .push(
-            r#" AND r."Played" = 1),
-            (SELECT MAX(r."LastPlayedDate") FROM "BaseItems" v
-             CROSS JOIN "UserData" r ON r."ItemId" = v."Id"
-             WHERE v."PrimaryVersionId" = bi."Id" AND r."UserId" = "#,
-        )
-        .push_bind(user_id.to_owned())
-        .push(r#" AND r."Played" = 1)"#);
-    } else {
-        qb.push(" 0, NULL");
-    }
-    qb.push(
-        r#"
-           FROM "BaseItems" bi
-           LEFT JOIN "UserData" ud ON ud."ItemId" = bi."Id" AND ud."UserId" = "#,
-    )
-    .push_bind(user_id.to_owned())
-    .push(r#" WHERE bi."Type" = "#)
-    .push_bind(episode_type);
-    push_series_keys(&mut qb, series_keys);
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("");
+    projection_query_into(&mut qb, episode_type, user_id, series_keys, access, rewatching);
     qb
 }
 
@@ -1028,22 +1094,27 @@ struct Access<'a> {
 
 /// Pushes C# `ApplyAccessFiltering` on `bi` for the batch's scope
 /// ([`push_access_filter`]); its libraries may drive the pools' seeks.
-fn push_access(qb: &mut QueryBuilder<Sqlite>, access: &Access<'_>) {
-    push_access_filter(qb, access.filter, access.top_parents, TopParentTerm::Seek);
+fn push_access<S: QuerySink>(sink: &mut S, access: &Access<'_>) {
+    push_access_filter(sink, access.filter, access.top_parents, TopParentTerm::Seek);
 }
 
 /// Pushes ` AND bi."SeriesPresentationUniqueKey" IN (…)` (`NULL` when empty).
-fn push_series_keys(qb: &mut QueryBuilder<Sqlite>, series_keys: &[String]) {
-    qb.push(r#" AND bi."SeriesPresentationUniqueKey" IN ("#);
+fn push_series_keys<S: QuerySink>(sink: &mut S, series_keys: &[String]) {
+    sink.push(r#" AND bi."SeriesPresentationUniqueKey" IN ("#);
     if series_keys.is_empty() {
-        qb.push("NULL");
+        sink.push("NULL");
     } else {
-        let mut keys = qb.separated(", ");
-        for key in ferrofin_db::padded_in_list(series_keys) {
-            keys.push_bind(key.clone());
+        for (index, key) in ferrofin_db::padded_in_list(series_keys)
+            .into_iter()
+            .enumerate()
+        {
+            if index > 0 {
+                sink.push(", ");
+            }
+            sink.push_bind_owned(key.clone());
         }
     }
-    qb.push(")");
+    sink.push(")");
 }
 
 /// Partitions the non-special projected rows into each series' played /
