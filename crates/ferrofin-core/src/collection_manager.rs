@@ -1896,9 +1896,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
             insert.bind(Value::Text(guid_to_db(id)));
             insert.bind(Value::Text(guid_to_db(request.user_id)));
             insert.bind(Value::Integer(i64::from(request.public.unwrap_or(false))));
-            tx.execute(&insert)
-                .await
-                .map_err(|e| db_err(e.into()))?;
+            tx.execute(&insert).await.map_err(|e| db_err(e.into()))?;
             // Seed the share list from the request (C# `Shares = options.Users`).
             item_data::add_listed_shares_in(
                 &mut tx,
@@ -2004,19 +2002,14 @@ impl PlaylistManager for FerrofinPlaylistManager {
             );
             update.bind(Value::Text(guid_to_db(request.id)));
             update.bind(Value::Integer(i64::from(public)));
-            tx.execute(&update)
-                .await
-                .map_err(|e| db_err(e.into()))?;
+            tx.execute(&update).await.map_err(|e| db_err(e.into()))?;
         }
         if let Some(users) = &request.users {
             // C# replaces `Shares` wholesale on update.
-            let mut delete = Sql::new(
-                r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1"#,
-            );
+            let mut delete =
+                Sql::new(r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1"#);
             delete.bind(Value::Text(guid_to_db(request.id)));
-            tx.execute(&delete)
-                .await
-                .map_err(|e| db_err(e.into()))?;
+            tx.execute(&delete).await.map_err(|e| db_err(e.into()))?;
             item_data::add_listed_shares_in(
                 &mut tx,
                 &guid_to_db(request.id),
@@ -6883,5 +6876,406 @@ mod tests {
         let mix = Uuid::parse_str(&mix.id).expect("uuid");
         assert_eq!(refreshes.take_awaited(), vec![(mix, Default, true)]);
         assert_eq!(refreshes.take(), vec![(mix, Default, true)]);
+    }
+
+    /// What one run of the collection round trip observes. The playlist and
+    /// box-set ids are derived from their folder paths, which differ between
+    /// the two legs' temp roots, so they are not recorded: every order below
+    /// is over the fixed member and user ids.
+    #[derive(Debug, PartialEq)]
+    struct CollectionObservations {
+        /// Members after the create, in the order they were listed.
+        after_create: Vec<Uuid>,
+        /// Shares after the create, in the order they were listed.
+        shares_after_create: Vec<ferrofin_model::entities_media::PlaylistUserPermissions>,
+        /// Members after inserting at position 0.
+        after_add_at_zero: Vec<Uuid>,
+        /// Members after moving the last entry to index 0.
+        after_move: Vec<Uuid>,
+        /// Members after removing one entry.
+        after_remove: Vec<Uuid>,
+        /// Shares after an add and a re-share (which moves its user last).
+        shares_after_reshare: Vec<ferrofin_model::entities_media::PlaylistUserPermissions>,
+        /// Shares after a removal.
+        shares_after_removal: Vec<ferrofin_model::entities_media::PlaylistUserPermissions>,
+        /// Shares after an update replaced them wholesale.
+        shares_after_update: Vec<ferrofin_model::entities_media::PlaylistUserPermissions>,
+        /// `(level, open_access)` for the owner, a read-only share and a
+        /// stranger after the update made the playlist open.
+        access_owner: (ferrofin_traits::collections::PlaylistAccessLevel, bool),
+        access_share: (ferrofin_traits::collections::PlaylistAccessLevel, bool),
+        access_stranger: (ferrofin_traits::collections::PlaylistAccessLevel, bool),
+        /// Box-set members after its create, an add and a removal.
+        box_set_after_create: Vec<Uuid>,
+        box_set_after_add: Vec<Uuid>,
+        box_set_after_remove: Vec<Uuid>,
+    }
+
+    /// Seeds one minimal `BaseItems` row through the neutral executor, so the
+    /// same seeding runs on either backend.
+    async fn seed_audio_neutral(db: &ferrofin_db::Database, id: Uuid) {
+        use ferrofin_db::dialect::Sql;
+        use ferrofin_db::store::guid_to_db;
+        use ferrofin_db::transfer::Value as DbValue;
+
+        let mut connection = db.acquire_writer().await.expect("writer");
+        let mut insert = Sql::new(
+            r#"INSERT INTO "BaseItems"
+               ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+                "IsSeries", "IsVirtualItem", "Type", "Name", "CleanName")
+               VALUES (?, 0, 0, 0, 0, 0, 0, 0, ?, ?, ?)"#,
+        );
+        insert.bind(DbValue::Text(guid_to_db(id)));
+        insert.bind(DbValue::Text(
+            crate::item_type_lookup::stored_type_name(BaseItemKind::Audio)
+                .expect("kind has a stored type name")
+                .to_owned(),
+        ));
+        insert.bind(DbValue::Text(String::new()));
+        insert.bind(DbValue::Text(String::new()));
+        connection.execute(&insert).await.expect("seed item");
+    }
+
+    /// The playlist half of [`CollectionObservations`].
+    #[derive(Debug, PartialEq)]
+    struct PlaylistObservations {
+        after_create: Vec<Uuid>,
+        shares_after_create: Vec<ferrofin_model::entities_media::PlaylistUserPermissions>,
+        after_add_at_zero: Vec<Uuid>,
+        after_move: Vec<Uuid>,
+        after_remove: Vec<Uuid>,
+        shares_after_reshare: Vec<ferrofin_model::entities_media::PlaylistUserPermissions>,
+        shares_after_removal: Vec<ferrofin_model::entities_media::PlaylistUserPermissions>,
+        shares_after_update: Vec<ferrofin_model::entities_media::PlaylistUserPermissions>,
+        access_owner: (ferrofin_traits::collections::PlaylistAccessLevel, bool),
+        access_share: (ferrofin_traits::collections::PlaylistAccessLevel, bool),
+        access_stranger: (ferrofin_traits::collections::PlaylistAccessLevel, bool),
+    }
+
+    /// The fixed member and user ids both legs run on, as
+    /// `(a, b, c, d, amy, mid, zed, owner, stranger)`. User-id order would
+    /// be amy, mid, zed: the given share orders differ, so a read that sorts
+    /// by user id (or by rowid on a backend without one) fails here.
+    fn exercise_ids() -> (Uuid, Uuid, Uuid, Uuid, Uuid, Uuid, Uuid, Uuid, Uuid) {
+        (
+            Uuid::from_u128(0xC011_0001),
+            Uuid::from_u128(0xC011_0002),
+            Uuid::from_u128(0xC011_0003),
+            Uuid::from_u128(0xC011_0004),
+            Uuid::from_u128(0x1),
+            Uuid::from_u128(0x8),
+            Uuid::from_u128(0xF),
+            Uuid::from_u128(0xC011_0010),
+            Uuid::from_u128(0xC011_0011),
+        )
+    }
+
+    /// The playlist round trip: create, add at a position, move, remove,
+    /// share and re-share users (the shares keep the order they were given,
+    /// on their `SortOrder`), update, and read everything back.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the shared ids of exercise_ids, passed through once"
+    )]
+    async fn exercise_playlist(
+        db: &ferrofin_db::Database,
+        a: Uuid,
+        b: Uuid,
+        c: Uuid,
+        d: Uuid,
+        amy: Uuid,
+        mid: Uuid,
+        zed: Uuid,
+        owner: Uuid,
+        stranger: Uuid,
+    ) -> PlaylistObservations {
+        use ferrofin_model::data::MediaType;
+        use ferrofin_model::entities_media::PlaylistUserPermissions as Share;
+        use ferrofin_model::playlists::PlaylistUserUpdateRequest;
+
+        let (pmgr, _proot) = playlist_manager(db).await;
+        let playlist = Uuid::parse_str(
+            &pmgr
+                .create_playlist(&PlaylistCreationRequest {
+                    name: Some("Ordered".to_owned()),
+                    item_id_list: vec![c, b, a],
+                    media_type: Some(MediaType::Audio),
+                    user_id: owner,
+                    users: vec![Share::new(zed, false), Share::new(amy, true)],
+                    ..PlaylistCreationRequest::default()
+                })
+                .await
+                .expect("create playlist")
+                .id,
+        )
+        .expect("uuid");
+        let after_create = pmgr.get_playlist_item_ids(playlist).await.expect("members");
+        let shares_after_create = pmgr.get_playlist_shares(playlist).await.expect("shares");
+
+        pmgr.add_item_to_playlist(playlist, &[d], Some(0), owner)
+            .await
+            .expect("add at 0");
+        let after_add_at_zero = pmgr.get_playlist_item_ids(playlist).await.expect("members");
+
+        pmgr.move_item(&playlist.to_string(), &a.simple().to_string(), 0, owner)
+            .await
+            .expect("move");
+        let after_move = pmgr.get_playlist_item_ids(playlist).await.expect("members");
+
+        pmgr.remove_item_from_playlist(&playlist.to_string(), &[c.simple().to_string()])
+            .await
+            .expect("remove");
+        let after_remove = pmgr.get_playlist_item_ids(playlist).await.expect("members");
+
+        for (user, can_edit) in [(mid, false), (zed, true)] {
+            pmgr.add_user_to_shares(&PlaylistUserUpdateRequest {
+                id: playlist,
+                user_id: user,
+                can_edit: Some(can_edit),
+            })
+            .await
+            .expect("share");
+        }
+        let shares_after_reshare = pmgr.get_playlist_shares(playlist).await.expect("shares");
+
+        pmgr.remove_user_from_shares(playlist, mid, &Share::new(mid, false))
+            .await
+            .expect("unshare");
+        let shares_after_removal = pmgr.get_playlist_shares(playlist).await.expect("shares");
+
+        pmgr.update_playlist(&PlaylistUpdateRequest {
+            id: playlist,
+            user_id: owner,
+            public: Some(true),
+            users: Some(vec![Share::new(mid, true), Share::new(amy, false)]),
+            ..PlaylistUpdateRequest::default()
+        })
+        .await
+        .expect("update");
+        let shares_after_update = pmgr.get_playlist_shares(playlist).await.expect("shares");
+        let access = |pmgr: &FerrofinPlaylistManager, user: Uuid| {
+            let pmgr = pmgr.clone();
+            async move {
+                let access = pmgr
+                    .get_playlist_access(playlist, user)
+                    .await
+                    .expect("access");
+                (access.level, access.open_access)
+            }
+        };
+        let access_owner = access(&pmgr, owner).await;
+        let access_share = access(&pmgr, amy).await;
+        let access_stranger = access(&pmgr, stranger).await;
+
+        PlaylistObservations {
+            after_create,
+            shares_after_create,
+            after_add_at_zero,
+            after_move,
+            after_remove,
+            shares_after_reshare,
+            shares_after_removal,
+            shares_after_update,
+            access_owner,
+            access_share,
+            access_stranger,
+        }
+    }
+
+    /// The box-set round trip: create with members, add more, remove one,
+    /// and read the membership back at each step.
+    async fn exercise_box_set(
+        db: &ferrofin_db::Database,
+        a: Uuid,
+        b: Uuid,
+        c: Uuid,
+        d: Uuid,
+    ) -> (Vec<Uuid>, Vec<Uuid>, Vec<Uuid>) {
+        let ctmp = tempfile::tempdir().expect("tempdir");
+        let linked: Arc<dyn ferrofin_traits::persistence::LinkedChildrenService> =
+            Arc::new(FerrofinLinkedChildrenService::new(db.clone()));
+        let cmgr = FerrofinCollectionManager::new(
+            db.clone(),
+            library_manager_over(db.clone()),
+            Arc::clone(&linked),
+            test_paths_in(ctmp.path()),
+        );
+        let box_set = Uuid::parse_str(
+            &cmgr
+                .create_collection(&CollectionCreationOptions {
+                    name: "Heist".to_owned(),
+                    item_id_list: vec![a, b],
+                    ..CollectionCreationOptions::default()
+                })
+                .await
+                .expect("create box set")
+                .id,
+        )
+        .expect("uuid");
+        let box_set_after_create = linked
+            .get_linked_children_ids(box_set, None)
+            .await
+            .expect("box set members");
+        cmgr.add_to_collection(box_set, &[c, d])
+            .await
+            .expect("add to box set");
+        let box_set_after_add = linked
+            .get_linked_children_ids(box_set, None)
+            .await
+            .expect("box set members");
+        cmgr.remove_from_collection(box_set, &[b])
+            .await
+            .expect("remove from box set");
+        let box_set_after_remove = linked
+            .get_linked_children_ids(box_set, None)
+            .await
+            .expect("box set members");
+
+        (
+            box_set_after_create,
+            box_set_after_add,
+            box_set_after_remove,
+        )
+    }
+
+    /// The collection round trip on one backend: seed the members, then run
+    /// the playlist and box-set halves.
+    async fn exercise_collections(db: &ferrofin_db::Database) -> CollectionObservations {
+        let (a, b, c, d, amy, mid, zed, owner, stranger) = exercise_ids();
+        for id in [a, b, c, d] {
+            seed_audio_neutral(db, id).await;
+        }
+        let playlist = exercise_playlist(db, a, b, c, d, amy, mid, zed, owner, stranger).await;
+        let (box_set_after_create, box_set_after_add, box_set_after_remove) =
+            exercise_box_set(db, a, b, c, d).await;
+        CollectionObservations {
+            after_create: playlist.after_create,
+            shares_after_create: playlist.shares_after_create,
+            after_add_at_zero: playlist.after_add_at_zero,
+            after_move: playlist.after_move,
+            after_remove: playlist.after_remove,
+            shares_after_reshare: playlist.shares_after_reshare,
+            shares_after_removal: playlist.shares_after_removal,
+            shares_after_update: playlist.shares_after_update,
+            access_owner: playlist.access_owner,
+            access_share: playlist.access_share,
+            access_stranger: playlist.access_stranger,
+            box_set_after_create,
+            box_set_after_add,
+            box_set_after_remove,
+        }
+    }
+
+    /// A migrated PostgreSQL database in its own schema, with the admin
+    /// connection and schema name to drop it afterwards; `None` when
+    /// `FERROFIN_TEST_DATABASE_URL` is unset.
+    async fn postgres_leg() -> Option<(ferrofin_db::Database, String, sqlx::PgConnection)> {
+        use ferrofin_db::Database;
+        use ferrofin_db::dialect::Sql;
+        use ferrofin_db::executor::DbExec as _;
+        use sqlx::Connection as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
+
+        let url = std::env::var("FERROFIN_TEST_DATABASE_URL").ok()?;
+        let schema = format!(
+            "collect_{}_{}",
+            std::process::id(),
+            NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut admin = sqlx::PgConnection::connect(&url)
+            .await
+            .expect("admin connection");
+        for statement in [
+            format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"),
+            format!("CREATE SCHEMA \"{schema}\""),
+        ] {
+            admin
+                .execute(&Sql::new(statement))
+                .await
+                .expect("admin statement");
+        }
+        let pg_db = Database::connect_postgres_in_schema(&url, &schema)
+            .await
+            .expect("postgres database");
+        let model_db = Database::connect_in_memory().await.expect("sqlite model");
+        model_db.run_migrations().await.expect("migrate model");
+        let model = ferrofin_db::pg_schema::read_sqlite(model_db.pool())
+            .await
+            .expect("read schema");
+        {
+            let mut connection = pg_db.acquire().await.expect("acquire");
+            for statement in ferrofin_db::pg_schema::translate(&model) {
+                connection
+                    .execute(&Sql::new(statement))
+                    .await
+                    .expect("apply schema");
+            }
+        }
+        Some((pg_db, schema, admin))
+    }
+
+    /// The collection-manager round trip runs identically on SQLite and
+    /// PostgreSQL.
+    #[tokio::test]
+    async fn collection_manager_runs_on_both_backends() {
+        use ferrofin_db::dialect::Sql;
+        use ferrofin_db::executor::DbExec as _;
+        use ferrofin_model::entities_media::PlaylistUserPermissions as Share;
+        use ferrofin_traits::collections::PlaylistAccessLevel;
+
+        let (a, b, c, d, amy, mid, zed, ..) = exercise_ids();
+
+        let sqlite = test_db().await;
+        let expected = exercise_collections(&sqlite).await;
+        assert_eq!(expected.after_create, vec![c, b, a]);
+        assert_eq!(
+            expected.shares_after_create,
+            vec![Share::new(zed, false), Share::new(amy, true)],
+            "shares keep the order they were given"
+        );
+        assert_eq!(expected.after_add_at_zero, vec![d, c, b, a]);
+        assert_eq!(expected.after_move, vec![a, d, c, b]);
+        assert_eq!(expected.after_remove, vec![a, d, b]);
+        assert_eq!(
+            expected.shares_after_reshare,
+            vec![
+                Share::new(amy, true),
+                Share::new(mid, false),
+                Share::new(zed, true)
+            ],
+            "a re-share moves its user to the end"
+        );
+        assert_eq!(
+            expected.shares_after_removal,
+            vec![Share::new(amy, true), Share::new(zed, true)]
+        );
+        assert_eq!(
+            expected.shares_after_update,
+            vec![Share::new(mid, true), Share::new(amy, false)],
+            "an update stores the request's share order"
+        );
+        assert_eq!(expected.access_owner, (PlaylistAccessLevel::Owner, true));
+        assert_eq!(expected.access_share, (PlaylistAccessLevel::Read, true));
+        assert_eq!(
+            expected.access_stranger,
+            (PlaylistAccessLevel::Read, true),
+            "the update opened the playlist"
+        );
+        assert_eq!(expected.box_set_after_create, vec![a, b]);
+        assert_eq!(expected.box_set_after_add, vec![a, b, c, d]);
+        assert_eq!(expected.box_set_after_remove, vec![a, c, d]);
+
+        let Some((pg_db, schema, mut admin)) = postgres_leg().await else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        let actual = exercise_collections(&pg_db).await;
+        drop(pg_db);
+        admin
+            .execute(&Sql::new(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+            .await
+            .ok();
+        assert_eq!(expected, actual, "the collection round trip agrees");
     }
 }
