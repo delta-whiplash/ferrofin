@@ -3270,44 +3270,57 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         }
         let _edits = self.playlist_entry_edits.lock().await;
         // It reads the closure before it writes, so it takes the write lock
-        // first: a deferred transaction's upgrade fails at once, whatever the
-        // busy timeout, with SQLITE_BUSY while another connection (the previous
-        // version during a rolling update) holds the lock, or
-        // SQLITE_BUSY_SNAPSHOT when one committed since the read.
+        // first (see `Database::begin_write`).
         let mut tx = self
             .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
+            .begin_write()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         // Two BaseItems references have no `ON DELETE CASCADE`: an extra's
         // `OwnerId`, and `LinkedChildren` (the item as a playlist or
         // collection and as a member). The closure holds every row either
         // points at, and the links are cleared below, so nothing dangles at
         // commit; deferring the checks to it lets the rows go in any order.
-        sqlx::query("PRAGMA defer_foreign_keys = ON")
-            .execute(&mut *tx)
+        let defer = match tx.dialect() {
+            DbDialect::Sqlite => "PRAGMA defer_foreign_keys = ON",
+            DbDialect::Postgres => "SET CONSTRAINTS ALL DEFERRED",
+        };
+        tx.execute(&Sql::new(defer))
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         let closure: Vec<String> = deletion_closure_rows(&mut tx, &given).await?;
         detach_user_data(&mut tx, &closure).await?;
         // The persons the closure credits, read before the delete cascades
         // their credit rows away (upstream `:147`); those left with no credit
         // go after it (`:154`).
-        let credited: Vec<String> = sqlx::query_scalar(CLOSURE_CREDITS_SQL)
-            .bind(
+        let credited: Vec<String> = {
+            let dialect = tx.dialect();
+            let text = match dialect {
+                DbDialect::Sqlite => CLOSURE_CREDITS_SQL.to_owned(),
+                DbDialect::Postgres => format!(
+                    r#"SELECT DISTINCT "PeopleId" FROM "PeopleBaseItemMap"
+                       WHERE "ItemId" IN ({})"#,
+                    json_array_values("?1", dialect, "text")
+                ),
+            };
+            let mut query = Sql::new(text);
+            query.bind(Value::Text(
                 serde_json::to_string(&closure)
                     .map_err(|e| ServiceError::Backend(e.to_string()))?,
-            )
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            ));
+            tx.fetch_all(&query)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?
+                .iter()
+                .filter_map(|row| row.text("PeopleId").map(str::to_owned))
+                .collect()
+        };
         // A playlist or collection that loses a member needs no `Data`
         // re-sync: 12.0 keeps membership out of `Data` (`[JsonIgnore]`), and
         // the playlist keys it does hold are not changed by a delete.
         for chunk in closure.chunks(ferrofin_db::BATCH_BIND_CHUNK) {
             let ids = ferrofin_db::numbered_placeholders(1..=chunk.len());
-            for sql in [
+            for text in [
                 format!(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" IN ({ids})"#),
                 format!(r#"DELETE FROM "LinkedChildren" WHERE "ChildId" IN ({ids})"#),
                 // No foreign key from these four reaches `BaseItems`, so
@@ -3319,33 +3332,37 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
                 format!(r#"DELETE FROM "MediaSegments" WHERE "ItemId" IN ({ids})"#),
                 format!(r#"DELETE FROM "TrickplayInfos" WHERE "ItemId" IN ({ids})"#),
             ] {
-                let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+                let mut query = Sql::new(text);
                 for id in chunk {
-                    query = query.bind(id);
+                    query.bind(Value::Text(id.clone()));
                 }
-                query.execute(&mut *tx).await.map_err(db_err)?;
+                tx.execute(&query)
+                    .await
+                    .map_err(|e| ServiceError::Backend(e.to_string()))?;
             }
         }
         // Deepest first: a row's descendants were found after it.
         for chunk in closure.rchunks(ferrofin_db::BATCH_BIND_CHUNK) {
-            let sql = format!(
+            let mut query = Sql::new(format!(
                 r#"DELETE FROM "BaseItems" WHERE "Id" IN ({})"#,
                 ferrofin_db::numbered_placeholders(1..=chunk.len())
-            );
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+            ));
             for id in chunk {
-                query = query.bind(id);
+                query.bind(Value::Text(id.clone()));
             }
-            query.execute(&mut *tx).await.map_err(db_err)?;
+            tx.execute(&query)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
         }
         // The deleted rows' `ItemValuesMap` rows went with them (`ON DELETE
         // CASCADE`); the values nothing maps to any more go too.
-        sqlx::query(PRUNE_ORPHAN_ITEM_VALUES_SQL)
-            .execute(&mut *tx)
+        tx.execute(&Sql::new(PRUNE_ORPHAN_ITEM_VALUES_SQL))
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         crate::people_repository::delete_credits_without_mapping(&mut tx, &credited).await?;
-        tx.commit().await.map_err(db_err)?;
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         note_written(&self.db, &closure, false);
         Ok(closure
             .iter()
@@ -3362,20 +3379,28 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         if given.is_empty() {
             return Ok(Vec::new());
         }
-        let mut conn = self.db.pool().acquire().await.map_err(db_err)?;
+        let mut conn = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         let closure = deletion_closure_rows(&mut conn, &given).await?;
         let mut rows: HashMap<String, BaseItemEntity> = HashMap::with_capacity(closure.len());
         for chunk in closure.chunks(ferrofin_db::BATCH_BIND_CHUNK) {
-            let sql = format!(
+            let mut query = Sql::new(format!(
                 r#"SELECT * FROM "BaseItems" WHERE "Id" IN ({})"#,
                 ferrofin_db::numbered_placeholders(1..=chunk.len())
-            );
-            let mut query = sqlx::query_as::<_, BaseItemEntity>(sqlx::AssertSqlSafe(sql.as_str()));
+            ));
             for id in chunk {
-                query = query.bind(id);
+                query.bind(Value::Text(id.clone()));
             }
-            for row in query.fetch_all(&mut *conn).await.map_err(db_err)? {
-                rows.insert(row.id.clone(), row);
+            for row in conn
+                .fetch_all(&query)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?
+            {
+                let entity = BaseItemEntity::from_db_row(&row);
+                rows.insert(entity.id.clone(), entity);
             }
         }
         Ok(closure.iter().filter_map(|id| rows.remove(id)).collect())
@@ -3390,7 +3415,11 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         if given.is_empty() {
             return Ok(Vec::new());
         }
-        let mut conn = self.db.pool().acquire().await.map_err(db_err)?;
+        let mut conn = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(deletion_closure_rows(&mut conn, &given)
             .await?
             .iter()
@@ -7835,22 +7864,28 @@ pub(crate) fn child_links_sql(n: usize) -> String {
 /// delete_items`] runs it inside its transaction, and
 /// [`ItemPersistenceService::deletion_closure`] on a pooled reader.
 async fn deletion_closure_rows(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     given: &[String],
 ) -> Result<Vec<String>, ServiceError> {
     let mut closure: Vec<String> = Vec::new();
     let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
     for chunk in given.chunks(ferrofin_db::BATCH_BIND_CHUNK) {
-        let sql = format!(
+        let sql = Sql::new(format!(
             r#"SELECT "Id" FROM "BaseItems" WHERE "Id" IN ({})"#,
             ferrofin_db::numbered_placeholders(1..=chunk.len())
-        );
-        let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql.as_str()));
+        ));
+        let mut query = sql;
         for id in chunk {
-            query = query.bind(id);
+            query.bind(Value::Text(id.clone()));
         }
-        for id in query.fetch_all(&mut *conn).await.map_err(db_err)? {
-            if known.insert(id.clone()) {
+        for row in conn
+            .fetch_all(&query)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+        {
+            if let Some(id) = row.text("Id").map(str::to_owned)
+                && known.insert(id.clone())
+            {
                 closure.push(id);
             }
         }
@@ -7859,14 +7894,20 @@ async fn deletion_closure_rows(
     while !frontier.is_empty() {
         let mut next = Vec::new();
         for chunk in frontier.chunks(ferrofin_db::BATCH_BIND_CHUNK) {
-            let sql = child_links_sql(chunk.len());
-            let mut query = sqlx::query_as::<_, ChildLinkRow>(sqlx::AssertSqlSafe(sql.as_str()));
+            let mut query = Sql::new(child_links_sql(chunk.len()));
             for id in chunk {
-                query = query.bind(id);
+                query.bind(Value::Text(id.clone()));
             }
-            for (id, ..) in query.fetch_all(&mut *conn).await.map_err(db_err)? {
+            for row in conn
+                .fetch_all(&query)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?
+            {
                 // Only ids not seen yet go on, so ownership cycles end.
-                if id != PLACEHOLDER_ID && known.insert(id.clone()) {
+                if let Some(id) = row.text("Id").map(str::to_owned)
+                    && id != PLACEHOLDER_ID
+                    && known.insert(id.clone())
+                {
                     next.push(id);
                 }
             }
