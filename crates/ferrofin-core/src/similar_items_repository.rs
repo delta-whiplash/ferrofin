@@ -799,14 +799,14 @@ mod tests {
         note(&mut out, "by tmdb", by_tmdb);
 
         // ASCII case-insensitive on the value, on both backends.
-        let by_imdb: Vec<(String, String)> = repository
+        let folded_hits: Vec<(String, String)> = repository
             .items_with_provider_values("Imdb", &["TT-SEED".to_owned()])
             .await
             .expect("by imdb")
             .into_iter()
             .map(|(id, value)| (id.to_string(), value))
             .collect();
-        note(&mut out, "by imdb folded", by_imdb);
+        note(&mut out, "by imdb folded", folded_hits);
 
         note(
             &mut out,
