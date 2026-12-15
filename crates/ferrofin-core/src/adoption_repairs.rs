@@ -10277,8 +10277,10 @@ pub async fn rebase_program_data_paths(
 struct RebasePlan {
     /// The previous program-data directories.
     from: Vec<String>,
-    /// `(index into PATH_COLUMNS, rowid, stored path, new path)`.
-    rewrites: Vec<(usize, i64, String, String)>,
+    /// `(index into PATH_COLUMNS, row key, stored path, new path)`: the key
+    /// is the rowid on SQLite and a JSON array of the primary-key values on
+    /// PostgreSQL (which has no rowid).
+    rewrites: Vec<(usize, String, String, String)>,
 }
 
 /// The previous directories and each row's rewrite, or `None` when nothing
@@ -10292,12 +10294,12 @@ async fn plan_rebase(
     if previous.is_empty() {
         return Ok(None);
     }
-    // Keyed by column and rowid: a row under two nested previous directories
-    // is found twice and rewritten once.
+    // Keyed by column and row key: a row under two nested previous
+    // directories is found twice and rewritten once.
     let mut stored = BTreeMap::new();
     for (column, (table, name)) in PATH_COLUMNS.into_iter().enumerate() {
-        for (rowid, path) in rows_to_check(db, table, name, &previous).await? {
-            stored.insert((column, rowid), path);
+        for (key, path) in rows_to_check(db, table, name, &previous).await? {
+            stored.insert((column, key), path);
         }
     }
     // One line before the file checks, which on slow storage can take a while.
@@ -10308,13 +10310,13 @@ async fn plan_rebase(
     );
     let (checked_dirs, checked_previous) = (dirs.clone(), previous.clone());
     // `try_exists` per row: the blocking pool, not a runtime worker.
-    let rewrites: Vec<(usize, i64, String, String)> = tokio::task::spawn_blocking(move || {
+    let rewrites: Vec<(usize, String, String, String)> = tokio::task::spawn_blocking(move || {
         stored
             .into_iter()
-            .filter_map(|((column, rowid), path)| {
+            .filter_map(|((column, key), path)| {
                 let profile = PATH_COLUMNS[column].0 == PROFILE_IMAGE_TABLE;
                 rebased_path(&path, &checked_previous, &checked_dirs, profile)
-                    .map(|to| (column, rowid, path, to))
+                    .map(|to| (column, key, path, to))
             })
             .collect()
     })
@@ -10344,14 +10346,63 @@ async fn apply_rebase(db: &Database, plan: &RebasePlan) -> Result<Option<Rebased
     }))
 }
 
-/// Writes `rewrites`, `(index into columns, rowid, stored path, new path)`,
+/// The primary-key columns of a path-bearing table, for PostgreSQL rows
+/// (which have no rowid to key a rewrite by).
+fn path_key_columns(table: &str) -> &'static [&'static str] {
+    match table {
+        "Chapters" => &["ItemId", "ChapterIndex"],
+        "MediaStreamInfos" => &["ItemId", "StreamIndex"],
+        _ => &["Id"],
+    }
+}
+
+/// A PostgreSQL row key as a JSON array of its primary-key values.
+fn encode_path_key(values: &[DbValue]) -> String {
+    let values: Vec<Value> = values
+        .iter()
+        .map(|value| match value {
+            DbValue::Null => Value::Null,
+            DbValue::Integer(integer) => Value::from(*integer),
+            DbValue::Real(real) => {
+                serde_json::Number::from_f64(*real).map_or(Value::Null, Value::Number)
+            }
+            DbValue::Text(text) => Value::String(text.clone()),
+            DbValue::Blob(blob) => Value::String(String::from_utf8_lossy(blob).into_owned()),
+        })
+        .collect();
+    Value::Array(values).to_string()
+}
+
+/// The inverse of [`encode_path_key`].
+fn decode_path_key(key: &str) -> Vec<DbValue> {
+    serde_json::from_str::<Value>(key)
+        .ok()
+        .and_then(|value| value.as_array().cloned())
+        .map_or_default(|values| {
+            values
+                .iter()
+                .map(|value| match value {
+                    Value::Number(number) => {
+                        number.as_i64().map_or(DbValue::Null, DbValue::Integer)
+                    }
+                    Value::String(text) => DbValue::Text(text.clone()),
+                    _ => DbValue::Null,
+                })
+                .collect()
+        })
+}
+
+/// Writes `rewrites`, `(index into columns, row key, stored path, new path)`,
 /// in one transaction, each only where its row still holds the stored path:
 /// a row saved since it was read keeps its value. Returns the rows written.
 async fn rewrite_paths(
     db: &Database,
     columns: &[(&str, &str)],
-    rewrites: &[(usize, i64, String, String)],
+    rewrites: &[(usize, String, String, String)],
 ) -> Result<u64, ServiceError> {
+    if db.dialect() == ferrofin_db::backend::DbDialect::Postgres {
+        return rewrite_paths_postgres(db, columns, rewrites).await;
+    }
     // One statement per column, not per row, keeps the write lock short (the
     // other version waits 30 s for it): each column's rewrites go into a
     // temporary table keyed by rowid, and the column is updated from it.
@@ -10372,7 +10423,11 @@ async fn rewrite_paths(
         let moves: Vec<(i64, &str, &str)> = rewrites
             .iter()
             .filter(|(of, ..)| *of == column)
-            .map(|(_, rowid, from, to)| (*rowid, from.as_str(), to.as_str()))
+            .filter_map(|(_, key, from, to)| {
+                key.parse::<i64>()
+                    .ok()
+                    .map(|rowid| (rowid, from.as_str(), to.as_str()))
+            })
             .collect();
         if moves.is_empty() {
             continue;
@@ -10412,6 +10467,46 @@ async fn rewrite_paths(
     Ok(rows)
 }
 
+/// [`rewrite_paths`] on PostgreSQL: one compare-and-set statement per row,
+/// keyed by the table's primary key (there is no rowid to join a temp table
+/// on).
+async fn rewrite_paths_postgres(
+    db: &Database,
+    columns: &[(&str, &str)],
+    rewrites: &[(usize, String, String, String)],
+) -> Result<u64, ServiceError> {
+    let mut tx = db
+        .begin_write()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut rows = 0u64;
+    for (column_index, key, from, to) in rewrites {
+        let Some(&(table, name)) = columns.get(*column_index) else {
+            continue;
+        };
+        let key_columns = path_key_columns(table);
+        let key_values = decode_path_key(key);
+        let mut text = format!(r#"UPDATE "{table}" SET "{name}" = ?1 WHERE "{name}" = ?2"#);
+        for (index, key_column) in key_columns.iter().enumerate() {
+            text.push_str(&format!(r#" AND "{key_column}" = ?{}"#, index + 3));
+        }
+        let mut sql = Sql::new(text);
+        sql.bind(DbValue::Text(to.clone()))
+            .bind(DbValue::Text(from.clone()));
+        for value in &key_values {
+            sql.bind(value.clone());
+        }
+        rows += tx
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    }
+    tx.commit()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    Ok(rows)
+}
+
 /// The previous program-data directories the database's rows still name.
 ///
 /// Each is read from a row whose id survives a move, by the place that row's
@@ -10441,16 +10536,46 @@ async fn previous_program_data_dirs(
     let aggregate = crate::item_type_lookup::aggregate_folder_id(derivation, &dirs.root);
     let user_root =
         crate::item_type_lookup::user_root_folder_id(derivation, &user_views.to_string_lossy());
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        r#"SELECT "Id", "Path" FROM "BaseItems"
-           WHERE ("Id" IN (?1, ?2) OR "Type" = ?3) AND "Path" IS NOT NULL"#,
-    )
-    .bind(aggregate.map(guid_to_db))
-    .bind(user_root.map(guid_to_db))
-    .bind(stored_type_name(BaseItemKind::CollectionFolder))
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)?;
+    let rows: Vec<(String, String)> = {
+        let mut connection = db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(
+            r#"SELECT "Id", "Path" FROM "BaseItems"
+               WHERE ("Id" IN (?1, ?2) OR "Type" = ?3) AND "Path" IS NOT NULL"#,
+        );
+        for value in [aggregate.map(guid_to_db), user_root.map(guid_to_db)] {
+            match value {
+                Some(value) => {
+                    sql.bind(DbValue::Text(value));
+                }
+                None => {
+                    sql.bind_typed(DbValue::Null, "text");
+                }
+            }
+        }
+        match stored_type_name(BaseItemKind::CollectionFolder) {
+            Some(kind) => {
+                sql.bind(DbValue::Text(kind.to_owned()));
+            }
+            None => {
+                sql.bind_typed(DbValue::Null, "text");
+            }
+        }
+        connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .map(|row| {
+                (
+                    row.text("Id").unwrap_or_default().to_owned(),
+                    row.text("Path").unwrap_or_default().to_owned(),
+                )
+            })
+            .collect()
+    };
     let mut previous = BTreeSet::new();
     for (id, path) in rows {
         let (Ok(id), path) = (Uuid::parse_str(&id), Path::new(&path)) else {
@@ -10489,39 +10614,81 @@ async fn previous_program_data_dirs(
     Ok(previous.into_iter().collect())
 }
 
-/// The `(rowid, path)` rows of `table.column` that may move: those under a
-/// `previous` directory, and every profile image (its old configuration
+/// The `(row key, path)` rows of `table.column` that may move: those under
+/// a `previous` directory, and every profile image (its old configuration
 /// directory need not have been under program data, as Debian's
-/// `/etc/jellyfin` is not).
+/// `/etc/jellyfin` is not). The key is the rowid on SQLite and a JSON array
+/// of the primary-key values on PostgreSQL.
 async fn rows_to_check(
     db: &Database,
     table: &str,
     column: &str,
     previous: &[String],
-) -> Result<Vec<(i64, String)>, ServiceError> {
+) -> Result<Vec<(String, String)>, ServiceError> {
     // Table and column names come from `PATH_COLUMNS`; the directory is bound.
-    if table == PROFILE_IMAGE_TABLE {
-        return sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            r#"SELECT rowid, "{column}" FROM "{table}" WHERE "{column}" IS NOT NULL"#
-        )))
-        .fetch_all(db.pool())
+    let mut connection = db
+        .acquire()
         .await
-        .map_err(db_err);
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let dialect = connection.dialect();
+    let key_columns = path_key_columns(table);
+    let select_keys = match dialect {
+        ferrofin_db::backend::DbDialect::Sqlite => "rowid".to_owned(),
+        ferrofin_db::backend::DbDialect::Postgres => key_columns
+            .iter()
+            .map(|key| format!(r#""{key}""#))
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    let read_rows = |rows: Vec<DbRow>| -> Vec<(String, String)> {
+        rows.iter()
+            .filter_map(|row| {
+                let path = row.text(column)?.to_owned();
+                let key = match dialect {
+                    ferrofin_db::backend::DbDialect::Sqlite => match row.at(0) {
+                        // By position: an INTEGER PRIMARY KEY table aliases
+                        // its rowid to that column's name.
+                        Some(DbValue::Integer(rowid)) => rowid.to_string(),
+                        _ => return None,
+                    },
+                    ferrofin_db::backend::DbDialect::Postgres => {
+                        let values: Vec<DbValue> = key_columns
+                            .iter()
+                            .map(|key| row.get(key).cloned().unwrap_or(DbValue::Null))
+                            .collect();
+                        encode_path_key(&values)
+                    }
+                };
+                Some((key, path))
+            })
+            .collect()
+    };
+    if table == PROFILE_IMAGE_TABLE {
+        let sql = Sql::new(format!(
+            r#"SELECT {select_keys}, "{column}" FROM "{table}" WHERE "{column}" IS NOT NULL"#
+        ));
+        let rows = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mapped = read_rows(rows);
+        return Ok(mapped);
     }
     let mut found = Vec::new();
     for old in previous {
         // Paths below the directory (never the directory itself, which names
         // none of its subdirectories): `/var/lib/jellyfin/`, or `/` for the root.
         let below = format!("{}/", old.trim_end_matches('/'));
-        let rows: Vec<(i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            r#"SELECT rowid, "{column}" FROM "{table}"
+        let mut sql = Sql::new(format!(
+            r#"SELECT {select_keys}, "{column}" FROM "{table}"
                WHERE substr("{column}", 1, length(?1)) = ?1"#
-        )))
-        .bind(below)
-        .fetch_all(db.pool())
-        .await
-        .map_err(db_err)?;
-        found.extend(rows);
+        ));
+        sql.bind(DbValue::Text(below));
+        let rows = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        found.extend(read_rows(rows));
     }
     Ok(found)
 }
@@ -10676,6 +10843,12 @@ async fn reverse_virtual_paths_in_partitions(
         "storing the item and stream paths under the data and metadata directories \
          as %AppDataPath% and %MetadataPath%"
     );
+    if db.dialect() == ferrofin_db::backend::DbDialect::Postgres {
+        let rewritten =
+            reverse_virtual_paths_postgres(db, paths, partition, &data, &metadata).await?;
+        done(db, KEY).await?;
+        return Ok(rewritten);
+    }
     let mut rewritten = 0;
     for (column, (table, name)) in VIRTUAL_PATH_COLUMNS.into_iter().enumerate() {
         let sql = virtual_path_candidates_sql(table, name);
@@ -10688,25 +10861,48 @@ async fn reverse_virtual_paths_in_partitions(
             let end = format!("{dir}]");
             let mut cursor = (dir.to_owned(), i64::MIN);
             loop {
-                let rows: Vec<(i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
-                    .bind(&cursor.0)
-                    .bind(cursor.1)
-                    .bind(&end)
-                    .bind(partition)
-                    .fetch_all(db.pool())
-                    .await
-                    .map_err(db_err)?;
+                let rows: Vec<(i64, String)> = {
+                    let mut connection = db
+                        .acquire()
+                        .await
+                        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+                    let mut query = Sql::new(sql.as_str());
+                    query
+                        .bind(DbValue::Text(cursor.0.clone()))
+                        .bind(DbValue::Integer(cursor.1))
+                        .bind(DbValue::Text(end.clone()))
+                        .bind(DbValue::Integer(partition));
+                    connection
+                        .fetch_all(&query)
+                        .await
+                        .map_err(|e| ServiceError::Backend(e.to_string()))?
+                        .iter()
+                        .map(|row| {
+                            (
+                                match row.at(0) {
+                                    Some(DbValue::Integer(rowid)) => *rowid,
+                                    _ => 0,
+                                },
+                                row.text(name).unwrap_or_default().to_owned(),
+                            )
+                        })
+                        .collect()
+                };
                 let more = i64::try_from(rows.len()).is_ok_and(|read| read >= partition);
                 let Some((last, last_path)) = rows.last() else {
                     break;
                 };
                 cursor = (last_path.clone(), *last);
-                let rewrites: Vec<(usize, i64, String, String)> = rows
+                let rewrites: Vec<(usize, String, String, String)> = rows
                     .into_iter()
                     .filter_map(|(rowid, stored)| {
                         let reversed = paths.reverse(&stored);
-                        (reversed != stored && paths.expand(&reversed) == stored)
-                            .then_some((column, rowid, stored, reversed))
+                        (reversed != stored && paths.expand(&reversed) == stored).then_some((
+                            column,
+                            rowid.to_string(),
+                            stored,
+                            reversed,
+                        ))
                     })
                     .collect();
                 if !rewrites.is_empty() {
@@ -10719,6 +10915,110 @@ async fn reverse_virtual_paths_in_partitions(
         }
     }
     done(db, KEY).await?;
+    Ok(rewritten)
+}
+
+/// [`reverse_stored_virtual_paths`] on PostgreSQL: the same range walk in
+/// `(path, primary key)` order, the key standing in for the rowid.
+async fn reverse_virtual_paths_postgres(
+    db: &Database,
+    paths: &VirtualPathExpander,
+    partition: i64,
+    data: &str,
+    metadata: &str,
+) -> Result<u64, ServiceError> {
+    let mut rewritten = 0u64;
+    for (column, (table, name)) in VIRTUAL_PATH_COLUMNS.into_iter().enumerate() {
+        let key_columns = path_key_columns(table);
+        let key_list = key_columns
+            .iter()
+            .map(|key| format!(r#""{key}""#))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for dir in [data, metadata] {
+            let dir = dir.trim_end_matches(['/', '\\']);
+            let end = format!("{dir}]");
+            // Cursor: the last path read and its key values; the minimum key
+            // (empty text, then the smallest integer) starts the walk.
+            let mut cursor_path = dir.to_owned();
+            let mut cursor_key: Vec<DbValue> = key_columns
+                .iter()
+                .map(|key| {
+                    if *key == "StreamIndex" {
+                        DbValue::Integer(i64::MIN)
+                    } else {
+                        DbValue::Text(String::new())
+                    }
+                })
+                .collect();
+            loop {
+                let tuple_keys = std::iter::once(format!(r#""{name}""#))
+                    .chain(key_columns.iter().map(|key| format!(r#""{key}""#)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let tuple_binds = (1..=cursor_key.len() + 1)
+                    .map(|index| format!("?{index}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let end_bind = cursor_key.len() + 2;
+                let limit_bind = end_bind + 1;
+                let mut connection = db
+                    .acquire()
+                    .await
+                    .map_err(|e| ServiceError::Backend(e.to_string()))?;
+                let mut sql = Sql::new(format!(
+                    r#"SELECT {key_list}, "{name}" FROM "{table}"
+                       WHERE "{name}" >= ?1 AND ({tuple_keys}) > ({tuple_binds})
+                         AND "{name}" < ?{end_bind}
+                       ORDER BY "{name}", {key_list} LIMIT ?{limit_bind}"#
+                ));
+                sql.bind(DbValue::Text(cursor_path.clone()));
+                for value in &cursor_key {
+                    sql.bind(value.clone());
+                }
+                sql.bind(DbValue::Text(end.clone()))
+                    .bind(DbValue::Integer(partition));
+                let rows = connection
+                    .fetch_all(&sql)
+                    .await
+                    .map_err(|e| ServiceError::Backend(e.to_string()))?;
+                drop(connection);
+                let more = i64::try_from(rows.len()).is_ok_and(|read| read >= partition);
+                let Some(last) = rows.last() else {
+                    break;
+                };
+                cursor_path = last.text(name).unwrap_or_default().to_owned();
+                cursor_key = key_columns
+                    .iter()
+                    .map(|key| last.get(key).cloned().unwrap_or(DbValue::Null))
+                    .collect();
+                let rewrites: Vec<(usize, String, String, String)> = rows
+                    .iter()
+                    .filter_map(|row| {
+                        let stored = row.text(name)?.to_owned();
+                        let reversed = paths.reverse(&stored);
+                        (reversed != stored && paths.expand(&reversed) == stored).then_some((
+                            column,
+                            encode_path_key(
+                                &key_columns
+                                    .iter()
+                                    .map(|key| row.get(key).cloned().unwrap_or(DbValue::Null))
+                                    .collect::<Vec<_>>(),
+                            ),
+                            stored,
+                            reversed,
+                        ))
+                    })
+                    .collect();
+                if !rewrites.is_empty() {
+                    rewritten += rewrite_paths(db, &VIRTUAL_PATH_COLUMNS, &rewrites).await?;
+                }
+                if !more {
+                    break;
+                }
+            }
+        }
+    }
     Ok(rewritten)
 }
 
@@ -10809,6 +11109,97 @@ fn has_subtitles_update_sql() -> String {
     )
 }
 
+/// [`store_has_subtitles_in_partitions`] on PostgreSQL: keyset partitions
+/// by `Id` (there is no rowid range) and the key set in Rust, so a `Data`
+/// that does not parse as a JSON object is left alone exactly as the
+/// SQLite statement leaves it.
+async fn store_has_subtitles_postgres(db: &Database, partition: i64) -> Result<u64, ServiceError> {
+    let videos = crate::extra_owners_repository::VIDEO_TYPES;
+    let subtitle_type = i64::from(i32::from(
+        ferrofin_db::enums::MediaStreamTypeEntity::Subtitle,
+    ));
+    let mut stored = 0u64;
+    let mut cursor = String::new();
+    loop {
+        let mut tx = db
+            .begin_write()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut read = Sql::new(format!(
+            r#"SELECT "Id", "Data",
+                      EXISTS (SELECT 1 FROM "MediaStreamInfos" s
+                              WHERE s."ItemId" = "BaseItems"."Id"
+                                AND s."StreamType" = ?2) AS "HasSubtitle"
+               FROM "BaseItems"
+               WHERE "Type" IN ({videos}) AND "Id" > ?1
+               ORDER BY "Id" LIMIT ?3"#
+        ));
+        read.bind(DbValue::Text(cursor.clone()))
+            .bind(DbValue::Integer(subtitle_type))
+            .bind(DbValue::Integer(partition));
+        let rows = tx
+            .fetch_all(&read)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let Some(last) = rows.last() else {
+            tx.commit()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            break;
+        };
+        cursor = last.text("Id").unwrap_or_default().to_owned();
+        let more = i64::try_from(rows.len()).is_ok_and(|read| read >= partition);
+        for row in &rows {
+            let (Some(id), has) = (
+                row.text("Id"),
+                row.integer("HasSubtitle").is_some_and(|value| value != 0),
+            ) else {
+                continue;
+            };
+            let text = row.text("Data").unwrap_or_default();
+            let mut value: Value = if text.is_empty() {
+                Value::Object(Map::new())
+            } else {
+                match serde_json::from_str::<Value>(text) {
+                    Ok(value) if value.is_object() => value,
+                    _ => continue,
+                }
+            };
+            let Some(object) = value.as_object_mut() else {
+                continue;
+            };
+            if matches!(
+                object.get("HasSubtitles"),
+                Some(
+                    Value::Bool(_)
+                        | Value::Number(_)
+                        | Value::String(_)
+                        | Value::Array(_)
+                        | Value::Object(_)
+                )
+            ) {
+                continue;
+            }
+            object.insert("HasSubtitles".to_owned(), Value::Bool(has));
+            let mut update = Sql::new(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#);
+            update
+                .bind(DbValue::Text(id.to_owned()))
+                .bind(DbValue::Text(value.to_string()));
+            stored += tx
+                .execute(&update)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        if !more {
+            break;
+        }
+    }
+    Ok(stored)
+}
+
 /// [`store_has_subtitles`], `partition` rowids per write.
 async fn store_has_subtitles_in_partitions(
     db: &Database,
@@ -10816,6 +11207,11 @@ async fn store_has_subtitles_in_partitions(
 ) -> Result<u64, ServiceError> {
     if !once(db, HAS_SUBTITLES_STORED).await? {
         return Ok(0);
+    }
+    if db.dialect() == ferrofin_db::backend::DbDialect::Postgres {
+        let stored = store_has_subtitles_postgres(db, partition).await?;
+        done(db, HAS_SUBTITLES_STORED).await?;
+        return Ok(stored);
     }
     let (first, last): (Option<i64>, Option<i64>) = sqlx::query_as(
         r#"SELECT (SELECT min(rowid) FROM "BaseItems"), (SELECT max(rowid) FROM "BaseItems")"#,
