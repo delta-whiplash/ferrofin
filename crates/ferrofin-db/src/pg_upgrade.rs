@@ -460,11 +460,14 @@ async fn reconcile_checks(conn: &mut PgConnection, name: &str, target: &Table) -
 /// comparison with SQLite's expression.
 fn normalized_check(definition: &str) -> String {
     let trimmed = definition.trim();
-    let without_keyword = if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("CHECK") {
-        &trimmed[5..]
-    } else {
-        trimmed
-    };
+    // `get(..5)` rather than `&trimmed[..5]`: the slice panics when a
+    // multibyte character straddles byte 5. Strip the matched prefix itself
+    // (in whatever case it was written) rather than a fixed byte offset.
+    let without_keyword = trimmed
+        .get(..5)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("CHECK"))
+        .and_then(|prefix| trimmed.strip_prefix(prefix))
+        .unwrap_or(trimmed);
     normalize_definition(without_keyword)
 }
 
@@ -763,5 +766,28 @@ mod tests {
             normalized_check("CHECK ((kind = ANY (ARRAY['a'::text, 'b'::text])))"),
             normalize_definition("kind IN ('a', 'b')")
         );
+    }
+
+    #[test]
+    fn a_check_keyword_is_stripped_case_insensitively() {
+        assert_eq!(
+            normalized_check("check ((x > 0))"),
+            normalize_definition("x > 0")
+        );
+        assert_eq!(normalized_check("CHECK"), normalize_definition(""));
+    }
+
+    #[test]
+    fn a_multibyte_prefix_straddling_byte_five_does_not_panic() {
+        // Three `é`s are six bytes: byte 5 falls inside the third one, where
+        // the old `&trimmed[..5]` panicked.
+        let definition = "ééé ((x > 0))";
+        assert_eq!(
+            normalized_check(definition),
+            normalize_definition(definition)
+        );
+        // Shorter than five bytes, and a multibyte start alike, are left whole.
+        assert_eq!(normalized_check("éé"), normalize_definition("éé"));
+        assert_eq!(normalized_check(""), normalize_definition(""));
     }
 }
