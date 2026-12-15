@@ -183,8 +183,8 @@ pub async fn has_permission(
 ///
 /// `Permissions` has no unique index on `(UserId, Kind)`, so this mirrors the
 /// C# "find then update-or-insert" as an `UPDATE` followed by a conditional
-/// `INSERT` (each on its own pooled connection — the pair is idempotent, so it
-/// needs no surrounding transaction).
+/// `INSERT` ([`set_permission_tx`] on one neutral writer connection — the pair
+/// is idempotent, so it needs no surrounding transaction).
 ///
 /// `RowVersion` follows EF's concurrency token (`JellyfinDbContext.
 /// HandleConcurrencyToken`): a new row starts at 0, and the `UPDATE` adds 1
@@ -199,34 +199,11 @@ pub async fn set_permission(
     kind: PermissionKind,
     value: bool,
 ) -> Result<(), ServiceError> {
-    let pool = db.writer();
-    sqlx::query(
-        r#"UPDATE "Permissions" SET "Value" = ?3, "RowVersion" = "RowVersion" + 1
-           WHERE "UserId" = ?1 AND "Kind" = ?2 AND "Value" IS NOT ?3"#,
-    )
-    .bind(user_id)
-    .bind(i32::from(kind))
-    .bind(value)
-    .execute(pool)
-    .await
-    .map_err(db_err)?;
-
-    let inserted = sqlx::query(
-        r#"INSERT INTO "Permissions" ("Kind", "RowVersion", "UserId", "Value")
-           SELECT ?2, 0, ?1, ?3
-           WHERE NOT EXISTS (
-               SELECT 1 FROM "Permissions" WHERE "UserId" = ?1 AND "Kind" = ?2
-           )"#,
-    )
-    .bind(user_id)
-    .bind(i32::from(kind))
-    .bind(value)
-    .execute(pool)
-    .await
-    .map_err(db_err);
+    let mut conn = db.acquire_writer().await.map_err(|e| db_err(e.into()))?;
+    let result = set_permission_tx(&mut conn, user_id, kind, value).await;
     // Whatever the second statement did: the first may already have changed the row.
     db.invalidate_user_policy(user_id);
-    inserted.map(drop)
+    result
 }
 
 /// Reads a list-valued preference, split on the delimiter (C# `GetPreference`).
