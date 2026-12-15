@@ -51,9 +51,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::playback::TrickplayInfoEntity;
+use ferrofin_db::executor::DbRow;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::transfer::Value as DbValue;
 use ferrofin_model::configuration::{LibraryOptions, TrickplayOptions};
 use ferrofin_model::entities::{MediaStreamType, VideoType};
 use ferrofin_model::entities_media::MediaStream;
@@ -133,6 +136,23 @@ impl PassSettings {
     fn encode(&self) -> Result<String, ServiceError> {
         serde_json::to_string(self).map_err(ServiceError::backend_source)
     }
+}
+
+/// One `TrickplayInfos` row from a neutral row.
+fn trickplay_info_row(row: &DbRow) -> Result<TrickplayInfoEntity, ServiceError> {
+    let missing = || ServiceError::Backend("a TrickplayInfos row lost a column".to_owned());
+    let int32 =
+        |name: &str| i32::try_from(row.integer(name).ok_or_else(&missing)?).map_err(|_| missing());
+    Ok(TrickplayInfoEntity {
+        item_id: row.text("ItemId").ok_or_else(&missing)?.to_owned(),
+        width: int32("Width")?,
+        bandwidth: int32("Bandwidth")?,
+        height: int32("Height")?,
+        interval: int32("Interval")?,
+        thumbnail_count: int32("ThumbnailCount")?,
+        tile_height: int32("TileHeight")?,
+        tile_width: int32("TileWidth")?,
+    })
 }
 
 /// The concrete trickplay manager.
@@ -455,14 +475,25 @@ impl FerrofinTrickplayManager {
         &self,
         item_id: Uuid,
     ) -> Result<HashMap<i32, TrickplayInfoEntity>, ServiceError> {
-        let rows = sqlx::query_as::<_, TrickplayInfoEntity>(
-            r#"SELECT * FROM "TrickplayInfos" WHERE "ItemId" = ?1 ORDER BY "Width""#,
-        )
-        .bind(guid_to_db(item_id))
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
-        Ok(rows.into_iter().map(|r| (r.width, r)).collect())
+        let mut sql =
+            Sql::new(r#"SELECT * FROM "TrickplayInfos" WHERE "ItemId" = ?1 ORDER BY "Width""#);
+        sql.bind(DbValue::Text(guid_to_db(item_id)));
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let rows = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        Ok(rows
+            .iter()
+            .map(trickplay_info_row)
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .map(|r| (r.width, r))
+            .collect())
     }
 
     /// Deletes the stored trickplay row for one (item, width) pair.
