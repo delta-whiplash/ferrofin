@@ -1871,7 +1871,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
         // row would open to every caller as its owner (`decide_access`), and
         // no boot import could repair it.
         let written = async {
-            let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+            let mut tx = self.db.begin().await.map_err(|e| db_err(e.into()))?;
             crate::item_persistence_service::insert_named_item_in(
                 &mut tx,
                 id,
@@ -1889,16 +1889,16 @@ impl PlaylistManager for FerrofinPlaylistManager {
             // and the root (`ItemPersistenceService.cs:321-323`).
             crate::library_structure_repository::add_parent_chain_in(&mut tx, id, parent).await?;
             // The ownership meta row (C# `OwnerUserId`/`OpenAccess`).
-            sqlx::query(
+            let mut insert = Sql::new(
                 r#"INSERT INTO "FerrofinPlaylists" ("PlaylistId", "OwnerUserId", "OpenAccess")
                    VALUES (?1, ?2, ?3)"#,
-            )
-            .bind(guid_to_db(id))
-            .bind(guid_to_db(request.user_id))
-            .bind(i64::from(request.public.unwrap_or(false)))
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            );
+            insert.bind(Value::Text(guid_to_db(id)));
+            insert.bind(Value::Text(guid_to_db(request.user_id)));
+            insert.bind(Value::Integer(i64::from(request.public.unwrap_or(false))));
+            tx.execute(&insert)
+                .await
+                .map_err(|e| db_err(e.into()))?;
             // Seed the share list from the request (C# `Shares = options.Users`).
             item_data::add_listed_shares_in(
                 &mut tx,
@@ -1923,7 +1923,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
             item_data::sync_container_data_in(&mut tx, id).await?;
             // `Playlist.PlaylistMediaType`, which Jellyfin reads back from `Data`.
             item_data::set_data_key_in(&mut tx, id, "PlaylistMediaType", media_type).await?;
-            tx.commit().await.map_err(db_err)
+            tx.commit().await.map_err(|e| db_err(e.into()))
         }
         .await;
         if let Err(err) = written {
