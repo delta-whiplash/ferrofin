@@ -8285,22 +8285,30 @@ impl OwnedCopy {
 
 /// The provider ids of `ids`, each item's set sorted.
 async fn provider_id_sets(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     ids: &[Uuid],
 ) -> Result<HashMap<Uuid, Vec<(String, String)>>, ServiceError> {
     let mut sets: HashMap<Uuid, Vec<(String, String)>> = HashMap::new();
     for chunk in ids.chunks(ferrofin_db::BATCH_BIND_CHUNK) {
         let marks = ferrofin_db::numbered_placeholders(1..=chunk.len());
-        let sql = format!(
+        let mut query = Sql::new(format!(
             r#"SELECT "ItemId", "ProviderId", "ProviderValue" FROM "BaseItemProviders"
                WHERE "ItemId" IN ({marks})"#
-        );
-        let mut query = sqlx::query_as::<_, (String, String, String)>(sqlx::AssertSqlSafe(sql));
+        ));
         for id in chunk {
-            query = query.bind(guid_to_db(*id));
+            query.bind(Value::Text(guid_to_db(*id)));
         }
-        for (item, provider, value) in query.fetch_all(&mut *conn).await.map_err(db_err)? {
-            if let Ok(item) = Uuid::parse_str(&item) {
+        for row in conn
+            .fetch_all(&query)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+        {
+            if let Some(item) = row.text("ItemId").and_then(|id| Uuid::parse_str(id).ok())
+                && let (Some(provider), Some(value)) = (
+                    row.text("ProviderId").map(str::to_owned),
+                    row.text("ProviderValue").map(str::to_owned),
+                )
+            {
                 sets.entry(item).or_default().push((provider, value));
             }
         }
@@ -8398,7 +8406,7 @@ async fn write_item_images(
 /// `BaseItemRepository.QueryBuilding.cs:272-275`), but its ids are random
 /// per save, so that order is a shuffle.
 async fn image_rows(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     ids: &[Uuid],
 ) -> Result<
     HashMap<Uuid, Vec<ferrofin_db::entities::base_items::BaseItemImageInfoEntity>>,
@@ -8408,15 +8416,40 @@ async fn image_rows(
     let mut rows: HashMap<Uuid, Vec<BaseItemImageInfoEntity>> = HashMap::new();
     for chunk in ids.chunks(ferrofin_db::BATCH_BIND_CHUNK) {
         let marks = ferrofin_db::numbered_placeholders(1..=chunk.len());
-        let mut query = sqlx::query_as::<_, BaseItemImageInfoEntity>(sqlx::AssertSqlSafe(
-            crate::item_repository::images_of_items_sql(&marks),
-        ));
+        let sql_text = crate::item_repository::images_of_items_sql(&marks);
+        // PostgreSQL has no rowid: order by the id instead (see
+        // `listed_playlist_entries`).
+        let sql_text = match conn.dialect() {
+            DbDialect::Sqlite => sql_text,
+            DbDialect::Postgres => sql_text.replace(", rowid", r#", "Id""#),
+        };
+        let mut query = Sql::new(sql_text);
         for id in chunk {
-            query = query.bind(guid_to_db(*id));
+            query.bind(Value::Text(guid_to_db(*id)));
         }
-        for row in query.fetch_all(&mut *conn).await.map_err(db_err)? {
-            if let Ok(item) = Uuid::parse_str(&row.item_id) {
-                rows.entry(item).or_default().push(row);
+        for row in conn
+            .fetch_all(&query)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+        {
+            if let Some(item) = row.text("ItemId").and_then(|id| Uuid::parse_str(id).ok()) {
+                let entity = BaseItemImageInfoEntity {
+                    id: row.text("Id").unwrap_or_default().to_owned(),
+                    blurhash: match row.get("Blurhash") {
+                        Some(Value::Blob(blob)) => Some(blob.clone()),
+                        _ => None,
+                    },
+                    date_modified: ferrofin_db::store::opt_datetime_from_db(
+                        row.text("DateModified"),
+                    ),
+                    height: row.integer("Height").unwrap_or_default(),
+                    image_type: i32::try_from(row.integer("ImageType").unwrap_or_default())
+                        .unwrap_or_default(),
+                    item_id: row.text("ItemId").unwrap_or_default().to_owned(),
+                    path: row.text("Path").unwrap_or_default().to_owned(),
+                    width: row.integer("Width").unwrap_or_default(),
+                };
+                rows.entry(item).or_default().push(entity);
             }
         }
     }
@@ -8545,7 +8578,11 @@ async fn copy_owned_video_metadata(
         return Ok(0);
     }
     let planned = {
-        let mut conn = service.db.pool().acquire().await.map_err(db_err)?;
+        let mut conn = service
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         plan_owned_copies(&mut conn, owner_ids, which).await?
     };
     let scores = copy_scores(service, &planned).await;
@@ -8554,14 +8591,15 @@ async fn copy_owned_video_metadata(
     }
     let mut tx = service
         .db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
+        .begin_write()
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     let mut copies = plan_owned_copies(&mut tx, owner_ids, which).await?;
     settle_scores(&mut copies, &planned, scores.as_deref());
     write_owned_copies(&mut tx, &copies).await?;
-    tx.commit().await.map_err(db_err)?;
+    tx.commit()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     relink_owned_copies(service, &copies).await?;
     Ok(copies.len())
 }
@@ -8804,14 +8842,14 @@ async fn plan_extra_copies(
 /// A row that already matches is planned too: its score may still change
 /// ([`settle_scores`]).
 async fn plan_owned_copies(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut dyn DbExec,
     owner_ids: &[Uuid],
     (versions, parts): (bool, bool),
 ) -> Result<Vec<OwnedCopy>, ServiceError> {
     use crate::item_repository::select_item_rows_on;
     use crate::video_versions::{copy_title_metadata, copy_version_metadata, is_local_version_of};
     let candidates: Vec<(Uuid, BaseItemEntity)> =
-        select_item_rows_on(&mut *conn, r#""OwnerId""#, owner_ids)
+        select_item_rows_on(conn, r#""OwnerId""#, owner_ids)
             .await?
             .into_iter()
             .filter(|row| row.extra_type.is_none())
@@ -8831,7 +8869,7 @@ async fn plan_owned_copies(
     let mut wanted: Vec<Uuid> = candidates.iter().map(|(owner, _)| *owner).collect();
     wanted.sort_unstable();
     wanted.dedup();
-    let owners: HashMap<Uuid, BaseItemEntity> = select_item_rows_on(&mut *conn, r#""Id""#, &wanted)
+    let owners: HashMap<Uuid, BaseItemEntity> = select_item_rows_on(conn, r#""Id""#, &wanted)
         .await?
         .into_iter()
         .filter_map(|row| Some((Uuid::parse_str(&row.id).ok()?, row)))
@@ -8846,8 +8884,8 @@ async fn plan_owned_copies(
     } else {
         let ids: Vec<Uuid> = wanted.iter().chain(&locals).copied().collect();
         (
-            provider_id_sets(&mut *conn, &ids).await?,
-            image_rows(&mut *conn, &ids).await?,
+            provider_id_sets(conn, &ids).await?,
+            image_rows(conn, &ids).await?,
         )
     };
     let mut copies: Vec<OwnedCopy> = Vec::new();
@@ -8901,39 +8939,36 @@ async fn plan_owned_copies(
 /// ids and its images; for a part or an extra only the `copyTitleMetadata`
 /// columns and the dates (`BaseItem.cs:2805-2858`) — each with the parental
 /// score its ratings now give.
-async fn write_owned_copies(
-    tx: &mut sqlx::SqliteConnection,
-    copies: &[OwnedCopy],
-) -> Result<(), ServiceError> {
+async fn write_owned_copies(tx: &mut dyn DbExec, copies: &[OwnedCopy]) -> Result<(), ServiceError> {
     let saved_at = datetime_to_db(chrono::Utc::now());
     for copy in copies {
         let row = &copy.row;
         // An empty list is stored as the joined empty list upstream's mapper writes, never NULL
         // (a row reads '' back as `None`).
         if copy.local {
-            sqlx::query(
+            let mut sql = Sql::new(
                 r#"UPDATE "BaseItems"
                    SET "Overview" = ?2, "ProductionYear" = ?3, "PremiereDate" = ?4,
                        "CommunityRating" = ?5, "OfficialRating" = ?6, "Genres" = coalesce(?7, ''),
                        "InheritedParentalRatingValue" = ?8,
                        "InheritedParentalRatingSubValue" = ?9, "DateLastSaved" = ?10
                    WHERE "Id" = ?1"#,
-            )
-            .bind(&row.id)
-            .bind(&row.overview)
-            .bind(row.production_year)
-            .bind(opt_datetime_to_db(row.premiere_date))
-            .bind(row.community_rating)
-            .bind(&row.official_rating)
-            .bind(&row.genres)
-            .bind(row.inherited_parental_rating_value)
-            .bind(row.inherited_parental_rating_sub_value)
-            .bind(&saved_at)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            );
+            sql.bind(Value::Text(row.id.clone()));
+            bind_opt_text(&mut sql, row.overview.as_deref());
+            bind_opt_int(&mut sql, row.production_year.map(i64::from));
+            bind_opt_text(&mut sql, opt_datetime_to_db(row.premiere_date).as_deref());
+            bind_opt_real(&mut sql, row.community_rating);
+            bind_opt_text(&mut sql, row.official_rating.as_deref());
+            bind_opt_text(&mut sql, row.genres.as_deref());
+            bind_opt_int(&mut sql, row.inherited_parental_rating_value);
+            bind_opt_int(&mut sql, row.inherited_parental_rating_sub_value);
+            sql.bind(Value::Text(saved_at.clone()));
+            tx.execute(&sql)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
         } else {
-            sqlx::query(
+            let mut sql = Sql::new(
                 r#"UPDATE "BaseItems"
                    SET "Genres" = coalesce(?2, ''), "Studios" = coalesce(?3, ''),
                        "ProductionLocations" = coalesce(?4, ''),
@@ -8942,82 +8977,130 @@ async fn write_owned_copies(
                        "PremiereDate" = ?11, "InheritedParentalRatingValue" = ?12,
                        "InheritedParentalRatingSubValue" = ?13, "DateLastSaved" = ?14
                    WHERE "Id" = ?1"#,
-            )
-            .bind(&row.id)
-            .bind(&row.genres)
-            .bind(&row.studios)
-            .bind(&row.production_locations)
-            .bind(row.community_rating)
-            .bind(row.critic_rating)
-            .bind(&row.overview)
-            .bind(&row.official_rating)
-            .bind(&row.custom_rating)
-            .bind(row.production_year)
-            .bind(opt_datetime_to_db(row.premiere_date))
-            .bind(row.inherited_parental_rating_value)
-            .bind(row.inherited_parental_rating_sub_value)
-            .bind(&saved_at)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            );
+            sql.bind(Value::Text(row.id.clone()));
+            bind_opt_text(&mut sql, row.genres.as_deref());
+            bind_opt_text(&mut sql, row.studios.as_deref());
+            bind_opt_text(&mut sql, row.production_locations.as_deref());
+            bind_opt_real(&mut sql, row.community_rating);
+            bind_opt_real(&mut sql, row.critic_rating);
+            bind_opt_text(&mut sql, row.overview.as_deref());
+            bind_opt_text(&mut sql, row.official_rating.as_deref());
+            bind_opt_text(&mut sql, row.custom_rating.as_deref());
+            bind_opt_int(&mut sql, row.production_year.map(i64::from));
+            bind_opt_text(&mut sql, opt_datetime_to_db(row.premiere_date).as_deref());
+            bind_opt_int(&mut sql, row.inherited_parental_rating_value);
+            bind_opt_int(&mut sql, row.inherited_parental_rating_sub_value);
+            sql.bind(Value::Text(saved_at.clone()));
+            tx.execute(&sql)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
         }
-        write_owned_relations(&mut *tx, copy).await?;
+        write_owned_relations(tx, copy).await?;
     }
     Ok(())
 }
 
+/// Binds an optional text value, typed for PostgreSQL when null.
+fn bind_opt_text(sql: &mut Sql, value: Option<&str>) {
+    match value {
+        Some(value) => {
+            sql.bind(Value::Text(value.to_owned()));
+        }
+        None => {
+            sql.bind_typed(Value::Null, "text");
+        }
+    }
+}
+
+/// Binds an optional integer value, typed for PostgreSQL when null.
+fn bind_opt_int(sql: &mut Sql, value: Option<i64>) {
+    match value {
+        Some(value) => {
+            sql.bind(Value::Integer(value));
+        }
+        None => {
+            sql.bind_typed(Value::Null, "bigint");
+        }
+    }
+}
+
+/// Binds an optional real value, typed for PostgreSQL when null.
+fn bind_opt_real(sql: &mut Sql, value: Option<f64>) {
+    match value {
+        Some(value) => {
+            sql.bind(Value::Real(value));
+        }
+        None => {
+            sql.bind_typed(Value::Null, "double precision");
+        }
+    }
+}
+
 /// A copied local version's provider ids and images, replaced whole when
 /// they differ from its primary's ([`write_owned_copies`]).
-async fn write_owned_relations(
-    tx: &mut sqlx::SqliteConnection,
-    copy: &OwnedCopy,
-) -> Result<(), ServiceError> {
+async fn write_owned_relations(tx: &mut dyn DbExec, copy: &OwnedCopy) -> Result<(), ServiceError> {
     let row = &copy.row;
     if let Some(ids) = &copy.provider_ids {
-        sqlx::query(r#"DELETE FROM "BaseItemProviders" WHERE "ItemId" = ?1"#)
-            .bind(&row.id)
-            .execute(&mut *tx)
+        let mut delete = Sql::new(r#"DELETE FROM "BaseItemProviders" WHERE "ItemId" = ?1"#);
+        delete.bind(Value::Text(row.id.clone()));
+        tx.execute(&delete)
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         for (provider, value) in ids {
-            sqlx::query(
-                r#"INSERT OR REPLACE INTO "BaseItemProviders"
-                   ("ItemId", "ProviderId", "ProviderValue") VALUES (?1, ?2, ?3)"#,
-            )
-            .bind(&row.id)
-            .bind(provider)
-            .bind(value)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            let mut insert = Sql::new(
+                r#"INSERT INTO "BaseItemProviders"
+                   ("ItemId", "ProviderId", "ProviderValue") VALUES (?1, ?2, ?3)
+                   ON CONFLICT("ItemId", "ProviderId") DO UPDATE
+                   SET "ProviderValue" = excluded."ProviderValue""#,
+            );
+            insert
+                .bind(Value::Text(row.id.clone()))
+                .bind(Value::Text(provider.clone()))
+                .bind(Value::Text(value.clone()));
+            tx.execute(&insert)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
         }
     }
     if let Some(images) = &copy.images {
-        sqlx::query(r#"DELETE FROM "BaseItemImageInfos" WHERE "ItemId" = ?1"#)
-            .bind(&row.id)
-            .execute(&mut *tx)
+        let mut delete = Sql::new(r#"DELETE FROM "BaseItemImageInfos" WHERE "ItemId" = ?1"#);
+        delete.bind(Value::Text(row.id.clone()));
+        tx.execute(&delete)
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         // Fresh ids (upstream's `MapImageToEntity` draws a new one per save),
         // inserted in the primary's order: every reader orders an item's
-        // images by `rowid`.
+        // images by `rowid` (by `Id` on PostgreSQL, see [`image_rows`]).
         for image in images {
-            sqlx::query(
+            let mut insert = Sql::new(
                 r#"INSERT INTO "BaseItemImageInfos"
                    ("Id", "ItemId", "ImageType", "Path", "Width", "Height", "Blurhash", "DateModified")
                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"#,
-            )
-            .bind(guid_to_db(Uuid::new_v4()))
-            .bind(&row.id)
-            .bind(image.image_type)
-            .bind(&image.path)
-            .bind(image.width)
-            .bind(image.height)
-            .bind(image.blurhash.as_deref())
-            .bind(image.date_modified.map(datetime_to_db))
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            );
+            insert
+                .bind(Value::Text(guid_to_db(Uuid::new_v4())))
+                .bind(Value::Text(row.id.clone()))
+                .bind(Value::Integer(i64::from(image.image_type)));
+            insert.bind(Value::Text(image.path.clone()));
+            insert
+                .bind(Value::Integer(image.width))
+                .bind(Value::Integer(image.height));
+            match &image.blurhash {
+                Some(blurhash) => {
+                    insert.bind(Value::Blob(blurhash.clone()));
+                }
+                None => {
+                    insert.bind_typed(Value::Null, "bytea");
+                }
+            }
+            bind_opt_text(
+                &mut insert,
+                image.date_modified.map(datetime_to_db).as_deref(),
+            );
+            tx.execute(&insert)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
         }
     }
     Ok(())
