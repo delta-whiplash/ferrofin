@@ -251,21 +251,28 @@ mod tests {
     /// asserted would be racing the background task.
     async fn await_row(db: &Database, psid: &str) -> SessionRow {
         for _ in 0..200 {
-            let row: Option<SessionRow> = sqlx::query_as(
+            let mut connection = db.acquire().await.expect("acquire");
+            let mut sql = Sql::new(
                 r#"SELECT "PlayMethod", "TranscodeReasons", "StartedAt", "StoppedAt",
                               "PositionTicks"
                        FROM "FerrofinPlaybackSessions" WHERE "PlaySessionId" = ?1"#,
-            )
-            .bind(psid)
-            .fetch_optional(db.pool())
-            .await
-            .unwrap();
+            );
+            sql.bind(Value::Text(psid.to_owned()));
+            let rows = connection.fetch_all(&sql).await.expect("read session row");
             // Only the fully-applied row settles the assertions below, so keep
             // polling until the stop update has landed too.
-            if let Some(row) = row
-                && row.3.is_some()
+            if let Some(row) = rows.first()
+                && row.text("StoppedAt").is_some()
             {
-                return row;
+                return (
+                    row.text("PlayMethod").expect("PlayMethod").to_owned(),
+                    row.text("TranscodeReasons")
+                        .expect("TranscodeReasons")
+                        .to_owned(),
+                    row.text("StartedAt").map(str::to_owned),
+                    row.text("StoppedAt").map(str::to_owned),
+                    row.integer("PositionTicks"),
+                );
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
