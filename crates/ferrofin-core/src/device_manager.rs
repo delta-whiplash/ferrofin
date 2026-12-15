@@ -534,27 +534,34 @@ impl DeviceManager for FerrofinDeviceManager {
     }
 
     async fn update_device(&self, device: &DeviceEntity) -> Result<(), ServiceError> {
-        sqlx::query(
+        let mut connection = self
+            .db
+            .acquire_writer()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(
             r#"UPDATE "Devices" SET
                 "AccessToken" = ?2, "AppName" = ?3, "AppVersion" = ?4,
                 "DateCreated" = ?5, "DateLastActivity" = ?6, "DateModified" = ?7,
                 "DeviceId" = ?8, "DeviceName" = ?9, "IsActive" = ?10, "UserId" = ?11
                WHERE "Id" = ?1"#,
-        )
-        .bind(device.id)
-        .bind(&device.access_token)
-        .bind(&device.app_name)
-        .bind(&device.app_version)
-        .bind(datetime_to_db(device.date_created))
-        .bind(datetime_to_db(device.date_last_activity))
-        .bind(datetime_to_db(device.date_modified))
-        .bind(&device.device_id)
-        .bind(&device.device_name)
-        .bind(device.is_active)
-        .bind(&device.user_id)
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
+        );
+        sql.bind(Value::Integer(device.id));
+        sql.bind(Value::Text(device.access_token.clone()));
+        sql.bind(Value::Text(device.app_name.clone()));
+        sql.bind(Value::Text(device.app_version.clone()));
+        sql.bind(Value::Text(datetime_to_db(device.date_created)));
+        sql.bind(Value::Text(datetime_to_db(device.date_last_activity)));
+        sql.bind(Value::Text(datetime_to_db(device.date_modified)));
+        sql.bind(Value::Text(device.device_id.clone()));
+        sql.bind(Value::Text(device.device_name.clone()));
+        sql.bind(Value::Integer(i64::from(device.is_active)));
+        sql.bind(Value::Text(device.user_id.clone()));
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        drop(connection);
         // Token/user/name may have changed — drop cached resolutions.
         self.auth_cache.clear();
         Ok(())
