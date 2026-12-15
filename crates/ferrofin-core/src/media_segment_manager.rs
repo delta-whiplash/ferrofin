@@ -3,8 +3,11 @@
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::{base_items::BaseItemEntity, playback::MediaSegmentEntity};
+use ferrofin_db::executor::{DbExec as _, DbRow};
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::transfer::Value as DbValue;
 use ferrofin_model::configuration::LibraryOptions;
 use ferrofin_model::entities_media::owning_library;
 use ferrofin_model::media_segments::{
@@ -27,6 +30,21 @@ use crate::media_segment_repository;
 /// A producer whose snapshot a write published to, with its snapshot from
 /// before the write.
 type PublishedSource = (Arc<dyn MediaSegmentProvider>, Vec<MediaSegmentDto>);
+
+/// One `MediaSegments` row from a neutral row.
+fn media_segment_row(row: &DbRow) -> Result<MediaSegmentEntity, ServiceError> {
+    let missing = || ServiceError::Backend("a MediaSegments row lost a column".to_owned());
+    let text = |name: &str| row.text(name).ok_or_else(&missing).map(str::to_owned);
+    let integer = |name: &str| row.integer(name).ok_or_else(&missing);
+    Ok(MediaSegmentEntity {
+        id: text("Id")?,
+        end_ticks: integer("EndTicks")?,
+        item_id: text("ItemId")?,
+        segment_provider_id: text("SegmentProviderId")?,
+        start_ticks: integer("StartTicks")?,
+        type_: i32::try_from(integer("Type")?).map_err(|_| missing())?,
+    })
+}
 
 #[derive(Default)]
 struct MutationState {
@@ -178,11 +196,14 @@ impl FerrofinMediaSegmentManager {
         } else {
             return Ok(Vec::new());
         };
-        sqlx::query_as::<_, MediaSegmentEntity>(sqlx::AssertSqlSafe(sql.to_owned()))
-            .bind(identifier)
-            .fetch_all(self.db.pool())
+        let mut statement = Sql::new(sql);
+        statement.bind(DbValue::Text(identifier));
+        let mut connection = self.db.acquire().await.map_err(|e| db_err(e.into()))?;
+        let rows = connection
+            .fetch_all(&statement)
             .await
-            .map_err(db_err)
+            .map_err(|e| db_err(e.into()))?;
+        rows.iter().map(media_segment_row).collect()
     }
     async fn provider_rows(
         &self,
