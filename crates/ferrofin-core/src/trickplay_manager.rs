@@ -77,7 +77,6 @@ use ferrofin_traits::system::{MediaLocation, PathManager};
 use ferrofin_traits::trickplay::{TrickplayCheck, TrickplayManager};
 use ferrofin_util::ticks::TICKS_PER_MS;
 
-use crate::db_error::db_err;
 use crate::library_scan::off_runtime;
 use crate::media_source_manager::stream_to_dto;
 
@@ -1929,11 +1928,24 @@ impl TrickplayManager for FerrofinTrickplayManager {
                 r#"SELECT * FROM "TrickplayInfos" WHERE "ItemId" IN ({ph})
                    ORDER BY "ItemId", "Width""#,
             );
-            let mut query = sqlx::query_as::<_, TrickplayInfoEntity>(sqlx::AssertSqlSafe(sql));
+            let mut statement = Sql::new(sql);
             for id in chunk {
-                query = query.bind(guid_to_db(*id));
+                statement.bind(DbValue::Text(guid_to_db(*id)));
             }
-            for row in query.fetch_all(self.db.pool()).await.map_err(db_err)? {
+            let mut connection = self
+                .db
+                .acquire()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            let rows = connection
+                .fetch_all(&statement)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            for row in rows
+                .iter()
+                .map(trickplay_info_row)
+                .collect::<Result<Vec<_>, _>>()?
+            {
                 if let Ok(id) = Uuid::parse_str(&row.item_id) {
                     out.entry(id).or_default().insert(row.width, row);
                 }
