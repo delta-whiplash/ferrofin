@@ -4,8 +4,6 @@
 //! code names these types, never `SqliteConnection` or `PgConnection`. The
 //! backend-specific work stays here, in `ferrofin-db`.
 
-use std::collections::BTreeMap;
-
 use sqlx::pool::PoolConnection;
 use sqlx::{
     Arguments as _, AssertSqlSafe, Column as _, PgConnection, Postgres, Row as _, Sqlite,
@@ -55,19 +53,29 @@ impl From<ExecError> for sqlx::Error {
     }
 }
 
-/// One row from either backend, columns by name.
+/// One row from either backend, columns in projection order.
+///
+/// Duplicate output column names are preserved positionally (a join or
+/// `SELECT *, <computed>` can project the same name twice): [`DbRow::at`]
+/// reads the i-th column, while a by-name read returns the first column
+/// of that name.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DbRow {
-    values: BTreeMap<String, Value>,
-    /// The column names in query order, for positional reads.
-    order: Vec<String>,
+    /// `(name, value)` pairs in projection order, duplicates included.
+    columns: Vec<(String, Value)>,
 }
 
 impl DbRow {
-    /// The value of column `name`, `None` when it is absent.
+    /// The value of the first column named `name`, in projection order:
+    /// with duplicate names (see the struct docs) the earliest wins, so a
+    /// `SELECT *` read by name sees the table's own column, not a later
+    /// same-named computed one. `None` when no column has that name.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&Value> {
-        self.values.get(name)
+        self.columns
+            .iter()
+            .find(|(column, _)| column == name)
+            .map(|(_, value)| value)
     }
 
     /// The text of column `name`, `None` when it is absent or not text.
@@ -89,16 +97,17 @@ impl DbRow {
         }
     }
 
-    /// The column names, in order.
+    /// The column names, in order, duplicates included.
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.order.iter().map(String::as_str)
+        self.columns.iter().map(|(name, _)| name.as_str())
     }
 
     /// The value of the column at `index`, in query order: for a tuple
-    /// projection whose column names are not stable across backends.
+    /// projection whose column names are not stable across backends, and
+    /// the only sound read when a name appears twice.
     #[must_use]
     pub fn at(&self, index: usize) -> Option<&Value> {
-        self.order.get(index).and_then(|name| self.values.get(name))
+        self.columns.get(index).map(|(_, value)| value)
     }
 }
 
@@ -381,10 +390,8 @@ async fn sqlite_fetch_all(conn: &mut SqliteConnection, sql: &Sql) -> Result<Vec<
                 .map(|column| column.name().to_owned())
                 .collect();
             let values = crate::transfer::sqlite_row_values(row, names.len())?;
-            let order = names.clone();
             Ok(DbRow {
-                values: names.into_iter().zip(values).collect(),
-                order,
+                columns: names.into_iter().zip(values).collect(),
             })
         })
         .collect()
@@ -446,8 +453,7 @@ fn postgres_arguments(sql: &Sql) -> Result<sqlx::postgres::PgArguments, ExecErro
 
 /// Maps one PostgreSQL row.
 fn postgres_row(row: &sqlx::postgres::PgRow) -> Result<DbRow, ExecError> {
-    let mut values = BTreeMap::new();
-    let mut order = Vec::new();
+    let mut columns = Vec::new();
     for (i, column) in row.columns().iter().enumerate() {
         let raw = row.try_get_raw(i)?;
         let value = if raw.is_null() {
@@ -464,10 +470,9 @@ fn postgres_row(row: &sqlx::postgres::PgRow) -> Result<DbRow, ExecError> {
                 other => return Err(ExecError::UnsupportedType(other.to_owned())),
             }
         };
-        order.push(column.name().to_owned());
-        values.insert(column.name().to_owned(), value);
+        columns.push((column.name().to_owned(), value));
     }
-    Ok(DbRow { values, order })
+    Ok(DbRow { columns })
 }
 
 /// Anything a ported function can run SQL on: a backend connection or
@@ -624,10 +629,52 @@ mod tests {
         assert_eq!(rows[0].get("Data"), Some(&Value::Blob(vec![0, 1, 255])));
     }
 
+    /// Duplicate output column names must not collapse: `at(i)` is the
+    /// i-th column, and by name the first match wins.
+    async fn exercise_duplicate_columns(db: &Database) {
+        let mut conn = db.acquire().await.expect("acquire");
+        let rows = conn
+            .fetch_all(&Sql::new(r#"SELECT 1 AS "x", 2 AS "x""#))
+            .await
+            .expect("duplicate alias select");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].at(0), Some(&Value::Integer(1)));
+        assert_eq!(rows[0].at(1), Some(&Value::Integer(2)));
+        assert_eq!(rows[0].get("x"), Some(&Value::Integer(1)));
+        assert_eq!(rows[0].integer("x"), Some(1));
+        assert_eq!(rows[0].names().collect::<Vec<_>>(), ["x", "x"]);
+
+        conn.execute(&Sql::new(
+            r#"CREATE TABLE "DupStar" ("Id" BIGINT PRIMARY KEY, "Name" TEXT)"#,
+        ))
+        .await
+        .expect("create");
+        conn.execute(&Sql::new(r#"INSERT INTO "DupStar" VALUES (1, 'star')"#))
+            .await
+            .expect("insert");
+        let rows = conn
+            .fetch_all(&Sql::new(r#"SELECT *, 99 AS "Id" FROM "DupStar""#))
+            .await
+            .expect("star plus duplicate select");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].names().collect::<Vec<_>>(), ["Id", "Name", "Id"]);
+        assert_eq!(rows[0].at(0), Some(&Value::Integer(1)));
+        assert_eq!(rows[0].text("Name"), Some("star"));
+        assert_eq!(rows[0].at(2), Some(&Value::Integer(99)));
+        assert_eq!(rows[0].get("Id"), Some(&Value::Integer(1)));
+        assert_eq!(rows[0].integer("Id"), Some(1));
+    }
+
     #[tokio::test]
     async fn sqlite_executes() {
         let db = Database::connect_in_memory().await.expect("sqlite");
         exercise(&db).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_duplicate_columns() {
+        let db = Database::connect_in_memory().await.expect("sqlite");
+        exercise_duplicate_columns(&db).await;
     }
 
     #[tokio::test]
@@ -651,6 +698,34 @@ mod tests {
             .await
             .expect("postgres");
         exercise(&db).await;
+        drop(db);
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+            .execute(&mut admin)
+            .await
+            .ok();
+    }
+
+    #[tokio::test]
+    async fn postgres_duplicate_columns() {
+        let Ok(url) = std::env::var("FERROFIN_TEST_DATABASE_URL") else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL probe");
+            return;
+        };
+        let mut admin = PgConnection::connect(&url).await.expect("admin");
+        let schema = format!("dup_{}", std::process::id());
+        for statement in [
+            format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"),
+            format!("CREATE SCHEMA \"{schema}\""),
+        ] {
+            sqlx::query(AssertSqlSafe(statement))
+                .execute(&mut admin)
+                .await
+                .expect("admin statement");
+        }
+        let db = Database::connect_postgres_in_schema(&url, &schema)
+            .await
+            .expect("postgres");
+        exercise_duplicate_columns(&db).await;
         drop(db);
         sqlx::query(AssertSqlSafe(format!("DROP SCHEMA \"{schema}\" CASCADE")))
             .execute(&mut admin)
