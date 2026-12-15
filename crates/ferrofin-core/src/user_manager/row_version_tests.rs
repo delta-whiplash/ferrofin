@@ -47,11 +47,7 @@ async fn row_versions_follow_each_save_as_ef_bumps_them() {
         PermissionKind::EnableRemoteControlOfOtherUsers,
     ] {
         let mut conn = mgr.db.acquire().await.expect("acquire");
-        assert!(
-            has_permission(&mut conn, &admin.id, kind)
-                .await
-                .unwrap()
-        );
+        assert!(has_permission(&mut conn, &admin.id, kind).await.unwrap());
     }
 
     // CreateUserAsync: one Add.

@@ -314,25 +314,23 @@ pub async fn set_preference(
 ///
 /// # Errors
 /// Returns [`ServiceError::Db`] if the query fails.
-pub async fn is_parental_schedule_allowed<'e, E>(
-    executor: E,
+pub async fn is_parental_schedule_allowed(
+    executor: &mut dyn DbExec,
     user_id: &str,
     now: chrono::DateTime<chrono::Local>,
-) -> Result<bool, ServiceError>
-where
-    E: SqliteExecutor<'e>,
-{
+) -> Result<bool, ServiceError> {
     use chrono::{Datelike as _, Timelike as _};
 
-    let schedules: Vec<(i32, f64, f64)> = sqlx::query_as(
+    let mut sql = Sql::new(
         r#"SELECT "DayOfWeek", "StartHour", "EndHour" FROM "AccessSchedules" WHERE "UserId" = ?1"#,
-    )
-    .bind(user_id)
-    .fetch_all(executor)
-    .await
-    .map_err(db_err)?;
+    );
+    sql.bind(Value::Text(user_id.to_owned()));
+    let rows = executor
+        .fetch_all(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
 
-    if schedules.is_empty() {
+    if rows.is_empty() {
         return Ok(true);
     }
 
@@ -343,9 +341,23 @@ where
         / 3600.0;
     let weekday = now.date_naive().weekday();
 
-    Ok(schedules
-        .into_iter()
-        .any(|(day, start, end)| day_matches(day, weekday) && hour >= start && hour <= end))
+    Ok(rows.iter().any(|row| {
+        let day = i32::try_from(row.integer("DayOfWeek").unwrap_or_default()).unwrap_or_default();
+        day_matches(day, weekday)
+            && hour >= real_column(row, "StartHour")
+            && hour <= real_column(row, "EndHour")
+    }))
+}
+
+/// A REAL column read from a neutral row: `Real` on both backends, with an
+/// integer spellings (a whole hour stored as `10` rather than `10.0`) still
+/// reading as that hour.
+fn real_column(row: &ferrofin_db::executor::DbRow, name: &str) -> f64 {
+    match row.get(name) {
+        Some(Value::Real(v)) => *v,
+        Some(Value::Integer(v)) => *v as f64,
+        _ => 0.0,
+    }
 }
 
 /// Whether a stored [`DynamicDayOfWeek`](ferrofin_model::users::DynamicDayOfWeek)
@@ -563,9 +575,11 @@ mod tests {
                 .expect("read")
         );
 
+        drop(conn);
         set_permission(&db, &guid_to_db(id), PermissionKind::IsAdministrator, false)
             .await
             .expect("update");
+        let mut conn = db.acquire().await.expect("acquire");
         assert!(
             !has_permission(&mut conn, &guid_to_db(id), PermissionKind::IsAdministrator)
                 .await
@@ -618,8 +632,9 @@ mod tests {
             .and_hms_nano_opt(hour, minute, second, nanos)
             .unwrap();
         let now = chrono::Local.from_local_datetime(&local).single().unwrap();
+        let mut conn = db.acquire().await.expect("acquire");
         assert_eq!(
-            is_parental_schedule_allowed(db.pool(), &guid_to_db(id), now)
+            is_parental_schedule_allowed(&mut conn, &guid_to_db(id), now)
                 .await
                 .unwrap(),
             expected
@@ -631,8 +646,9 @@ mod tests {
         let db = test_db().await;
         let id = Uuid::from_u128(4);
         seed_user(&db, id).await;
+        let mut conn = db.acquire().await.expect("acquire");
         assert!(
-            is_parental_schedule_allowed(db.pool(), &guid_to_db(id), chrono::Local::now())
+            is_parental_schedule_allowed(&mut conn, &guid_to_db(id), chrono::Local::now())
                 .await
                 .expect("allowed")
         );
@@ -659,6 +675,7 @@ mod tests {
                 .await
                 .expect("has perm")
         );
+        drop(conn);
         assert!(!live_tv_enabled_for(&db, &user).await.expect("gate"));
 
         db.upsert_live_tv_tuner_host("t1", "http://tuner", "m3u", "{}")

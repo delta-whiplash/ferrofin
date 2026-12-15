@@ -3158,6 +3158,7 @@ mod tests {
                 .await
                 .expect("perm")
         );
+        drop(conn);
 
         // Idempotent: a second call is a no-op.
         mgr.initialize().await.expect("initialize again");
@@ -4275,6 +4276,7 @@ mod tests {
                 .await
                 .expect("perm")
         );
+        drop(conn);
         // Once disabled, neither a correct nor incorrect password may log in
         // or mutate the persisted lockout counter.
         for password in ["pw", "bad"] {

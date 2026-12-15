@@ -346,13 +346,9 @@ async fn saved_with_provider(mgr: &FerrofinUserManager, name: &str, provider_id:
 
 async fn is_administrator(mgr: &FerrofinUserManager, uid: Uuid) -> bool {
     let mut conn = mgr.db.acquire().await.expect("acquire");
-    has_permission(
-        &mut conn,
-        &guid_to_db(uid),
-        PermissionKind::IsAdministrator,
-    )
-    .await
-    .unwrap()
+    has_permission(&mut conn, &guid_to_db(uid), PermissionKind::IsAdministrator)
+        .await
+        .unwrap()
 }
 
 async fn set_administrator(mgr: &FerrofinUserManager, uid: Uuid, provider_id: &str) {
