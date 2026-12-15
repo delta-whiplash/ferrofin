@@ -179,30 +179,37 @@ impl LinkedChildrenService for FerrofinLinkedChildrenService {
             None => None,
         };
 
-        let ids: Vec<String> = if let Some(type_name) = parent_type_name {
-            sqlx::query_scalar(
+        let mut sql = if parent_type_name.is_some() {
+            Sql::new(
                 r#"SELECT DISTINCT lc."ParentId" FROM "LinkedChildren" lc
                    JOIN "BaseItems" bi ON bi."Id" = lc."ParentId"
                    WHERE lc."ChildId" = ?1 AND lc."ChildType" = ?2 AND bi."Type" = ?3"#,
             )
-            .bind(guid_to_db(child_id))
-            .bind(i64::from(MANUAL_CHILD_TYPE))
-            .bind(type_name)
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)?
         } else {
-            sqlx::query_scalar(
+            Sql::new(
                 r#"SELECT DISTINCT "ParentId" FROM "LinkedChildren"
                    WHERE "ChildId" = ?1 AND "ChildType" = ?2"#,
             )
-            .bind(guid_to_db(child_id))
-            .bind(i64::from(MANUAL_CHILD_TYPE))
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)?
         };
-        Ok(ids.iter().filter_map(|s| Uuid::parse_str(s).ok()).collect())
+        sql.bind(DbValue::Text(guid_to_db(child_id)));
+        sql.bind(DbValue::Integer(i64::from(MANUAL_CHILD_TYPE)));
+        if let Some(type_name) = parent_type_name {
+            sql.bind(DbValue::Text(type_name.to_owned()));
+        }
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let rows = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        Ok(rows
+            .iter()
+            .filter_map(|row| row.text("ParentId"))
+            .filter_map(|s| Uuid::parse_str(s).ok())
+            .collect())
     }
 
     async fn reroute_linked_children(
