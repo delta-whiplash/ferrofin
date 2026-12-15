@@ -1024,7 +1024,7 @@ CREATE INDEX "FerrofinIX_MediaStreamInfos_ItemId_StreamType" ON "MediaStreamInfo
 
 CREATE INDEX "FerrofinIX_PeopleBaseItemMap_PeopleId" ON "PeopleBaseItemMap" ("PeopleId");
 
-CREATE INDEX "FerrofinIX_Peoples_NameNoCase_Cover" ON "Peoples" (lower("Name"), "PersonType", "Id");
+CREATE INDEX "FerrofinIX_Peoples_NameNoCase_Cover" ON "Peoples" (translate("Name", 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), "PersonType", "Id");
 
 CREATE INDEX "FerrofinIX_PlaybackSessions_DecidedAt" ON "FerrofinPlaybackSessions" ("DecidedAt");
 
