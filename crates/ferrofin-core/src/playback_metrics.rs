@@ -371,4 +371,258 @@ mod tests {
             metrics.record_started("psid").await.unwrap();
         }
     }
+
+    /// What one run of [`exercise_playback_metrics`] observed for a session:
+    /// every recorded column except the wall-clock timestamps, whose presence
+    /// (not value) is kept, so SQLite and PostgreSQL observations compare.
+    #[derive(Debug, PartialEq, Eq)]
+    struct SessionSnapshot {
+        item_id: String,
+        user_id: String,
+        client: Option<String>,
+        device_id: Option<String>,
+        play_method: String,
+        transcode_reasons: String,
+        container: Option<String>,
+        video_codec: Option<String>,
+        audio_codec: Option<String>,
+        target_container: Option<String>,
+        target_video_codec: Option<String>,
+        target_audio_codec: Option<String>,
+        started: bool,
+        stopped: bool,
+        position_ticks: Option<i64>,
+    }
+
+    /// What one run of [`exercise_playback_metrics`] observed.
+    #[derive(Debug, PartialEq, Eq)]
+    struct PlaybackObservations {
+        first: SessionSnapshot,
+        second: SessionSnapshot,
+        row_count: i64,
+    }
+
+    /// Reads one session row back through the neutral executor.
+    async fn read_session(db: &Database, psid: &str) -> SessionSnapshot {
+        let mut connection = db.acquire().await.expect("acquire");
+        let mut sql = Sql::new(
+            r#"SELECT "ItemId", "UserId", "Client", "DeviceId", "PlayMethod",
+                      "TranscodeReasons", "Container", "VideoCodec", "AudioCodec",
+                      "TargetContainer", "TargetVideoCodec", "TargetAudioCodec",
+                      "StartedAt", "StoppedAt", "PositionTicks"
+               FROM "FerrofinPlaybackSessions" WHERE "PlaySessionId" = ?1"#,
+        );
+        sql.bind(Value::Text(psid.to_owned()));
+        let rows = connection.fetch_all(&sql).await.expect("read session");
+        let row = rows.first().expect("session row exists");
+        SessionSnapshot {
+            item_id: row.text("ItemId").expect("ItemId").to_owned(),
+            user_id: row.text("UserId").expect("UserId").to_owned(),
+            client: row.text("Client").map(str::to_owned),
+            device_id: row.text("DeviceId").map(str::to_owned),
+            play_method: row.text("PlayMethod").expect("PlayMethod").to_owned(),
+            transcode_reasons: row
+                .text("TranscodeReasons")
+                .expect("TranscodeReasons")
+                .to_owned(),
+            container: row.text("Container").map(str::to_owned),
+            video_codec: row.text("VideoCodec").map(str::to_owned),
+            audio_codec: row.text("AudioCodec").map(str::to_owned),
+            target_container: row.text("TargetContainer").map(str::to_owned),
+            target_video_codec: row.text("TargetVideoCodec").map(str::to_owned),
+            target_audio_codec: row.text("TargetAudioCodec").map(str::to_owned),
+            started: row.text("StartedAt").is_some(),
+            stopped: row.text("StoppedAt").is_some(),
+            position_ticks: row.integer("PositionTicks"),
+        }
+    }
+
+    /// Records a full decision, a duplicate decision, a minimal decision and
+    /// their start/stop lifecycle through the recorder, returning everything
+    /// observed back from the table.
+    #[allow(clippy::too_many_lines)] // one linear scenario over the recorder
+    async fn exercise_playback_metrics(db: &Database) -> PlaybackObservations {
+        let metrics = FerrofinPlaybackMetrics::new(db.clone());
+        let item_id = Uuid::from_u128(0x9A11_0001);
+        let user_id = Uuid::from_u128(0x9A11_0002);
+
+        // Updates for a session that was never recorded are harmless no-ops.
+        metrics.record_started("nope").await.expect("unknown start");
+        metrics
+            .record_stopped("nope", None)
+            .await
+            .expect("unknown stop");
+
+        metrics
+            .record_decision(&PlaybackDecision {
+                play_session_id: "playmetrics-ps-1".to_owned(),
+                item_id,
+                user_id,
+                client: Some("Jellyfin Web".to_owned()),
+                device_id: Some("device-1".to_owned()),
+                play_method: "Transcode".to_owned(),
+                transcode_reasons: "AudioCodecNotSupported".to_owned(),
+                container: Some("mkv".to_owned()),
+                video_codec: Some("hevc".to_owned()),
+                audio_codec: Some("eac3".to_owned()),
+                target_container: Some("mp4".to_owned()),
+                target_video_codec: Some("h264".to_owned()),
+                target_audio_codec: Some("aac".to_owned()),
+            })
+            .await
+            .expect("record first decision");
+        // A second decision for the same play session conflicts and is
+        // ignored: the first row, Transcode and all, stands.
+        metrics
+            .record_decision(&PlaybackDecision {
+                play_session_id: "playmetrics-ps-1".to_owned(),
+                item_id,
+                user_id,
+                play_method: "DirectPlay".to_owned(),
+                ..PlaybackDecision::default()
+            })
+            .await
+            .expect("record duplicate decision");
+        metrics
+            .record_started("playmetrics-ps-1")
+            .await
+            .expect("start first");
+        metrics
+            .record_started("playmetrics-ps-1")
+            .await
+            .expect("start first again");
+        metrics
+            .record_stopped("playmetrics-ps-1", Some(1234))
+            .await
+            .expect("stop first");
+
+        // A decision carrying no optional fields at all: every nullable text
+        // column takes a typed NULL, and the stop carries no position.
+        metrics
+            .record_decision(&PlaybackDecision {
+                play_session_id: "playmetrics-ps-2".to_owned(),
+                item_id,
+                user_id,
+                play_method: "DirectPlay".to_owned(),
+                ..PlaybackDecision::default()
+            })
+            .await
+            .expect("record second decision");
+        metrics
+            .record_started("playmetrics-ps-2")
+            .await
+            .expect("start second");
+        metrics
+            .record_stopped("playmetrics-ps-2", None)
+            .await
+            .expect("stop second");
+
+        await_row(db, "playmetrics-ps-1").await;
+        await_row(db, "playmetrics-ps-2").await;
+        let first = read_session(db, "playmetrics-ps-1").await;
+        let second = read_session(db, "playmetrics-ps-2").await;
+
+        let mut connection = db.acquire().await.expect("acquire");
+        let rows = connection
+            .fetch_all(&Sql::new(
+                r#"SELECT COUNT(*) AS "n" FROM "FerrofinPlaybackSessions""#,
+            ))
+            .await
+            .expect("count sessions");
+        let row_count = rows.first().expect("count row").integer("n").expect("n");
+
+        drop(metrics);
+        PlaybackObservations {
+            first,
+            second,
+            row_count,
+        }
+    }
+
+    /// The playback-metrics round trip — decision insert (including a
+    /// conflicting duplicate), start/stop updates, typed NULLs — runs
+    /// identically on SQLite and PostgreSQL.
+    #[tokio::test]
+    async fn playback_metrics_runs_on_both_backends() {
+        use ferrofin_db::Database;
+        use ferrofin_db::dialect::Sql;
+        use ferrofin_db::executor::DbExec as _;
+        use sqlx::Connection as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
+
+        let sqlite = test_db().await;
+        let expected = exercise_playback_metrics(&sqlite).await;
+        assert_eq!(expected.row_count, 2, "the duplicate decision adds no row");
+        assert_eq!(expected.first.play_method, "Transcode");
+        assert_eq!(expected.first.transcode_reasons, "AudioCodecNotSupported");
+        assert_eq!(expected.first.client.as_deref(), Some("Jellyfin Web"));
+        assert_eq!(expected.first.device_id.as_deref(), Some("device-1"));
+        assert_eq!(expected.first.container.as_deref(), Some("mkv"));
+        assert_eq!(expected.first.video_codec.as_deref(), Some("hevc"));
+        assert_eq!(expected.first.audio_codec.as_deref(), Some("eac3"));
+        assert_eq!(expected.first.target_container.as_deref(), Some("mp4"));
+        assert_eq!(expected.first.target_video_codec.as_deref(), Some("h264"));
+        assert_eq!(expected.first.target_audio_codec.as_deref(), Some("aac"));
+        assert!(expected.first.started && expected.first.stopped);
+        assert_eq!(expected.first.position_ticks, Some(1234));
+        assert_eq!(expected.second.play_method, "DirectPlay");
+        assert_eq!(expected.second.transcode_reasons, "");
+        assert_eq!(expected.second.client, None);
+        assert_eq!(expected.second.device_id, None);
+        assert_eq!(expected.second.container, None);
+        assert_eq!(expected.second.video_codec, None);
+        assert_eq!(expected.second.audio_codec, None);
+        assert_eq!(expected.second.target_container, None);
+        assert_eq!(expected.second.target_video_codec, None);
+        assert_eq!(expected.second.target_audio_codec, None);
+        assert!(expected.second.started && expected.second.stopped);
+        assert_eq!(expected.second.position_ticks, None);
+
+        let Ok(url) = std::env::var("FERROFIN_TEST_DATABASE_URL") else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        let schema = format!(
+            "playmetrics_{}_{}",
+            std::process::id(),
+            NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut admin = sqlx::PgConnection::connect(&url)
+            .await
+            .expect("admin connection");
+        for statement in [
+            format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"),
+            format!("CREATE SCHEMA \"{schema}\""),
+        ] {
+            admin
+                .execute(&Sql::new(statement))
+                .await
+                .expect("admin statement");
+        }
+        let pg_db = Database::connect_postgres_in_schema(&url, &schema)
+            .await
+            .expect("postgres database");
+        let model_db = Database::connect_in_memory().await.expect("sqlite model");
+        model_db.run_migrations().await.expect("migrate model");
+        let model = ferrofin_db::pg_schema::read_sqlite(model_db.pool())
+            .await
+            .expect("read schema");
+        {
+            let mut connection = pg_db.acquire().await.expect("acquire");
+            for statement in ferrofin_db::pg_schema::translate(&model) {
+                connection
+                    .execute(&Sql::new(statement))
+                    .await
+                    .expect("apply schema");
+            }
+        }
+        let actual = exercise_playback_metrics(&pg_db).await;
+        drop(pg_db);
+        admin
+            .execute(&Sql::new(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+            .await
+            .ok();
+        assert_eq!(expected, actual, "the playback-metrics round trip agrees");
+    }
 }
