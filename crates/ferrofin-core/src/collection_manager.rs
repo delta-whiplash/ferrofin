@@ -872,7 +872,7 @@ impl CollectionManager for FerrofinCollectionManager {
         // The row and its path commit together, so no box set is ever
         // stored without the folder it was made with.
         let written = async {
-            let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+            let mut tx = self.db.begin().await.map_err(|e| db_err(e.into()))?;
             crate::item_persistence_service::insert_named_item_in(
                 &mut tx,
                 id,
@@ -887,7 +887,7 @@ impl CollectionManager for FerrofinCollectionManager {
                 .await
                 .map_err(db_err)?;
             crate::library_structure_repository::add_ancestors_in(&mut tx, id, &ancestors).await?;
-            tx.commit().await.map_err(db_err)
+            tx.commit().await.map_err(|e| db_err(e.into()))
         }
         .await;
         if let Err(err) = written {
@@ -1214,7 +1214,7 @@ impl CollectionManager for FerrofinCollectionManager {
                 ..BaseItemEntity::default()
             });
             let written = async {
-                let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+                let mut tx = self.db.begin().await.map_err(|e| db_err(e.into()))?;
                 crate::item_persistence_service::insert_named_item_in(
                     &mut tx,
                     id,
@@ -1232,7 +1232,7 @@ impl CollectionManager for FerrofinCollectionManager {
                     .await?;
                 crate::item_persistence_service::set_provider_ids_in(&mut tx, id, &provider_ids)
                     .await?;
-                tx.commit().await.map_err(db_err)
+                tx.commit().await.map_err(|e| db_err(e.into()))
             }
             .await;
             // One folder that cannot be stored does not keep the others, or
