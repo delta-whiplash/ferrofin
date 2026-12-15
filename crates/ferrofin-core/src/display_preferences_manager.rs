@@ -43,8 +43,6 @@ use ferrofin_traits::configuration::DisplayPreferencesManager;
 use ferrofin_traits::error::ServiceError;
 use uuid::Uuid;
 
-use crate::db_error::db_err;
-
 /// The concrete display-preferences manager.
 #[derive(Clone)]
 pub struct FerrofinDisplayPreferencesManager {
@@ -379,22 +377,39 @@ impl DisplayPreferencesManager for FerrofinDisplayPreferencesManager {
         &self,
         item_display_preferences: &ItemDisplayPreferencesEntity,
     ) -> Result<(), ServiceError> {
-        sqlx::query(
+        let mut connection = self
+            .db
+            .acquire_writer()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(
             r#"UPDATE "ItemDisplayPreferences" SET
                  "IndexBy" = ?1, "RememberIndexing" = ?2, "RememberSorting" = ?3,
                  "SortBy" = ?4, "SortOrder" = ?5, "ViewType" = ?6
                WHERE "Id" = ?7"#,
-        )
-        .bind(item_display_preferences.index_by)
-        .bind(i64::from(item_display_preferences.remember_indexing))
-        .bind(i64::from(item_display_preferences.remember_sorting))
-        .bind(&item_display_preferences.sort_by)
-        .bind(item_display_preferences.sort_order)
-        .bind(item_display_preferences.view_type)
-        .bind(item_display_preferences.id)
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
+        );
+        match item_display_preferences.index_by {
+            Some(index_by) => sql.bind(Value::Integer(i64::from(index_by))),
+            None => sql.bind_typed(Value::Null, "bigint"),
+        };
+        sql.bind(Value::Integer(i64::from(
+            item_display_preferences.remember_indexing,
+        )));
+        sql.bind(Value::Integer(i64::from(
+            item_display_preferences.remember_sorting,
+        )));
+        sql.bind(Value::Text(item_display_preferences.sort_by.clone()));
+        sql.bind(Value::Integer(i64::from(
+            item_display_preferences.sort_order,
+        )));
+        sql.bind(Value::Integer(i64::from(
+            item_display_preferences.view_type,
+        )));
+        sql.bind(Value::Integer(item_display_preferences.id));
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(())
     }
 
