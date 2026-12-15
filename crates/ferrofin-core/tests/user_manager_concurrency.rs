@@ -260,10 +260,11 @@ async fn concurrent_deletes_of_the_last_two_admins_leave_one_admin() {
                 .expect("create");
             make_admin(&db, &user.id).await;
         }
+        let mut conn = db.acquire().await.expect("acquire");
         for user in mgr.get_users().await.expect("users") {
             let id = Uuid::parse_str(&user.id).expect("id");
             if ferrofin_core::user_entity_ext::has_permission(
-                db.pool(),
+                &mut conn,
                 &user.id,
                 PermissionKind::IsAdministrator,
             )

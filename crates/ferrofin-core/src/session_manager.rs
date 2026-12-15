@@ -2035,19 +2035,20 @@ impl FerrofinSessionManager {
 
         // C# `GetPlayAccess` is the `EnableMediaPlayback` permission and nothing
         // item-specific, so one check covers the whole list.
-        if let Some(user) = user.as_ref()
-            && !translated.item_ids.is_empty()
-            && !has_permission(
-                self.db.pool(),
+        if let Some(user) = user.as_ref() && !translated.item_ids.is_empty() {
+            let mut conn = self.db.acquire().await.map_err(|e| db_err(e.into()))?;
+            if !has_permission(
+                &mut conn,
                 &user.id,
                 PermissionKind::EnableMediaPlayback,
             )
             .await?
-        {
-            return Err(ServiceError::invalid_input(format!(
-                "{} is not allowed to play media.",
-                user.username
-            )));
+            {
+                return Err(ServiceError::invalid_input(format!(
+                    "{} is not allowed to play media.",
+                    user.username
+                )));
+            }
         }
 
         if let Some(user) = user.as_ref()

@@ -158,23 +158,24 @@ pub async fn live_tv_enabled_for(db: &Database, user_id: &str) -> Result<bool, S
 ///
 /// # Errors
 /// Returns [`ServiceError::Db`] if the query fails.
-pub async fn has_permission<'e, E>(
-    executor: E,
+pub async fn has_permission(
+    executor: &mut dyn DbExec,
     user_id: &str,
     kind: PermissionKind,
-) -> Result<bool, ServiceError>
-where
-    E: SqliteExecutor<'e>,
-{
-    let value: Option<bool> = sqlx::query_scalar(
-        r#"SELECT "Value" FROM "Permissions" WHERE "UserId" = ?1 AND "Kind" = ?2"#,
-    )
-    .bind(user_id)
-    .bind(i32::from(kind))
-    .fetch_optional(executor)
-    .await
-    .map_err(db_err)?;
-    Ok(value.unwrap_or(false))
+) -> Result<bool, ServiceError> {
+    let mut sql =
+        Sql::new(r#"SELECT "Value" FROM "Permissions" WHERE "UserId" = ?1 AND "Kind" = ?2"#);
+    sql.bind(Value::Text(user_id.to_owned()));
+    sql.bind(Value::Integer(i64::from(i32::from(kind))));
+    let rows = executor
+        .fetch_all(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    Ok(rows.first().is_some_and(|row| match row.get("Value") {
+        Some(Value::Integer(v)) => *v != 0,
+        Some(Value::Text(v)) => v == "1" || v.eq_ignore_ascii_case("true"),
+        _ => false,
+    }))
 }
 
 /// Sets a permission to `value`, inserting the row when absent (C#
@@ -533,13 +534,14 @@ mod tests {
             .expect("seed");
         tx.commit().await.expect("commit");
 
+        let mut conn = db.acquire().await.expect("acquire");
         assert!(
-            has_permission(db.pool(), &guid_to_db(id), PermissionKind::EnableAllDevices)
+            has_permission(&mut conn, &guid_to_db(id), PermissionKind::EnableAllDevices)
                 .await
                 .expect("has perm")
         );
         assert!(
-            !has_permission(db.pool(), &guid_to_db(id), PermissionKind::IsAdministrator)
+            !has_permission(&mut conn, &guid_to_db(id), PermissionKind::IsAdministrator)
                 .await
                 .expect("has perm")
         );
@@ -554,8 +556,9 @@ mod tests {
         set_permission(&db, &guid_to_db(id), PermissionKind::IsAdministrator, true)
             .await
             .expect("insert");
+        let mut conn = db.acquire().await.expect("acquire");
         assert!(
-            has_permission(db.pool(), &guid_to_db(id), PermissionKind::IsAdministrator)
+            has_permission(&mut conn, &guid_to_db(id), PermissionKind::IsAdministrator)
                 .await
                 .expect("read")
         );
@@ -564,7 +567,7 @@ mod tests {
             .await
             .expect("update");
         assert!(
-            !has_permission(db.pool(), &guid_to_db(id), PermissionKind::IsAdministrator)
+            !has_permission(&mut conn, &guid_to_db(id), PermissionKind::IsAdministrator)
                 .await
                 .expect("read")
         );
@@ -575,8 +578,9 @@ mod tests {
         let db = test_db().await;
         let id = Uuid::from_u128(3);
         seed_user(&db, id).await;
+        let mut conn = db.acquire().await.expect("acquire");
         assert!(
-            !has_permission(db.pool(), &guid_to_db(id), PermissionKind::EnableAllDevices)
+            !has_permission(&mut conn, &guid_to_db(id), PermissionKind::EnableAllDevices)
                 .await
                 .expect("read")
         );
@@ -649,8 +653,9 @@ mod tests {
         tx.commit().await.expect("commit");
 
         // Permission granted, no tuner configured.
+        let mut conn = db.acquire().await.expect("acquire");
         assert!(
-            has_permission(db.pool(), &user, PermissionKind::EnableLiveTvAccess)
+            has_permission(&mut conn, &user, PermissionKind::EnableLiveTvAccess)
                 .await
                 .expect("has perm")
         );

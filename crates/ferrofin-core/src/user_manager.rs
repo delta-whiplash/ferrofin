@@ -3152,8 +3152,9 @@ mod tests {
 
         let users = mgr.get_users().await.expect("users");
         assert_eq!(users.len(), 1);
+        let mut conn = db.acquire().await.expect("acquire");
         assert!(
-            has_permission(db.pool(), &users[0].id, PermissionKind::IsAdministrator)
+            has_permission(&mut conn, &users[0].id, PermissionKind::IsAdministrator)
                 .await
                 .expect("perm")
         );
@@ -4268,8 +4269,9 @@ mod tests {
             );
         }
 
+        let mut conn = db.acquire().await.expect("acquire");
         assert!(
-            has_permission(db.pool(), &user.id, PermissionKind::IsDisabled)
+            has_permission(&mut conn, &user.id, PermissionKind::IsDisabled)
                 .await
                 .expect("perm")
         );

@@ -46,8 +46,9 @@ async fn row_versions_follow_each_save_as_ef_bumps_them() {
         PermissionKind::EnableContentDeletion,
         PermissionKind::EnableRemoteControlOfOtherUsers,
     ] {
+        let mut conn = mgr.db.acquire().await.expect("acquire");
         assert!(
-            has_permission(mgr.db.pool(), &admin.id, kind)
+            has_permission(&mut conn, &admin.id, kind)
                 .await
                 .unwrap()
         );
@@ -150,8 +151,9 @@ async fn row_versions_follow_each_save_as_ef_bumps_them() {
             bumped(&signed_in.2, &all(&signed_in.2))
         )
     );
+    let mut conn = mgr.db.acquire().await.expect("acquire");
     assert!(
-        has_permission(mgr.db.pool(), &user.id, PermissionKind::IsDisabled)
+        has_permission(&mut conn, &user.id, PermissionKind::IsDisabled)
             .await
             .unwrap()
     );

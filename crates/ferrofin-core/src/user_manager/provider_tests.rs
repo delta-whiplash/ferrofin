@@ -345,8 +345,9 @@ async fn saved_with_provider(mgr: &FerrofinUserManager, name: &str, provider_id:
 }
 
 async fn is_administrator(mgr: &FerrofinUserManager, uid: Uuid) -> bool {
+    let mut conn = mgr.db.acquire().await.expect("acquire");
     has_permission(
-        mgr.db.pool(),
+        &mut conn,
         &guid_to_db(uid),
         PermissionKind::IsAdministrator,
     )
@@ -1336,8 +1337,9 @@ async fn a_provider_whose_refusals_never_count_leaves_the_lockout_alone(
         if counted { 2 } else { 0 },
         "{saved}"
     );
+    let mut conn = mgr.db.acquire().await.expect("acquire");
     assert_eq!(
-        has_permission(mgr.db.pool(), &user.id, PermissionKind::IsDisabled)
+        has_permission(&mut conn, &user.id, PermissionKind::IsDisabled)
             .await
             .unwrap(),
         counted,
