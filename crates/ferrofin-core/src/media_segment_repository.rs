@@ -108,21 +108,28 @@ pub(crate) async fn clear_rows(
         delete.push_str(r#" AND "Type" = ?2"#);
     }
     delete.push_str(r#" RETURNING "ItemId""#);
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db.begin().await.map_err(|e| db_err(e.into()))?;
     let mut items = Vec::new();
     for namespace in namespaces {
-        let mut query =
-            sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(delete.clone())).bind(namespace);
+        let mut statement = Sql::new(delete.clone());
+        statement.bind(DbValue::Text(namespace.clone()));
         if let Some(kind) = type_filter {
-            query = query.bind(kind.json_value());
+            statement.bind(DbValue::Integer(i64::from(kind.json_value())));
         }
-        for item in query.fetch_all(&mut *tx).await.map_err(db_err)? {
+        for row in tx
+            .fetch_all(&statement)
+            .await
+            .map_err(|e| db_err(e.into()))?
+        {
+            let item = row.text("ItemId").ok_or_else(|| {
+                ServiceError::Backend("a MediaSegments row lost a column".to_owned())
+            })?;
             items.push(
-                Uuid::parse_str(&item).map_err(|error| ServiceError::backend(error.to_string()))?,
+                Uuid::parse_str(item).map_err(|error| ServiceError::backend(error.to_string()))?,
             );
         }
     }
-    tx.commit().await.map_err(db_err)?;
+    tx.commit().await.map_err(|e| db_err(e.into()))?;
     Ok(items)
 }
 
