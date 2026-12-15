@@ -36,7 +36,6 @@ use uuid::Uuid;
 use ferrofin_traits::devices::{DeviceManager, DeviceQuery};
 use ferrofin_traits::error::ServiceError;
 
-use crate::db_error::db_err;
 use crate::device_repository::DeviceRepository;
 use crate::user_entity_ext::{cached_permission, cached_preference};
 
@@ -609,15 +608,28 @@ impl DeviceManager for FerrofinDeviceManager {
         // read-then-branch let two concurrent renames of a device that has no
         // options row yet both take the insert leg, and the loser failed the
         // index (a 500 on `POST /Devices/Options`).
-        sqlx::query(
+        let mut connection = self
+            .db
+            .acquire_writer()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(
             r#"INSERT INTO "DeviceOptions" ("CustomName", "DeviceId") VALUES (?2, ?1)
                ON CONFLICT("DeviceId") DO UPDATE SET "CustomName" = excluded."CustomName""#,
-        )
-        .bind(device_id)
-        .bind(device_name)
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
+        );
+        sql.bind(Value::Text(device_id.to_owned()));
+        match device_name {
+            Some(name) => {
+                sql.bind(Value::Text(name.to_owned()));
+            }
+            None => {
+                sql.bind_typed(Value::Null, "text");
+            }
+        }
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(())
     }
 
