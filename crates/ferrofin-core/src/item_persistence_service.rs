@@ -9043,7 +9043,7 @@ async fn write_owned_copies(tx: &mut dyn DbExec, copies: &[OwnedCopy]) -> Result
             );
             sql.bind(Value::Text(row.id.clone()));
             bind_opt_text(&mut sql, row.overview.as_deref());
-            bind_opt_int(&mut sql, row.production_year.map(i64::from));
+            bind_opt_int(&mut sql, row.production_year);
             bind_opt_text(&mut sql, opt_datetime_to_db(row.premiere_date).as_deref());
             bind_opt_real(&mut sql, row.community_rating);
             bind_opt_text(&mut sql, row.official_rating.as_deref());
@@ -9074,7 +9074,7 @@ async fn write_owned_copies(tx: &mut dyn DbExec, copies: &[OwnedCopy]) -> Result
             bind_opt_text(&mut sql, row.overview.as_deref());
             bind_opt_text(&mut sql, row.official_rating.as_deref());
             bind_opt_text(&mut sql, row.custom_rating.as_deref());
-            bind_opt_int(&mut sql, row.production_year.map(i64::from));
+            bind_opt_int(&mut sql, row.production_year);
             bind_opt_text(&mut sql, opt_datetime_to_db(row.premiere_date).as_deref());
             bind_opt_int(&mut sql, row.inherited_parental_rating_value);
             bind_opt_int(&mut sql, row.inherited_parental_rating_sub_value);

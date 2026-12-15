@@ -235,6 +235,7 @@ type ImportRow = (String, String, Option<String>, bool, Option<String>);
 ///
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
+#[allow(clippy::too_many_lines)] // one container at a time, read then written
 pub async fn import_membership_once(
     db: &Database,
     paths: &VirtualPathExpander,
@@ -1396,6 +1397,7 @@ pub async fn run_cleanup_deleted_item_data(db: &Database, cleanup: &ItemDataClea
 ///
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
+#[allow(clippy::too_many_lines)] // the split read, the folds and the Data rewrite in one pass
 pub async fn reunite_split_versions(db: &Database) -> Result<usize, ServiceError> {
     const KEY: &str = "split_versions_v1";
     if !once(db, KEY).await? {
@@ -1616,6 +1618,7 @@ pub async fn backfill_alternate_version_links(db: &Database) -> Result<usize, Se
 ///
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
+#[allow(clippy::too_many_lines)] // the chain resolution and the per-item repair in one pass
 pub async fn repair_alternate_version_links(db: &Database) -> Result<(usize, usize), ServiceError> {
     const KEY: &str = "alternate_version_links_repaired_v121";
     if !once(db, KEY).await? {
@@ -2748,27 +2751,24 @@ async fn plan_by_name_moves(
                 ferrofin_db::backend::DbDialect::Sqlite => "rowid",
                 ferrofin_db::backend::DbDialect::Postgres => r#""Id""#,
             };
-            let rows = match value_type {
-                Some(value_type) => {
-                    let mut sql = Sql::new(format!(
-                        r#"SELECT b."Id", b."Name",
+            let rows = if let Some(value_type) = value_type {
+                let mut sql = Sql::new(format!(
+                    r#"SELECT b."Id", b."Name",
                                   EXISTS (SELECT 1 FROM "ItemValues" v
                                           WHERE v."ItemValueId" = b."Id" AND v."Type" = ?2) AS "IsValueId"
                            FROM "BaseItems" b WHERE b."Type" = ?1 ORDER BY b.{order}"#
-                    ));
-                    sql.bind(DbValue::Text(type_name.to_owned()))
-                        .bind(DbValue::Integer(i64::from(value_type)));
-                    connection.fetch_all(&sql).await
-                }
-                None => {
-                    let mut sql = Sql::new(format!(
-                        r#"SELECT "Id", "Name", 0 AS "IsValueId" FROM "BaseItems" WHERE "Type" = ?1 ORDER BY {order}"#
-                    ));
-                    sql.bind(DbValue::Text(type_name.to_owned()));
-                    connection.fetch_all(&sql).await
-                }
-            }
-            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+                ));
+                sql.bind(DbValue::Text(type_name.to_owned()))
+                    .bind(DbValue::Integer(i64::from(value_type)));
+                connection.fetch_all(&sql).await
+            } else {
+                let mut sql = Sql::new(format!(
+                    r#"SELECT "Id", "Name", 0 AS "IsValueId" FROM "BaseItems" WHERE "Type" = ?1 ORDER BY {order}"#
+                ));
+                sql.bind(DbValue::Text(type_name.to_owned()));
+                connection.fetch_all(&sql).await
+            };
+            let rows = rows.map_err(|e| ServiceError::Backend(e.to_string()))?;
             rows.iter()
                 .map(|row| {
                     (
@@ -10492,7 +10492,8 @@ async fn rewrite_paths_postgres(
         let key_values = decode_path_key(key);
         let mut text = format!(r#"UPDATE "{table}" SET "{name}" = ?1 WHERE "{name}" = ?2"#);
         for (index, key_column) in key_columns.iter().enumerate() {
-            text.push_str(&format!(r#" AND "{key_column}" = ?{}"#, index + 3));
+            use std::fmt::Write as _;
+            let _ = write!(text, r#" AND "{key_column}" = ?{}"#, index + 3);
         }
         let mut sql = Sql::new(text);
         sql.bind(DbValue::Text(to.clone()))
@@ -13104,7 +13105,7 @@ mod postgres_repairs_tests {
                     value
                         .get("HasSubtitles")
                         .and_then(Value::as_bool)
-                        .map_or("null".to_string(), |flag| flag.to_string()),
+                        .map_or_else(|| "null".to_string(), |flag| flag.to_string()),
                 );
             }
             (flags.join(","), i64::try_from(stored).unwrap_or_default())
@@ -14112,8 +14113,7 @@ mod postgres_repairs_tests {
                 } else {
                     path
                 },
-                i64::try_from(rebased.map(|rebased| rebased.rows).unwrap_or_default())
-                    .unwrap_or_default(),
+                i64::try_from(rebased.map_or_default(|rebased| rebased.rows)).unwrap_or_default(),
             )
         })
         .await;
