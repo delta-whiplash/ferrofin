@@ -2970,17 +2970,28 @@ mod tests {
         let media_path = rig.media_dir.join(format!("{id}.mkv"));
         std::fs::write(&media_path, b"not really a video").expect("media file");
         let path_str = media_path.to_string_lossy().into_owned();
-        sqlx::query(
+        let mut update = ferrofin_db::dialect::Sql::new(
             r#"UPDATE "BaseItems" SET "Path" = ?2, "RunTimeTicks" = ?3, "Width" = ?4
                WHERE "Id" = ?1"#,
-        )
-        .bind(guid_to_db(id))
-        .bind(&path_str)
-        .bind(runtime_ticks)
-        .bind(video_width)
-        .execute(db.writer())
-        .await
-        .expect("update item media fields");
+        );
+        update.bind(ferrofin_db::transfer::Value::Text(guid_to_db(id)));
+        update.bind(ferrofin_db::transfer::Value::Text(path_str.clone()));
+        for value in [runtime_ticks, video_width] {
+            match value {
+                Some(value) => {
+                    update.bind(ferrofin_db::transfer::Value::Integer(value));
+                }
+                None => {
+                    update.bind_typed(ferrofin_db::transfer::Value::Null, "bigint");
+                }
+            }
+        }
+        db.acquire_writer()
+            .await
+            .expect("writer")
+            .execute(&update)
+            .await
+            .expect("update item media fields");
         let repo = crate::FerrofinMediaStreamRepository::new(db.clone());
         repo.save_media_streams(
             id,
