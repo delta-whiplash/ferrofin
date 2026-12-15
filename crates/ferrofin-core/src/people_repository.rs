@@ -27,14 +27,13 @@ use std::collections::{HashMap, HashSet};
 use async_trait::async_trait;
 use ferrofin_db::Database;
 use ferrofin_db::backend::DbDialect;
-use ferrofin_db::dialect::{Sql, insert_or_ignore, json_array_each};
+use ferrofin_db::dialect::{Sql, insert_or_ignore, json_array_each, nocase};
 use ferrofin_db::entities::base_items::PeopleEntity;
 use ferrofin_db::executor::DbExec;
 use ferrofin_db::store::{datetime_to_db, guid_to_db, opt_datetime_to_db};
 use ferrofin_db::transfer::Value;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::querying::QueryResult;
-use sqlx::QueryBuilder;
 
 /// A `Person` row's `SortName`.
 ///
@@ -48,27 +47,15 @@ use sqlx::QueryBuilder;
 fn person_sort_name(name: &str) -> String {
     crate::kinds::sort_name_for(BaseItemKind::Person, name)
 }
-use sqlx::Sqlite;
+use crate::translate_query::QuerySink;
 use uuid::Uuid;
 
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::InternalPeopleQuery;
 use ferrofin_traits::persistence::{PeopleRepository, PersonMetadata, WrittenPerson};
 
-use crate::db_error::db_err;
 use crate::item_type_lookup;
 use crate::item_type_lookup::stored_type_name;
-
-/// `PeopleEntity` + the `COUNT(*) OVER()` total, so a single query returns
-/// both the page and the pagination total without a separate round-trip.
-#[derive(sqlx::FromRow)]
-#[sqlx(rename_all = "PascalCase")]
-struct PeopleWithCount {
-    id: String,
-    name: String,
-    person_type: Option<String>,
-    total_count: i64,
-}
 
 /// The stored `Type` name of a `Person` item, used by the `is_favorite`
 /// user-data set (C# `itemTypeLookup.BaseItemKindNames[Person]`).
@@ -339,7 +326,7 @@ impl FerrofinPeopleRepository {
     /// it derives, else (identity seam unwired) `fallback`.
     async fn person_item_id_for_write(
         &self,
-        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        tx: &mut dyn DbExec,
         name: &str,
         fallback: &str,
     ) -> Result<String, ServiceError> {
@@ -520,34 +507,45 @@ impl FerrofinPeopleRepository {
     ///
     /// Returns a [`ServiceError`] when a read fails.
     pub(crate) async fn partition_person_items(&self) -> Result<PersonPartition, ServiceError> {
-        let rows: Vec<(String, Option<String>, Option<String>, bool)> = sqlx::query_as(
+        let mut conn = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut by_type = Sql::new(
             r#"SELECT "Id", "Name", "CleanName", "IsLocked" FROM "BaseItems"
                WHERE "Type" = ?1 ORDER BY "SortName", "Id""#,
-        )
-        .bind(PERSON_TYPE_NAME)
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
+        );
+        by_type.bind(Value::Text(PERSON_TYPE_NAME.to_owned()));
+        let rows = conn
+            .fetch_all(&by_type)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         let stored: Vec<StoredPerson> = rows
             .into_iter()
-            .filter_map(|(id, name, clean_name, is_locked)| {
-                let Ok(parsed) = Uuid::parse_str(&id) else {
+            .filter_map(|row| {
+                let id = row.text("Id")?;
+                let Ok(parsed) = Uuid::parse_str(id) else {
                     tracing::debug!(id, "skipping a person row whose id is not a guid");
                     return None;
                 };
                 Some(StoredPerson {
                     id: parsed,
-                    name,
-                    clean_name,
-                    is_locked,
+                    name: row.text("Name").map(str::to_owned),
+                    clean_name: row.text("CleanName").map(str::to_owned),
+                    is_locked: row.integer("IsLocked").is_some_and(|v| v != 0),
                 })
             })
             .collect();
-        let names: Vec<String> =
-            sqlx::query_scalar(r#"SELECT DISTINCT "Name" FROM "Peoples" ORDER BY "Name""#)
-                .fetch_all(self.db.pool())
-                .await
-                .map_err(db_err)?;
+        let names: Vec<String> = conn
+            .fetch_all(&Sql::new(
+                r#"SELECT DISTINCT "Name" FROM "Peoples" ORDER BY "Name""#,
+            ))
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .into_iter()
+            .filter_map(|row| row.text("Name").map(str::to_owned))
+            .collect();
         Ok(partition_credits_by_person_id(
             &names,
             |name| self.person_ids(name),
@@ -578,15 +576,16 @@ impl FerrofinPeopleRepository {
             // Reads before it writes: lock first (see `Database::writer`).
             let mut tx = self
                 .db
-                .writer()
-                .begin_with("BEGIN IMMEDIATE")
+                .begin_write()
                 .await
-                .map_err(db_err)?;
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
             let item_id = self.person_item_id_for_write(&mut tx, name, "").await?;
             let inserted = self
                 .insert_person_item(&mut tx, PERSON_TYPE_NAME, name, &item_id)
                 .await?;
-            tx.commit().await.map_err(db_err)?;
+            tx.commit()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
             if inserted {
                 self.create_person_directory(name).await;
                 created += 1;
@@ -599,8 +598,9 @@ impl FerrofinPeopleRepository {
     /// ensures the target exists, copies still-empty enrichment columns,
     /// repoints user data + images (clashes keep the target's rows), and
     /// drops the duplicate.
+    #[allow(clippy::too_many_lines)] // one statement group per step of the collapse
     async fn collapse_person_row(
-        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        tx: &mut dyn DbExec,
         person_type: &str,
         name: &str,
         path: Option<&str>,
@@ -610,7 +610,7 @@ impl FerrofinPeopleRepository {
     ) -> Result<(), ServiceError> {
         if create_target {
             let clean = crate::text_util::get_clean_value(name);
-            sqlx::query(
+            let mut insert = Sql::new(insert_or_ignore(
                 // `SortName` is written here, not derived on read. C#
                 // `BaseItem.SortName` lazily computes `CreateSortName()` and is
                 // never null for a named item, and `BaseItemRepository` persists
@@ -622,7 +622,7 @@ impl FerrofinPeopleRepository {
                 // diacritics removed, exactly as Jellyfin writes it. This
                 // insert bypasses `upsert_item`, so nothing else would set it.
                 concat!(
-                    r#"INSERT OR IGNORE INTO "BaseItems"
+                    r#"INTO "BaseItems"
                    ("Id","Type","Name","CleanName","SortName","PresentationUniqueKey","Path",
                     "DateCreated","DateModified","DateLastSaved",
                     "IsFolder","IsInMixedFolder",
@@ -633,20 +633,25 @@ impl FerrofinPeopleRepository {
                     crate::item_persistence_service::unset_values!(),
                     ")"
                 ),
-            )
-            .bind(target)
-            .bind(person_type)
-            .bind(name)
-            .bind(&clean)
-            .bind(person_sort_name(name))
-            .bind(person_presentation_key(target, name))
-            .bind(path)
-            .bind(datetime_to_db(chrono::Utc::now()))
-            .execute(&mut **tx)
-            .await
-            .map_err(db_err)?;
+                tx.dialect(),
+            ));
+            insert.bind(Value::Text(target.to_owned()));
+            insert.bind(Value::Text(person_type.to_owned()));
+            insert.bind(Value::Text(name.to_owned()));
+            insert.bind(Value::Text(clean));
+            insert.bind(Value::Text(person_sort_name(name)));
+            insert.bind(Value::Text(person_presentation_key(target, name)));
+            match path {
+                Some(path) => insert.bind(Value::Text(path.to_owned())),
+                None => insert.bind_typed(Value::Null, "text"),
+            };
+            let now = datetime_to_db(chrono::Utc::now());
+            insert.bind(Value::Text(now));
+            tx.execute(&insert)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
         }
-        sqlx::query(
+        let mut coalesce = Sql::new(
             r#"UPDATE "BaseItems" SET
                  "Overview" = COALESCE("Overview",
                     (SELECT "Overview" FROM "BaseItems" WHERE "Id" = ?1)),
@@ -657,33 +662,65 @@ impl FerrofinPeopleRepository {
                  "ProductionLocations" = COALESCE(NULLIF("ProductionLocations", ''),
                     (SELECT NULLIF("ProductionLocations", '') FROM "BaseItems" WHERE "Id" = ?1), '')
                WHERE "Id" = ?2"#,
-        )
-        .bind(old_id)
-        .bind(target)
-        .execute(&mut **tx)
-        .await
-        .map_err(db_err)?;
-        for sql in [
-            r#"UPDATE OR IGNORE "UserData" SET "ItemId" = ?2 WHERE "ItemId" = ?1"#,
-            r#"UPDATE OR IGNORE "BaseItemImageInfos" SET "ItemId" = ?2 WHERE "ItemId" = ?1"#,
-        ] {
-            sqlx::query(sql)
-                .bind(old_id)
-                .bind(target)
-                .execute(&mut **tx)
+        );
+        coalesce.bind(Value::Text(old_id.to_owned()));
+        coalesce.bind(Value::Text(target.to_owned()));
+        tx.execute(&coalesce)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        // Repoint child rows at the target, keeping the target's rows where a
+        // repoint would collide. SQLite spells that `UPDATE OR IGNORE`;
+        // PostgreSQL has no such verb, so the colliding rows are dropped
+        // first (the DELETEs below drop the leftovers either way) and the
+        // rest renamed with a plain UPDATE. `BaseItemImageInfos` keys on its
+        // own `Id`, so repointing its `ItemId` can never collide.
+        let mut repoint: Vec<Sql> = Vec::new();
+        match tx.dialect() {
+            DbDialect::Sqlite => {
+                for table in ["UserData", "BaseItemImageInfos"] {
+                    let mut sql = Sql::new(format!(
+                        r#"UPDATE OR IGNORE "{table}" SET "ItemId" = ?2 WHERE "ItemId" = ?1"#
+                    ));
+                    sql.bind(Value::Text(old_id.to_owned()));
+                    sql.bind(Value::Text(target.to_owned()));
+                    repoint.push(sql);
+                }
+            }
+            DbDialect::Postgres => {
+                let mut drop_user = Sql::new(
+                    r#"DELETE FROM "UserData" AS u WHERE u."ItemId" = ?1
+                       AND EXISTS (SELECT 1 FROM "UserData" x
+                                   WHERE x."ItemId" = ?2 AND x."UserId" = u."UserId"
+                                     AND x."CustomDataKey" = u."CustomDataKey")"#,
+                );
+                drop_user.bind(Value::Text(old_id.to_owned()));
+                drop_user.bind(Value::Text(target.to_owned()));
+                repoint.push(drop_user);
+                for table in ["UserData", "BaseItemImageInfos"] {
+                    let mut sql = Sql::new(format!(
+                        r#"UPDATE "{table}" SET "ItemId" = ?2 WHERE "ItemId" = ?1"#
+                    ));
+                    sql.bind(Value::Text(old_id.to_owned()));
+                    sql.bind(Value::Text(target.to_owned()));
+                    repoint.push(sql);
+                }
+            }
+        }
+        for sql in &repoint {
+            tx.execute(sql)
                 .await
-                .map_err(db_err)?;
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
         }
         for sql in [
             r#"DELETE FROM "UserData" WHERE "ItemId" = ?1"#,
             r#"DELETE FROM "BaseItemImageInfos" WHERE "ItemId" = ?1"#,
             r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#,
         ] {
-            sqlx::query(sql)
-                .bind(old_id)
-                .execute(&mut **tx)
+            let mut delete = Sql::new(sql);
+            delete.bind(Value::Text(old_id.to_owned()));
+            tx.execute(&delete)
                 .await
-                .map_err(db_err)?;
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
         }
         Ok(())
     }
@@ -706,32 +743,48 @@ impl FerrofinPeopleRepository {
         if self.identity.is_none() {
             return Ok(0);
         }
-        let done: Option<String> =
-            sqlx::query_scalar(r#"SELECT "Value" FROM "FerrofinMeta" WHERE "Key" = ?1 LIMIT 1"#)
-                .bind(META_KEY)
-                .fetch_optional(self.db.pool())
-                .await
-                .map_err(db_err)?;
+        let mut conn = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut meta = Sql::new(r#"SELECT "Value" FROM "FerrofinMeta" WHERE "Key" = ?1 LIMIT 1"#);
+        meta.bind(Value::Text(META_KEY.to_owned()));
+        let done: Option<String> = conn
+            .fetch_all(&meta)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .into_iter()
+            .next()
+            .and_then(|row| row.text("Value").map(str::to_owned));
         if done.as_deref() == Some("1") {
             return Ok(0);
         }
 
         let person_type = stored_type_name(BaseItemKind::Person).unwrap_or_default();
-        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-            r#"SELECT "Id", "Name" FROM "BaseItems" WHERE "Type" = ?1 ORDER BY "Id""#,
-        )
-        .bind(person_type)
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
+        let mut by_type =
+            Sql::new(r#"SELECT "Id", "Name" FROM "BaseItems" WHERE "Type" = ?1 ORDER BY "Id""#);
+        by_type.bind(Value::Text(person_type.to_owned()));
+        let rows: Vec<(String, Option<String>)> = conn
+            .fetch_all(&by_type)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .into_iter()
+            .map(|row| {
+                (
+                    row.text("Id").unwrap_or_default().to_owned(),
+                    row.text("Name").map(str::to_owned),
+                )
+            })
+            .collect();
+        drop(conn);
 
         // Reads before it writes: lock first (see `Database::writer`).
         let mut tx = self
             .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
+            .begin_write()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         let mut collapsed: u64 = 0;
         let mut seen_targets: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (old_id, name) in rows {
@@ -761,15 +814,17 @@ impl FerrofinPeopleRepository {
             .await?;
             collapsed += 1;
         }
-        sqlx::query(
+        let mut mark = Sql::new(
             r#"INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, '1')
                ON CONFLICT("Key") DO UPDATE SET "Value" = '1'"#,
-        )
-        .bind(META_KEY)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)?;
+        );
+        mark.bind(Value::Text(META_KEY.to_owned()));
+        tx.execute(&mark)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(collapsed)
     }
 
@@ -787,29 +842,35 @@ impl FerrofinPeopleRepository {
     /// Returns whether a row was written: `false` when `item_id` has one.
     async fn insert_person_item(
         &self,
-        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        tx: &mut dyn DbExec,
         type_name: &str,
         name: &str,
         item_id: &str,
     ) -> Result<bool, ServiceError> {
         let now = datetime_to_db(chrono::Utc::now());
-        let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "{PERSON_ITEM_INSERT}{PERSON_ITEM_ROW}"
-        )))
-        .bind(item_id)
-        .bind(type_name)
-        .bind(name)
-        .bind(crate::text_util::get_clean_value(name))
-        .bind(person_sort_name(name))
-        .bind(person_presentation_key(item_id, name))
-        .bind(self.person_stored_path(name))
-        .bind(&now)
-        .bind(&now)
-        .bind(&now)
-        .execute(&mut **tx)
-        .await
-        .map_err(db_err)?
-        .rows_affected();
+        let body = format!(
+            "{}{}",
+            PERSON_ITEM_INSERT.trim_start_matches("INSERT OR IGNORE "),
+            PERSON_ITEM_ROW
+        );
+        let mut sql = Sql::new(insert_or_ignore(&body, tx.dialect()));
+        sql.bind(Value::Text(item_id.to_owned()));
+        sql.bind(Value::Text(type_name.to_owned()));
+        sql.bind(Value::Text(name.to_owned()));
+        sql.bind(Value::Text(crate::text_util::get_clean_value(name)));
+        sql.bind(Value::Text(person_sort_name(name)));
+        sql.bind(Value::Text(person_presentation_key(item_id, name)));
+        match self.person_stored_path(name) {
+            Some(path) => sql.bind(Value::Text(path)),
+            None => sql.bind_typed(Value::Null, "text"),
+        };
+        sql.bind(Value::Text(now.clone()));
+        sql.bind(Value::Text(now.clone()));
+        sql.bind(Value::Text(now));
+        let inserted = tx
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(inserted > 0)
     }
 
@@ -948,14 +1009,37 @@ impl FerrofinPeopleRepository {
         let Some(person_type) = stored_type_name(BaseItemKind::Person) else {
             return Ok(0);
         };
-        let rows: Vec<PersonRepairRow> = sqlx::query_as(
+        let mut conn = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut by_type = Sql::new(
             r#"SELECT "Id", "Name", "SortName", "Path", coalesce("ForcedSortName", '')
                    FROM "BaseItems" WHERE "Type" = ?1"#,
-        )
-        .bind(person_type)
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
+        );
+        by_type.bind(Value::Text(person_type.to_owned()));
+        let rows: Vec<PersonRepairRow> = conn
+            .fetch_all(&by_type)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .into_iter()
+            .map(|row| {
+                (
+                    row.text("Id").unwrap_or_default().to_owned(),
+                    row.text("Name").map(str::to_owned),
+                    row.text("SortName").map(str::to_owned),
+                    row.text("Path").map(str::to_owned),
+                    row.at(4)
+                        .and_then(|value| match value {
+                            Value::Text(text) => Some(text.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default(),
+                )
+            })
+            .collect();
+        drop(conn);
 
         let mut pending: Vec<PersonRepairWrite> = Vec::new();
         for (id, name, sort_name, path, forced) in rows {
@@ -980,22 +1064,34 @@ impl FerrofinPeopleRepository {
             return Ok(0);
         }
 
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         for (id, sort_name, path) in &pending {
-            sqlx::query(
+            let mut sql = Sql::new(
                 r#"UPDATE "BaseItems"
                    SET "SortName" = COALESCE(?2, "SortName"),
                        "Path" = COALESCE("Path", ?3)
                    WHERE "Id" = ?1"#,
-            )
-            .bind(id)
-            .bind(sort_name)
-            .bind(path)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            );
+            sql.bind(Value::Text(id.clone()));
+            match sort_name {
+                Some(value) => sql.bind(Value::Text(value.clone())),
+                None => sql.bind_typed(Value::Null, "text"),
+            };
+            match path {
+                Some(value) => sql.bind(Value::Text(value.clone())),
+                None => sql.bind_typed(Value::Null, "text"),
+            };
+            tx.execute(&sql)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
         }
-        tx.commit().await.map_err(db_err)?;
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         for (_, _, path) in &pending {
             // the row stores the token; the directory is made where it points
             if let Some(path) = path.as_deref().map(|path| self.virtual_paths.expand(path))
@@ -1118,6 +1214,20 @@ fn written_person(
             .map(str::to_owned),
         provider_id: person.provider_id.filter(|id| *id > 0),
     })
+}
+
+/// Hydrates a [`PeopleEntity`] from a `"Peoples"` (optionally joined) row:
+/// columns a projection does not carry keep their defaults, as the sqlx
+/// `FromRow` reads did.
+fn people_entity_from_row(row: &ferrofin_db::executor::DbRow) -> PeopleEntity {
+    PeopleEntity {
+        id: row.text("Id").unwrap_or_default().to_owned(),
+        name: row.text("Name").unwrap_or_default().to_owned(),
+        person_type: row.text("PersonType").map(str::to_owned),
+        role: row.text("Role").map(str::to_owned),
+        sort_order: row.integer("SortOrder"),
+        ..PeopleEntity::default()
+    }
 }
 
 /// Inserts `item_id`'s credit rows in credit order, each `credits[i]` mapped
@@ -1366,7 +1476,7 @@ fn is_valid_person_type(value: &str) -> bool {
 /// candidate rows its representative is chosen from (`d`) and to the outer row
 /// (`p`).
 #[allow(clippy::too_many_lines)] // one arm per C# `TranslateQuery` predicate
-fn push_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalPeopleQuery, alias: &str) {
+fn push_predicates<S: QuerySink>(qb: &mut S, filter: &InternalPeopleQuery, alias: &str) {
     // C# `IsFavorite` (v12.2 `PeopleRepository.cs:402-416`): the names of the
     // `Person` items the user has a row for with that flag, as one
     // uncorrelated set (`favoriteNames.Contains(e.Name)`). SQLite builds it
@@ -1380,18 +1490,18 @@ fn push_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalPeopleQuery, 
             r#" AND {alias}."Name" IN (SELECT bi."Name" FROM "BaseItems" bi
                 WHERE bi."Type" = "#
         ));
-        qb.push_bind(PERSON_TYPE_NAME);
+        qb.push_bind_owned(PERSON_TYPE_NAME.to_owned());
         qb.push(r#" AND bi."Id" IN (SELECT ud."ItemId" FROM "UserData" ud WHERE ud."UserId" = "#);
-        qb.push_bind(guid_to_db(user_id));
+        qb.push_bind_owned(guid_to_db(user_id));
         qb.push(r#" AND ud."IsFavorite" = "#);
-        qb.push_bind(i64::from(is_favorite));
+        qb.push_bind_i64(i64::from(is_favorite));
         qb.push("))");
     }
     if !filter.item_id.is_nil() {
         qb.push(format!(
             r#" AND EXISTS (SELECT 1 FROM "PeopleBaseItemMap" mx WHERE mx."PeopleId" = {alias}."Id" AND mx."ItemId" = "#
         ));
-        qb.push_bind(guid_to_db(filter.item_id));
+        qb.push_bind_owned(guid_to_db(filter.item_id));
         qb.push(")");
     }
     if let Some(parent) = filter.parent_id {
@@ -1400,7 +1510,7 @@ fn push_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalPeopleQuery, 
                 JOIN "AncestorIds" a ON a."ItemId" = mp."ItemId"
                 WHERE mp."PeopleId" = {alias}."Id" AND a."ParentItemId" = "#
         ));
-        qb.push_bind(guid_to_db(parent));
+        qb.push_bind_owned(guid_to_db(parent));
         qb.push(")");
     }
     if !filter.appears_in_item_id.is_nil() {
@@ -1414,9 +1524,11 @@ fn push_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalPeopleQuery, 
         .collect();
     if !include.is_empty() {
         qb.push(format!(r#" AND {alias}."PersonType" IN ("#));
-        let mut sep = qb.separated(", ");
-        for t in include {
-            sep.push_bind(t.clone());
+        for (i, t) in include.iter().enumerate() {
+            if i > 0 {
+                qb.push(", ");
+            }
+            qb.push_bind_owned((*t).clone());
         }
         qb.push(")");
     }
@@ -1429,9 +1541,11 @@ fn push_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalPeopleQuery, 
         qb.push(format!(
             r#" AND ({alias}."PersonType" IS NULL OR {alias}."PersonType" NOT IN ("#
         ));
-        let mut sep = qb.separated(", ");
-        for t in exclude {
-            sep.push_bind(t.clone());
+        for (i, t) in exclude.iter().enumerate() {
+            if i > 0 {
+                qb.push(", ");
+            }
+            qb.push_bind_owned((*t).clone());
         }
         qb.push("))");
     }
@@ -1441,9 +1555,9 @@ fn push_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalPeopleQuery, 
         qb.push(format!(
             r#" AND EXISTS (SELECT 1 FROM "PeopleBaseItemMap" mo WHERE mo."PeopleId" = {alias}."Id" AND mo."ItemId" = "#
         ));
-        qb.push_bind(guid_to_db(filter.item_id));
+        qb.push_bind_owned(guid_to_db(filter.item_id));
         qb.push(r#" AND mo."ListOrder" <= "#);
-        qb.push_bind(i64::from(max_order));
+        qb.push_bind_i64(i64::from(max_order));
         qb.push(")");
     }
     // PG note: ferrofin_{upper,lower}_invariant are locale upper()/lower() on
@@ -1456,7 +1570,7 @@ fn push_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalPeopleQuery, 
         qb.push(format!(
             r#" AND ferrofin_upper_invariant({alias}."Name") LIKE "#
         ));
-        qb.push_bind(format!("%{}%", like_literal(&upper_invariant(contains))));
+        qb.push_bind_owned(format!("%{}%", like_literal(&upper_invariant(contains))));
         qb.push(r" ESCAPE '\'");
     }
     if let Some(prefix) = filter
@@ -1467,7 +1581,7 @@ fn push_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalPeopleQuery, 
         qb.push(format!(
             r#" AND ferrofin_upper_invariant({alias}."Name") LIKE "#
         ));
-        qb.push_bind(format!("{}%", like_literal(&upper_invariant(prefix))));
+        qb.push_bind_owned(format!("{}%", like_literal(&upper_invariant(prefix))));
         qb.push(r" ESCAPE '\'");
     }
     if let Some(less) = filter
@@ -1478,7 +1592,7 @@ fn push_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalPeopleQuery, 
         qb.push(format!(
             r#" AND ferrofin_lower_invariant({alias}."Name") < "#
         ));
-        qb.push_bind(lower_invariant(less));
+        qb.push_bind_owned(lower_invariant(less));
     }
     if let Some(ge) = filter
         .name_starts_with_or_greater
@@ -1488,14 +1602,15 @@ fn push_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalPeopleQuery, 
         qb.push(format!(
             r#" AND ferrofin_lower_invariant({alias}."Name") >= "#
         ));
-        qb.push_bind(lower_invariant(ge));
+        qb.push_bind_owned(lower_invariant(ge));
     }
     if filter.must_have_item {
         qb.push(" AND ");
-        qb.push(has_person_item(alias));
+        qb.push(has_person_item(alias, qb.dialect()));
     }
     if filter.access_filter.is_some() {
-        qb.push(" AND ").push(accessible_person(alias));
+        let dialect = qb.dialect();
+        qb.push(" AND ").push(accessible_person(alias, dialect));
     }
 }
 
@@ -1509,8 +1624,8 @@ fn push_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalPeopleQuery, 
 /// for every `Peoples` row the total visits, that measured ~8x slower on the
 /// bench library than building the set once, from the libraries' items
 /// (`IX_BaseItems_TopParentId_Id`) to their credits (the map's primary key).
-fn open_query(filter: &InternalPeopleQuery) -> QueryBuilder<Sqlite> {
-    let mut qb = QueryBuilder::new("");
+fn open_query(filter: &InternalPeopleQuery, dialect: DbDialect) -> Sql {
+    let mut qb = Sql::new("").with_dialect(dialect);
     let Some(access) = &filter.access_filter else {
         return qb;
     };
@@ -1524,11 +1639,15 @@ fn open_query(filter: &InternalPeopleQuery) -> QueryBuilder<Sqlite> {
     );
     if !access.top_parent_ids.is_empty() {
         qb.push(" AND ");
-        crate::translate_query::push_in_list(
-            &mut qb,
-            r#"aci."TopParentId""#,
-            &crate::translate_query::to_guid_strings(&access.top_parent_ids),
-        );
+        qb.push(r#"aci."TopParentId" IN ("#);
+        let parents = crate::translate_query::to_guid_strings(&access.top_parent_ids);
+        for (i, parent) in ferrofin_db::padded_in_list(&parents).iter().enumerate() {
+            if i > 0 {
+                qb.push(", ");
+            }
+            qb.push_bind_owned((*parent).clone());
+        }
+        qb.push(")");
     }
     crate::translate_query::append_parental_restrictions(&mut qb, access, "aci");
     qb.push(") ");
@@ -1539,8 +1658,12 @@ fn open_query(filter: &InternalPeopleQuery) -> QueryBuilder<Sqlite> {
 /// [`open_query`] statement's `AccessiblePeople`. The `+` keeps the planner
 /// from driving the query off the set, which would lose the name index's order
 /// and dedup every person before the `LIMIT`.
-fn accessible_person(alias: &str) -> String {
-    format!(r#"+{alias}."Id" IN "AccessiblePeople""#)
+fn accessible_person(alias: &str, dialect: DbDialect) -> String {
+    let pin: &str = match dialect {
+        DbDialect::Sqlite => "+",
+        DbDialect::Postgres => "",
+    };
+    format!(r#"{pin}{alias}."Id" IN "AccessiblePeople""#)
 }
 
 /// C# `MustHaveItem`: a `Person` item with exactly this credit's name exists
@@ -1550,9 +1673,13 @@ fn accessible_person(alias: &str) -> String {
 /// `IX_BaseItems_Name` and reads the row to check `Type` (the `+` keeps the
 /// planner off the `Type`-led indexes); the type literal is a constant, so
 /// inlining it is injection-safe.
-fn has_person_item(alias: &str) -> String {
+fn has_person_item(alias: &str, dialect: DbDialect) -> String {
+    let pin: &str = match dialect {
+        DbDialect::Sqlite => "+",
+        DbDialect::Postgres => "",
+    };
     format!(
-        r#"EXISTS (SELECT 1 FROM "BaseItems" b WHERE b."Name" = {alias}."Name" AND +b."Type" = '{PERSON_TYPE_NAME}')"#
+        r#"EXISTS (SELECT 1 FROM "BaseItems" b WHERE b."Name" = {alias}."Name" AND {pin}b."Type" = '{PERSON_TYPE_NAME}')"#
     )
 }
 
@@ -1572,8 +1699,8 @@ fn appears_in_item(item_id: Uuid, alias: &str) -> String {
 
 /// Opens `SELECT <cols> FROM "Peoples" p WHERE 1 = 1` (after the access
 /// filter's set, [`open_query`]), ready for [`push_predicates`].
-fn base_query(cols: &str, filter: &InternalPeopleQuery) -> QueryBuilder<Sqlite> {
-    let mut qb = open_query(filter);
+fn base_query(cols: &str, filter: &InternalPeopleQuery, dialect: DbDialect) -> Sql {
+    let mut qb = open_query(filter, dialect);
     qb.push(format!(r#"SELECT {cols} FROM "Peoples" p WHERE 1 = 1"#));
     qb
 }
@@ -1602,11 +1729,19 @@ fn base_query(cols: &str, filter: &InternalPeopleQuery) -> QueryBuilder<Sqlite> 
 /// predicates: SQLite evaluates correlated sub-selects in written order, so a
 /// row that fails a predicate (`isFavorite`, a selective `parentId`) is
 /// rejected before its name group is probed.
-fn push_dedup_predicate(qb: &mut QueryBuilder<Sqlite>, filter: &InternalPeopleQuery) {
-    qb.push(
-        r#" AND NOT EXISTS (SELECT 1 FROM "Peoples" d
+fn push_dedup_predicate<S: QuerySink>(qb: &mut S, filter: &InternalPeopleQuery) {
+    match qb.dialect() {
+        DbDialect::Sqlite => qb.push(
+            r#" AND NOT EXISTS (SELECT 1 FROM "Peoples" d
      WHERE d."Name" = p."Name" COLLATE NOCASE AND d."Id" < p."Id""#,
-    );
+        ),
+        DbDialect::Postgres => qb.push(format!(
+            r#" AND NOT EXISTS (SELECT 1 FROM "Peoples" d
+     WHERE {} = {} AND d."Id" < p."Id""#,
+            nocase(r#"d."Name""#, DbDialect::Postgres),
+            nocase(r#"p."Name""#, DbDialect::Postgres),
+        )),
+    };
     push_predicates(qb, filter, "d");
     qb.push(")");
 }
@@ -1623,22 +1758,26 @@ fn push_dedup_predicate(qb: &mut QueryBuilder<Sqlite>, filter: &InternalPeopleQu
 /// `BaseItems` row read to check `Type`, the same per-row probe upstream's
 /// `MustHaveItem` pays. Under the access filter it counts only the names with
 /// an accessible credit, a lookup in the set [`open_query`] built once.
-fn distinct_names_count(filter: &InternalPeopleQuery) -> String {
+fn distinct_names_count(filter: &InternalPeopleQuery, dialect: DbDialect) -> String {
     let conditions: Vec<String> = [
-        filter.must_have_item.then(|| has_person_item("c")),
+        filter.must_have_item.then(|| has_person_item("c", dialect)),
         filter
             .access_filter
             .is_some()
-            .then(|| accessible_person("c")),
+            .then(|| accessible_person("c", dialect)),
     ]
     .into_iter()
     .flatten()
     .collect();
     if conditions.is_empty() {
-        r#"(SELECT COUNT(DISTINCT "Name" COLLATE NOCASE) FROM "Peoples")"#.to_owned()
+        format!(
+            r#"(SELECT COUNT(DISTINCT {}) FROM "Peoples")"#,
+            nocase(r#""Name""#, dialect)
+        )
     } else {
         format!(
-            r#"(SELECT COUNT(DISTINCT c."Name" COLLATE NOCASE) FROM "Peoples" c WHERE {})"#,
+            r#"(SELECT COUNT(DISTINCT {}) FROM "Peoples" c WHERE {})"#,
+            nocase(r#"c."Name""#, dialect),
             conditions.join(" AND ")
         )
     }
@@ -1691,15 +1830,25 @@ fn narrows_by_name(filter: &InternalPeopleQuery) -> bool {
 /// assert the emitted SQL and its `EXPLAIN QUERY PLAN` — the only way to pin
 /// "this request does not pay for a second full-table aggregate", which no
 /// response-body assertion can see.
-fn by_name_page_query(filter: &InternalPeopleQuery) -> QueryBuilder<Sqlite> {
+#[cfg(test)]
+fn by_name_page_query(filter: &InternalPeopleQuery) -> Sql {
+    by_name_page_query_with_dialect(filter, DbDialect::Sqlite)
+}
+
+/// [`by_name_page_query`] spelled for `dialect`.
+fn by_name_page_query_with_dialect(filter: &InternalPeopleQuery, dialect: DbDialect) -> Sql {
     let total = if narrows_by_name(filter) {
         TOTAL_FILTERED_WINDOW.to_owned()
     } else {
-        format!(r#"{} AS "TotalCount""#, distinct_names_count(filter))
+        format!(
+            r#"{} AS "TotalCount""#,
+            distinct_names_count(filter, dialect)
+        )
     };
     let mut qb = base_query(
         &format!(r#"p."Id", p."Name", p."PersonType", {total}"#),
         filter,
+        dialect,
     );
     push_predicates(&mut qb, filter, "p");
     push_dedup_predicate(&mut qb, filter);
@@ -1707,18 +1856,32 @@ fn by_name_page_query(filter: &InternalPeopleQuery) -> QueryBuilder<Sqlite> {
     // `lower("Name")`. In the e_sqlite3 Jellyfin bundles (no ICU) that folds
     // ASCII only before a byte comparison, the same order `NOCASE` gives on
     // every build — and `NOCASE` keeps the page on the covering index.
-    qb.push(r#" ORDER BY p."Name" COLLATE NOCASE"#);
+    match dialect {
+        DbDialect::Sqlite => {
+            qb.push(r#" ORDER BY p."Name" COLLATE NOCASE"#);
+        }
+        DbDialect::Postgres => {
+            qb.push(format!(" ORDER BY {}", nocase(r#"p."Name""#, dialect)));
+        }
+    }
     let start = filter.start_index.unwrap_or(0);
     if filter.limit > 0 || start > 0 {
-        qb.push(" LIMIT ");
-        qb.push_bind(if filter.limit > 0 {
-            i64::from(filter.limit)
-        } else {
-            -1
-        });
+        match dialect {
+            // PostgreSQL rejects a negative LIMIT; `LIMIT ALL` is its
+            // unbounded spelling.
+            DbDialect::Postgres if filter.limit <= 0 => {
+                qb.push(" LIMIT ALL");
+            }
+            _ => {
+                qb.push(" LIMIT ").push_bind_i64(if filter.limit > 0 {
+                    i64::from(filter.limit)
+                } else {
+                    -1
+                });
+            }
+        }
         if start > 0 {
-            qb.push(" OFFSET ");
-            qb.push_bind(i64::from(start));
+            qb.push(" OFFSET ").push_bind_i64(i64::from(start));
         }
     }
     qb
@@ -1741,14 +1904,29 @@ impl FerrofinPeopleRepository {
     ) -> Result<Vec<PeopleEntity>, ServiceError> {
         /// One credit row: its role and sort order.
         type Credit = (Option<String>, Option<i64>);
-        let credits: Vec<(String, Option<String>, Option<i64>)> = sqlx::query_as(
+        let mut conn = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut by_item = Sql::new(
             r#"SELECT "PeopleId", "Role", "SortOrder" FROM "PeopleBaseItemMap"
                WHERE "ItemId" = ?1 ORDER BY "ListOrder""#,
-        )
-        .bind(guid_to_db(item_id))
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
+        );
+        by_item.bind(Value::Text(guid_to_db(item_id)));
+        let credits: Vec<(String, Option<String>, Option<i64>)> = conn
+            .fetch_all(&by_item)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .into_iter()
+            .map(|row| {
+                (
+                    row.text("PeopleId").unwrap_or_default().to_owned(),
+                    row.text("Role").map(str::to_owned),
+                    row.integer("SortOrder"),
+                )
+            })
+            .collect();
         let mut by_person: HashMap<String, Vec<Credit>> = HashMap::new();
         for (people_id, role, sort_order) in credits {
             by_person
@@ -1933,24 +2111,34 @@ impl FerrofinPeopleRepository {
     /// unnarrowed count is a distinct count off the covering index, not an
     /// aggregate over the representative rows.
     async fn count_people_total(&self, filter: &InternalPeopleQuery) -> Result<i64, ServiceError> {
-        if !narrows_by_name(filter) {
-            let mut qb = open_query(filter);
-            qb.push(format!("SELECT {}", distinct_names_count(filter)));
-            return qb
-                .build_query_scalar()
-                .fetch_one(self.db.pool())
-                .await
-                .map_err(db_err);
-        }
-        let mut qb = base_query("COUNT(*)", filter);
-        push_predicates(&mut qb, filter, "p");
-        push_dedup_predicate(&mut qb, filter);
-        let count: i64 = qb
-            .build_query_scalar()
-            .fetch_one(self.db.pool())
+        let dialect = self.db.dialect();
+        let qb = if narrows_by_name(filter) {
+            let mut qb = base_query("COUNT(*)", filter, dialect);
+            push_predicates(&mut qb, filter, "p");
+            push_dedup_predicate(&mut qb, filter);
+            qb
+        } else {
+            let mut qb = open_query(filter, dialect);
+            qb.push(format!("SELECT {}", distinct_names_count(filter, dialect)));
+            qb
+        };
+        let mut conn = self
+            .db
+            .acquire()
             .await
-            .map_err(db_err)?;
-        Ok(count)
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let rows = conn
+            .fetch_all(&qb)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        Ok(rows
+            .first()
+            .and_then(|row| row.at(0))
+            .and_then(|value| match value {
+                Value::Integer(count) => Some(*count),
+                _ => None,
+            })
+            .unwrap_or_default())
     }
 
     /// The `/Persons` by-name listing: one representative per name among the
@@ -1990,30 +2178,30 @@ impl FerrofinPeopleRepository {
     ) -> Result<QueryResult<PeopleEntity>, ServiceError> {
         // Single query: the total travels alongside each data row, so a page
         // costs one pool acquire and one statement.
-        let mut qb = by_name_page_query(filter);
+        let qb = by_name_page_query_with_dialect(filter, self.db.dialect());
         let start = filter.start_index.unwrap_or(0);
-        let rows = qb
-            .build_query_as::<PeopleWithCount>()
-            .fetch_all(self.db.pool())
+        let mut conn = self
+            .db
+            .acquire()
             .await
-            .map_err(db_err)?;
-        let total = match rows.first() {
-            Some(r) => r.total_count,
-            None if start > 0 => self.count_people_total(filter).await?,
-            None => 0,
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let rows = conn
+            .fetch_all(&qb)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let total = rows
+            .first()
+            .and_then(|r| r.integer("TotalCount"))
+            .unwrap_or_default();
+        // The fallback count takes its own connection, which an in-memory
+        // single-connection pool cannot spare while this one is held.
+        drop(conn);
+        let total = if rows.is_empty() && start > 0 {
+            self.count_people_total(filter).await?
+        } else {
+            total
         };
-        let items = rows
-            .into_iter()
-            .map(|r| PeopleEntity {
-                id: r.id,
-                name: r.name,
-                person_type: r.person_type,
-                role: None,
-                primary_image_url: None,
-                provider_id: None,
-                sort_order: None,
-            })
-            .collect();
+        let items: Vec<PeopleEntity> = rows.iter().map(people_entity_from_row).collect();
         Ok(QueryResult::new(
             Some(start),
             Some(i32::try_from(total).unwrap_or(i32::MAX)),
@@ -2055,18 +2243,25 @@ impl PeopleRepository for FerrofinPeopleRepository {
             // into its credits on the item, carrying the credited role (a
             // character name) and sort order from the map rows.
             let cols = r#"p."Id", p."Name", p."PersonType", NULL AS "Role""#;
-            let mut qb = base_query(cols, filter);
+            let mut qb = base_query(cols, filter, self.db.dialect());
             push_predicates(&mut qb, filter, "p");
             qb.push(
                 r#" ORDER BY (SELECT MIN(mo."ListOrder") FROM "PeopleBaseItemMap" mo
                     WHERE mo."PeopleId" = p."Id" AND mo."ItemId" = "#,
             );
-            qb.push_bind(guid_to_db(filter.item_id));
+            qb.push_bind_owned(guid_to_db(filter.item_id));
             qb.push(r#"), p."PersonType", p."Name""#);
-            qb.build_query_as::<PeopleEntity>()
-                .fetch_all(self.db.pool())
+            let mut conn = self
+                .db
+                .acquire()
                 .await
-                .map_err(db_err)?
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            conn.fetch_all(&qb)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?
+                .iter()
+                .map(people_entity_from_row)
+                .collect::<Vec<_>>()
         };
 
         let total = i32::try_from(rows.len()).unwrap_or(i32::MAX);
@@ -2089,44 +2284,40 @@ impl PeopleRepository for FerrofinPeopleRepository {
     ) -> Result<HashMap<Uuid, Vec<PeopleEntity>>, ServiceError> {
         // The credits for the whole page in one query, tagged with their item so
         // they group back per item in the same ListOrder the single-item read uses.
-        #[derive(sqlx::FromRow)]
-        struct Row {
-            #[sqlx(rename = "ItemId")]
-            item_id: String,
-            #[sqlx(flatten)]
-            person: PeopleEntity,
-        }
         let mut out: HashMap<Uuid, Vec<PeopleEntity>> =
             item_ids.iter().map(|&id| (id, Vec::new())).collect();
         if item_ids.is_empty() {
             return Ok(out);
         }
+        let mut conn = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         for chunk in ferrofin_db::padded_in_chunks(item_ids) {
-            let mut qb = QueryBuilder::<Sqlite>::new(
-                // The role is read back VERBATIM, as in `credits_of`:
-                // `UpdatePeople` normalizes a null role to
-                // `string.Empty` on write (v10.11.8 `PeopleRepository.cs:77-80`)
-                // and `Map` reads `Role = mapping?.Role` with no coalescing
-                // (`:157`), so a roleless credit is serialized as `"Role": ""`.
-                // `SortOrder` too: `AttachPeople` orders the DTO's people by
-                // it (`Map` reads `SortOrder = mapping?.SortOrder`, `:378`).
+            // The role is read back VERBATIM, as in `credits_of`:
+            // `UpdatePeople` normalizes a null role to
+            // `string.Empty` on write (v10.11.8 `PeopleRepository.cs:77-80`)
+            // and `Map` reads `Role = mapping?.Role` with no coalescing
+            // (`:157`), so a roleless credit is serialized as `"Role": ""`.
+            // `SortOrder` too: `AttachPeople` orders the DTO's people by
+            // it (`Map` reads `SortOrder = mapping?.SortOrder`, `:378`).
+            let mut sql = Sql::new(format!(
                 r#"SELECT m."ItemId", p."Id", p."Name", p."PersonType", m."Role", m."SortOrder"
                    FROM "PeopleBaseItemMap" m JOIN "Peoples" p ON p."Id" = m."PeopleId"
-                   WHERE m."ItemId" IN ("#,
-            );
-            let mut sep = qb.separated(", ");
+                   WHERE m."ItemId" IN ({}) ORDER BY m."ItemId", m."ListOrder", p."PersonType", p."Name""#,
+                ferrofin_db::numbered_placeholders(1..=chunk.len())
+            ));
             for id in chunk {
-                sep.push_bind(guid_to_db(*id));
+                sql.bind(Value::Text(guid_to_db(*id)));
             }
-            qb.push(r#") ORDER BY m."ItemId", m."ListOrder", p."PersonType", p."Name""#);
-            let rows = qb
-                .build_query_as::<Row>()
-                .fetch_all(self.db.pool())
+            let rows = conn
+                .fetch_all(&sql)
                 .await
-                .map_err(db_err)?;
-            for row in rows {
-                if let Ok(id) = Uuid::parse_str(&row.item_id) {
-                    out.entry(id).or_default().push(row.person);
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            for row in &rows {
+                if let Ok(id) = Uuid::parse_str(row.text("ItemId").unwrap_or_default()) {
+                    out.entry(id).or_default().push(people_entity_from_row(row));
                 }
             }
         }
@@ -2154,7 +2345,11 @@ impl PeopleRepository for FerrofinPeopleRepository {
         names: &[String],
     ) -> Result<Vec<Option<Uuid>>, ServiceError> {
         let names: Vec<&str> = names.iter().map(|name| name.trim()).collect();
-        let mut conn = self.db.pool().acquire().await.map_err(db_err)?;
+        let mut conn = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(self
             .stored_person_item_ids(&mut conn, &names)
             .await?
@@ -2256,21 +2451,38 @@ impl PeopleRepository for FerrofinPeopleRepository {
         person_id: Uuid,
         metadata: PersonMetadata,
     ) -> Result<(), ServiceError> {
-        sqlx::query(
-            // No birthplace is the joined empty list upstream's mapper writes, never NULL.
+        let mut conn = self
+            .db
+            .acquire_writer()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        // No birthplace is the joined empty list upstream's mapper writes, never NULL.
+        let mut sql = Sql::new(
             r#"UPDATE "BaseItems"
                SET "Overview" = ?2, "PremiereDate" = ?3, "EndDate" = ?4,
                    "ProductionLocations" = coalesce(?5, '')
                WHERE "Id" = ?1"#,
-        )
-        .bind(guid_to_db(person_id))
-        .bind(metadata.overview)
-        .bind(opt_datetime_to_db(metadata.premiere_date))
-        .bind(opt_datetime_to_db(metadata.end_date))
-        .bind(metadata.birthplace)
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
+        );
+        sql.bind(Value::Text(guid_to_db(person_id)));
+        match metadata.overview {
+            Some(value) => sql.bind(Value::Text(value)),
+            None => sql.bind_typed(Value::Null, "text"),
+        };
+        match opt_datetime_to_db(metadata.premiere_date) {
+            Some(value) => sql.bind(Value::Text(value)),
+            None => sql.bind_typed(Value::Null, "text"),
+        };
+        match opt_datetime_to_db(metadata.end_date) {
+            Some(value) => sql.bind(Value::Text(value)),
+            None => sql.bind_typed(Value::Null, "text"),
+        };
+        match metadata.birthplace {
+            Some(value) => sql.bind(Value::Text(value)),
+            None => sql.bind_typed(Value::Null, "text"),
+        };
+        conn.execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(())
     }
 
@@ -2278,14 +2490,21 @@ impl PeopleRepository for FerrofinPeopleRepository {
         &self,
         filter: &InternalPeopleQuery,
     ) -> Result<Vec<String>, ServiceError> {
-        let mut qb = base_query(r#"DISTINCT p."Name""#, filter);
+        let mut qb = base_query(r#"DISTINCT p."Name""#, filter, self.db.dialect());
         push_predicates(&mut qb, filter, "p");
         qb.push(r#" ORDER BY p."Name""#);
-        let mut names: Vec<String> = qb
-            .build_query_scalar::<String>()
-            .fetch_all(self.db.pool())
+        let mut conn = self
+            .db
+            .acquire()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut names: Vec<String> = conn
+            .fetch_all(&qb)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .into_iter()
+            .filter_map(|row| row.text("Name").map(str::to_owned))
+            .collect();
         if let Some(start) = filter.start_index.filter(|s| *s > 0) {
             let start = usize::try_from(start).unwrap_or(usize::MAX);
             names = names.into_iter().skip(start).collect();
@@ -4424,10 +4643,7 @@ mod tests {
             },
             InternalPeopleQuery::default(),
         ] {
-            let sql = super::by_name_page_query(&query)
-                .into_sql()
-                .as_str()
-                .to_owned();
+            let sql = super::by_name_page_query(&query).text().to_owned();
             assert!(
                 !sql.contains("OVER()"),
                 "unnarrowed page must not window-count every deduped row: {sql}"
@@ -4453,8 +4669,7 @@ mod tests {
         // ordering every person in the library first. `EXPLAIN QUERY PLAN` names
         // each extra materialization pass `(subquery-N)`.
         let sql = super::by_name_page_query(&InternalPeopleQuery::default())
-            .into_sql()
-            .as_str()
+            .text()
             .to_owned();
         let plan: Vec<(i64, i64, i64, String)> =
             sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
@@ -4489,8 +4704,7 @@ mod tests {
         assert!(super::narrows_by_name(&narrowed));
         assert!(
             super::by_name_page_query(&narrowed)
-                .into_sql()
-                .as_str()
+                .text()
                 .to_owned()
                 .contains("OVER()")
         );
@@ -4546,8 +4760,7 @@ mod tests {
             must_have_item: true,
             ..Default::default()
         })
-        .into_sql()
-        .as_str()
+        .text()
         .to_owned();
         let plan: Vec<(i64, i64, i64, String)> =
             sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
@@ -4947,10 +5160,7 @@ mod tests {
             must_have_item: true,
             ..Default::default()
         };
-        let sql = super::by_name_page_query(&query)
-            .into_sql()
-            .as_str()
-            .to_owned();
+        let sql = super::by_name_page_query(&query).text().to_owned();
         let plan: Vec<(i64, i64, i64, String)> =
             sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
                 .fetch_all(db.pool())
@@ -4984,10 +5194,7 @@ mod tests {
             ..Default::default()
         };
         assert!(!super::narrows_by_name(&query));
-        let sql = super::by_name_page_query(&query)
-            .into_sql()
-            .as_str()
-            .to_owned();
+        let sql = super::by_name_page_query(&query).text().to_owned();
         assert!(!sql.contains("OVER()"), "{sql}");
         assert!(
             sql.contains(r#"COUNT(DISTINCT c."Name" COLLATE NOCASE)"#),
@@ -4999,10 +5206,7 @@ mod tests {
             must_have_item: true,
             ..Default::default()
         };
-        let sql = super::by_name_page_query(&unpaged)
-            .into_sql()
-            .as_str()
-            .to_owned();
+        let sql = super::by_name_page_query(&unpaged).text().to_owned();
         let plan: Vec<(i64, i64, i64, String)> =
             sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
                 .fetch_all(db.pool())
@@ -5106,10 +5310,7 @@ mod tests {
             limit: 20,
             ..Default::default()
         };
-        let sql = super::by_name_page_query(&query)
-            .into_sql()
-            .as_str()
-            .to_owned();
+        let sql = super::by_name_page_query(&query).text().to_owned();
         let plan: Vec<(i64, i64, i64, String)> =
             sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
                 .fetch_all(db.pool())
@@ -5274,10 +5475,7 @@ mod tests {
                 must_have_item: true,
                 ..query
             };
-            let sql = super::by_name_page_query(&query)
-                .into_sql()
-                .as_str()
-                .to_owned();
+            let sql = super::by_name_page_query(&query).text().to_owned();
             let plan: Vec<(i64, i64, i64, String)> =
                 sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
                     .fetch_all(db.pool())
@@ -5426,8 +5624,7 @@ mod tests {
         // credits; the page still walks the name index in order and the total
         // stays the scalar distinct count, so the `LIMIT` still ends the walk.
         let sql = super::by_name_page_query(&query(vec![open], 100))
-            .into_sql()
-            .as_str()
+            .text()
             .to_owned();
         assert!(!sql.contains("OVER()"), "{sql}");
         let plan: Vec<(i64, i64, i64, String)> =
