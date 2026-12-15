@@ -10407,17 +10407,15 @@ async fn rewrite_paths(
     // other version waits 30 s for it): each column's rewrites go into a
     // temporary table keyed by rowid, and the column is updated from it.
     let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
+        .begin_write()
         .await
-        .map_err(db_err)?;
-    sqlx::query(
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    tx.execute(&Sql::new(
         r#"CREATE TEMP TABLE "FerrofinPathRebase"
            ("Row" INTEGER PRIMARY KEY, "Old" TEXT NOT NULL, "New" TEXT NOT NULL)"#,
-    )
-    .execute(&mut *tx)
+    ))
     .await
-    .map_err(db_err)?;
+    .map_err(|e| ServiceError::Backend(e.to_string()))?;
     let mut rows = 0;
     for (column, &(table, name)) in columns.iter().enumerate() {
         let moves: Vec<(i64, &str, &str)> = rewrites
@@ -10434,36 +10432,35 @@ async fn rewrite_paths(
         }
         let moves =
             serde_json::to_string(&moves).map_err(|e| ServiceError::Backend(e.to_string()))?;
-        sqlx::query(r#"DELETE FROM temp."FerrofinPathRebase""#)
-            .execute(&mut *tx)
+        tx.execute(&Sql::new(r#"DELETE FROM temp."FerrofinPathRebase""#))
             .await
-            .map_err(db_err)?;
-        sqlx::query(
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut insert = Sql::new(
             r#"INSERT INTO temp."FerrofinPathRebase" ("Row", "Old", "New")
                SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'),
                       json_extract(value, '$[2]')
                FROM json_each(?1)"#,
-        )
-        .bind(moves)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        );
+        insert.bind(DbValue::Text(moves));
+        tx.execute(&insert)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         // Table and column names come from the callers' constants.
         // Compare-and-set: a row saved since it was read keeps its value.
-        rows += sqlx::query(sqlx::AssertSqlSafe(format!(
-            r#"UPDATE "{table}" SET "{name}" = r."New" FROM temp."FerrofinPathRebase" r
-               WHERE r."Row" = "{table}".rowid AND r."Old" = "{table}"."{name}""#
-        )))
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?
-        .rows_affected();
+        rows += tx
+            .execute(&Sql::new(format!(
+                r#"UPDATE "{table}" SET "{name}" = r."New" FROM temp."FerrofinPathRebase" r
+                   WHERE r."Row" = "{table}".rowid AND r."Old" = "{table}"."{name}""#
+            )))
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
     }
-    sqlx::query(r#"DROP TABLE temp."FerrofinPathRebase""#)
-        .execute(&mut *tx)
+    tx.execute(&Sql::new(r#"DROP TABLE temp."FerrofinPathRebase""#))
         .await
-        .map_err(db_err)?;
-    tx.commit().await.map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(rows)
 }
 
