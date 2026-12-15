@@ -1829,16 +1829,22 @@ impl TrickplayManager for FerrofinTrickplayManager {
         limit: i32,
         offset: i32,
     ) -> Result<Vec<TrickplayInfoEntity>, ServiceError> {
-        let rows = sqlx::query_as::<_, TrickplayInfoEntity>(
+        let mut sql = Sql::new(
             r#"SELECT * FROM "TrickplayInfos"
                ORDER BY "ItemId", "Width" LIMIT ?1 OFFSET ?2"#,
-        )
-        .bind(i64::from(limit))
-        .bind(i64::from(offset))
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
-        Ok(rows)
+        );
+        sql.bind(DbValue::Integer(i64::from(limit)));
+        sql.bind(DbValue::Integer(i64::from(offset)));
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let rows = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        rows.iter().map(trickplay_info_row).collect()
     }
 
     async fn save_trickplay_info(&self, info: &TrickplayInfoEntity) -> Result<(), ServiceError> {
