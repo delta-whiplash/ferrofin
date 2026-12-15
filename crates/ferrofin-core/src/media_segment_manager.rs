@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use ferrofin_db::Database;
 use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::{base_items::BaseItemEntity, playback::MediaSegmentEntity};
-use ferrofin_db::executor::{DbExec as _, DbRow};
+use ferrofin_db::executor::DbRow;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_db::transfer::Value as DbValue;
 use ferrofin_model::configuration::LibraryOptions;
@@ -2424,5 +2424,281 @@ mod tests {
             }
         });
         assert_eq!(manager.registered_segment_providers().len(), 1);
+    }
+
+    /// What one run of the media-segment round trip observes.
+    #[derive(Debug, PartialEq)]
+    struct SegmentObservations {
+        /// Whether the item had segments before any delete.
+        has_before: bool,
+        /// The item's segments, in start order.
+        by_item: Vec<MediaSegmentDto>,
+        /// Every segment stored under provider `prov`, in start order.
+        by_provider: Vec<MediaSegmentDto>,
+        /// The segment `delete_stored` returned for the intro.
+        deleted: Option<MediaSegmentDto>,
+        /// The item's segments after that one delete.
+        after_delete: Vec<MediaSegmentDto>,
+        /// Whether the item still had segments after the delete.
+        has_after_delete: bool,
+        /// The item's segments after deleting all of them.
+        after_clear: Vec<MediaSegmentDto>,
+        /// Whether the item had segments after the clear.
+        has_after_clear: bool,
+        /// The other item's segments, untouched by the clear.
+        other_after_clear: Vec<MediaSegmentDto>,
+    }
+
+    /// Seeds one minimal `BaseItems` row through the neutral executor, so
+    /// the same fixture runs on either backend (`test_support::seed_item`
+    /// is SQLite-only).
+    async fn seed_episode_neutral(db: &ferrofin_db::Database, id: Uuid) {
+        use ferrofin_db::dialect::Sql;
+        use ferrofin_db::store::guid_to_db;
+        use ferrofin_db::transfer::Value as DbValue;
+
+        let mut connection = db.acquire_writer().await.expect("writer");
+        let mut insert = Sql::new(
+            r#"INSERT INTO "BaseItems"
+               ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+                "IsSeries", "IsVirtualItem", "Type", "Name", "CleanName")
+               VALUES (?, 0, 0, 0, 0, 0, 0, 0, ?, ?, ?)"#,
+        );
+        insert.bind(DbValue::Text(guid_to_db(id)));
+        insert.bind(DbValue::Text(
+            crate::item_type_lookup::stored_type_name(BaseItemKind::Episode)
+                .expect("kind has a stored type name")
+                .to_owned(),
+        ));
+        insert.bind(DbValue::Text(String::new()));
+        insert.bind(DbValue::Text(String::new()));
+        connection.execute(&insert).await.expect("seed item");
+    }
+
+    /// Inserts one `MediaSegments` row through the neutral executor.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one segment fixture row, passed through once"
+    )]
+    async fn seed_segment_neutral(
+        db: &ferrofin_db::Database,
+        id: Uuid,
+        item: Uuid,
+        provider_name: &str,
+        kind: MediaSegmentType,
+        start: i64,
+        end: i64,
+    ) {
+        use ferrofin_db::dialect::Sql;
+        use ferrofin_db::store::guid_to_db;
+        use ferrofin_db::transfer::Value as DbValue;
+
+        let mut connection = db.acquire_writer().await.expect("writer");
+        let mut insert = Sql::new(
+            r#"INSERT INTO "MediaSegments"
+               ("Id", "EndTicks", "ItemId", "SegmentProviderId", "StartTicks", "Type")
+               VALUES (?, ?, ?, ?, ?, ?)"#,
+        );
+        insert.bind(DbValue::Text(guid_to_db(id)));
+        insert.bind(DbValue::Integer(end));
+        insert.bind(DbValue::Text(guid_to_db(item)));
+        insert.bind(DbValue::Text(provider_name.to_owned()));
+        insert.bind(DbValue::Integer(start));
+        insert.bind(DbValue::Integer(i64::from(kind.json_value())));
+        connection.execute(&insert).await.expect("seed segment");
+    }
+
+    /// Inserts segments out of start order, reads them by item and by
+    /// provider, deletes one (checking the returned row), then deletes
+    /// the item's remaining segments, observing everything.
+    async fn exercise_media_segments(db: &ferrofin_db::Database) -> SegmentObservations {
+        let item = Uuid::from_u128(0x5E60_0001);
+        let other = Uuid::from_u128(0x5E60_0002);
+        let intro = Uuid::from_u128(0x5E60_0011);
+        let outro = Uuid::from_u128(0x5E60_0012);
+        let recap = Uuid::from_u128(0x5E60_0013);
+        let other_segment = Uuid::from_u128(0x5E60_0014);
+        seed_episode_neutral(db, item).await;
+        seed_episode_neutral(db, other).await;
+        seed_segment_neutral(db, outro, item, "prov", MediaSegmentType::Outro, 900, 1000).await;
+        seed_segment_neutral(db, intro, item, "prov", MediaSegmentType::Intro, 0, 100).await;
+        seed_segment_neutral(
+            db,
+            recap,
+            item,
+            "other-prov",
+            MediaSegmentType::Recap,
+            450,
+            550,
+        )
+        .await;
+        seed_segment_neutral(
+            db,
+            other_segment,
+            other,
+            "prov",
+            MediaSegmentType::Preview,
+            50,
+            60,
+        )
+        .await;
+
+        let mgr = FerrofinMediaSegmentManager::new(db.clone(), library_manager_over(db.clone()));
+        let dtos = |rows: Vec<MediaSegmentEntity>| {
+            rows.into_iter()
+                .map(FerrofinMediaSegmentManager::to_dto)
+                .collect::<Result<Vec<_>, _>>()
+                .expect("stored rows map")
+        };
+        let has_before = mgr.has_segments(item).await.expect("has before");
+        let by_item = dtos(mgr.rows(item).await.expect("rows by item"));
+        let by_provider = dtos(
+            mgr.selected_rows(None, Some("prov"))
+                .await
+                .expect("rows by provider"),
+        );
+        let deleted = mgr
+            .delete_stored(intro)
+            .await
+            .expect("delete one")
+            .map(|row| FerrofinMediaSegmentManager::to_dto(row).expect("deleted row maps"));
+        let after_delete = dtos(mgr.rows(item).await.expect("rows after delete"));
+        let has_after_delete = mgr.has_segments(item).await.expect("has after delete");
+        mgr.delete_segments(item)
+            .await
+            .expect("delete all for item");
+        let after_clear = dtos(mgr.rows(item).await.expect("rows after clear"));
+        let has_after_clear = mgr.has_segments(item).await.expect("has after clear");
+        let other_after_clear = dtos(mgr.rows(other).await.expect("other rows after clear"));
+        SegmentObservations {
+            has_before,
+            by_item,
+            by_provider,
+            deleted,
+            after_delete,
+            has_after_delete,
+            after_clear,
+            has_after_clear,
+            other_after_clear,
+        }
+    }
+
+    /// The media-segment round trip runs identically on SQLite and
+    /// PostgreSQL.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one linear two-backend scenario
+    async fn media_segments_run_on_both_backends() {
+        use ferrofin_db::Database;
+        use ferrofin_db::dialect::Sql;
+        use ferrofin_db::executor::DbExec as _;
+        use sqlx::Connection as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
+
+        let intro = Uuid::from_u128(0x5E60_0011);
+        let outro = Uuid::from_u128(0x5E60_0012);
+        let recap = Uuid::from_u128(0x5E60_0013);
+        let other_segment = Uuid::from_u128(0x5E60_0014);
+
+        let sqlite = test_db().await;
+        let expected = exercise_media_segments(&sqlite).await;
+        assert!(expected.has_before);
+        assert_eq!(
+            expected
+                .by_item
+                .iter()
+                .map(|dto| dto.id)
+                .collect::<Vec<_>>(),
+            [intro, recap, outro],
+            "rows by item come back in start order, not insertion order"
+        );
+        assert_eq!(
+            expected
+                .by_provider
+                .iter()
+                .map(|dto| dto.id)
+                .collect::<Vec<_>>(),
+            [intro, other_segment, outro],
+            "rows by provider span items and come back in start order"
+        );
+        let deleted = expected
+            .deleted
+            .as_ref()
+            .expect("the intro delete returns its row");
+        assert_eq!(
+            (
+                deleted.id,
+                deleted.type_,
+                deleted.start_ticks,
+                deleted.end_ticks
+            ),
+            (intro, MediaSegmentType::Intro, 0, 100)
+        );
+        assert_eq!(
+            expected
+                .after_delete
+                .iter()
+                .map(|dto| dto.id)
+                .collect::<Vec<_>>(),
+            [recap, outro]
+        );
+        assert!(expected.has_after_delete);
+        assert_eq!(expected.after_clear, Vec::new());
+        assert!(!expected.has_after_clear);
+        assert_eq!(
+            expected
+                .other_after_clear
+                .iter()
+                .map(|dto| dto.id)
+                .collect::<Vec<_>>(),
+            [other_segment],
+            "clearing one item leaves the other's segments"
+        );
+
+        let Ok(url) = std::env::var("FERROFIN_TEST_DATABASE_URL") else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        let schema = format!(
+            "segments_{}_{}",
+            std::process::id(),
+            NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut admin = sqlx::PgConnection::connect(&url)
+            .await
+            .expect("admin connection");
+        for statement in [
+            format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"),
+            format!("CREATE SCHEMA \"{schema}\""),
+        ] {
+            admin
+                .execute(&Sql::new(statement))
+                .await
+                .expect("admin statement");
+        }
+        let pg_db = Database::connect_postgres_in_schema(&url, &schema)
+            .await
+            .expect("postgres database");
+        let model_db = Database::connect_in_memory().await.expect("sqlite model");
+        model_db.run_migrations().await.expect("migrate model");
+        let model = ferrofin_db::pg_schema::read_sqlite(model_db.pool())
+            .await
+            .expect("read schema");
+        {
+            let mut connection = pg_db.acquire().await.expect("acquire");
+            for statement in ferrofin_db::pg_schema::translate(&model) {
+                connection
+                    .execute(&Sql::new(statement))
+                    .await
+                    .expect("apply schema");
+            }
+        }
+        let actual = exercise_media_segments(&pg_db).await;
+        drop(pg_db);
+        admin
+            .execute(&Sql::new(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+            .await
+            .ok();
+        assert_eq!(expected, actual, "the media-segment round trip agrees");
     }
 }
