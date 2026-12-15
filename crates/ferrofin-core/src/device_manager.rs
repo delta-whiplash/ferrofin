@@ -1135,4 +1135,311 @@ mod tests {
             "deleting the row must not turn an allowed device into a denied one"
         );
     }
+
+    /// What one run of [`exercise_device`] observed.
+    #[derive(Debug, PartialEq, Eq)]
+    struct DeviceObservations {
+        created_id_positive: bool,
+        created: (String, String, String, String, bool),
+        via_get_device: (Option<String>, Option<String>, Option<String>, bool),
+        options_after_insert: Option<String>,
+        custom_name_via_get_device: Option<String>,
+        after_update: (String, String, String, String, String, bool),
+        /// Read back through `get_device` after the update: SQLite SQL for
+        /// `get_devices`' repository read lives in `device_repository.rs`
+        /// (`WHERE 1 AND …`, invalid on PostgreSQL) and is out of this port's
+        /// scope, so the listing read-back is observed via `get_device`.
+        read_after_update: (Option<String>, Option<String>, Option<String>),
+        options_after_update_leg: Option<String>,
+        options_null_insert_present: bool,
+        options_null_insert_name: Option<String>,
+        devices_remaining: i32,
+        get_device_after_delete_is_none: bool,
+        options_after_delete: Option<String>,
+    }
+
+    /// Seeds one `Users` row through the neutral executor, so the same fixture
+    /// runs on SQLite and PostgreSQL (mirrors `seed_named_user`'s insert).
+    async fn seed_user_neutral(db: &Database, id: Uuid, username: &str) {
+        let mut connection = db.acquire_writer().await.expect("writer");
+        let mut insert = Sql::new(
+            r#"INSERT INTO "Users"
+               ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
+                "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
+                "EnableNextEpisodeAutoPlay", "EnableUserPreferenceAccess",
+                "HidePlayedInLatest", "InternalId", "InvalidLoginAttemptCount",
+                "MaxActiveSessions", "MustUpdatePassword",
+                "PasswordResetProviderId", "PlayDefaultAudioTrack",
+                "RememberAudioSelections", "RememberSubtitleSelections",
+                "RowVersion", "SubtitleMode", "SyncPlayAccess", "Username", "NormalizedUsername")
+               VALUES (?1, '', 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, '', 1, 1, 1, 0, 0, 0, ?2, ?3)"#,
+        );
+        insert.bind(Value::Text(guid_to_db(id)));
+        insert.bind(Value::Text(username.to_owned()));
+        insert.bind(Value::Text(
+            ferrofin_util::string_extensions::upper_invariant(username),
+        ));
+        connection.execute(&insert).await.expect("seed user");
+    }
+
+    /// Registers, renames (device options), updates and deletes a device
+    /// through the manager, returning everything observed.
+    #[allow(clippy::too_many_lines)] // one linear scenario over the manager
+    async fn exercise_device(db: &Database) -> DeviceObservations {
+        let uid = Uuid::from_u128(0xDE71_0001);
+        seed_user_neutral(db, uid, "deviceton").await;
+        let mgr = FerrofinDeviceManager::new(db.clone());
+        let stamp = chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
+            .expect("stamp")
+            .with_timezone(&Utc);
+        let row = DeviceEntity {
+            date_created: stamp,
+            date_last_activity: stamp,
+            date_modified: stamp,
+            ..device_row(uid, "dev-1", "tok-1")
+        };
+        let created = mgr.create_device(&row).await.expect("create device");
+
+        let via_get = mgr
+            .get_device("dev-1")
+            .await
+            .expect("get device")
+            .expect("device present");
+        let via_get_device = (
+            via_get.name.clone(),
+            via_get.id.clone(),
+            via_get.last_user_name.clone(),
+            via_get.access_token.is_some(),
+        );
+
+        mgr.update_device_options("dev-1", Some("Living Room"))
+            .await
+            .expect("insert options");
+        let options_after_insert = mgr
+            .get_device_options("dev-1")
+            .await
+            .expect("get options")
+            .and_then(|o| o.custom_name);
+        let custom_name_via_get_device = mgr
+            .get_device("dev-1")
+            .await
+            .expect("get device again")
+            .expect("device present")
+            .custom_name;
+
+        let mut updated = created.clone();
+        updated.access_token = "tok-2".to_owned();
+        updated.app_version = "2.0".to_owned();
+        updated.device_name = "Tablet".to_owned();
+        updated.is_active = false;
+        mgr.update_device(&updated).await.expect("update device");
+        // Read the row back neutrally: `get_device`'s DTO never carries the
+        // token (by design), so the persisted token/`IsActive` are observed
+        // with a direct read on whichever backend this is.
+        let after_update = {
+            let mut connection = db.acquire().await.expect("acquire");
+            let mut query = Sql::new(
+                r#"SELECT "AccessToken", "DeviceId", "DeviceName", "AppVersion", "UserId", "IsActive"
+                   FROM "Devices" WHERE "DeviceId" = ?1"#,
+            );
+            query.bind(Value::Text("dev-1".to_owned()));
+            let rows = connection
+                .fetch_all(&query)
+                .await
+                .expect("read updated device");
+            let row = rows.first().expect("updated device row");
+            (
+                row.text("AccessToken").unwrap_or_default().to_owned(),
+                row.text("DeviceId").unwrap_or_default().to_owned(),
+                row.text("DeviceName").unwrap_or_default().to_owned(),
+                row.text("AppVersion").unwrap_or_default().to_owned(),
+                row.text("UserId").unwrap_or_default().to_owned(),
+                row.integer("IsActive") != Some(0),
+            )
+        };
+        let read_back = mgr
+            .get_device("dev-1")
+            .await
+            .expect("get device after update")
+            .expect("device present after update");
+        let read_after_update = (
+            read_back.name.clone(),
+            read_back.app_version.clone(),
+            read_back.last_user_name.clone(),
+        );
+
+        // The conflict leg of the upsert, plus a NULL-name insert leg.
+        mgr.update_device_options("dev-1", Some("Bedroom"))
+            .await
+            .expect("update options");
+        let options_after_update_leg = mgr
+            .get_device_options("dev-1")
+            .await
+            .expect("get options again")
+            .and_then(|o| o.custom_name);
+        mgr.update_device_options("dev-2", None)
+            .await
+            .expect("insert null options");
+        let null_options = mgr
+            .get_device_options("dev-2")
+            .await
+            .expect("get null options");
+        let options_null_insert_present = null_options.is_some();
+        let options_null_insert_name = null_options.and_then(|o| o.custom_name);
+
+        mgr.delete_device(&updated).await.expect("delete device");
+        let options_after_delete = mgr
+            .get_device_options("dev-1")
+            .await
+            .expect("get options after delete")
+            .and_then(|o| o.custom_name);
+
+        DeviceObservations {
+            created_id_positive: created.id > 0,
+            created: (
+                created.access_token.clone(),
+                created.device_name.clone(),
+                created.app_version.clone(),
+                created.device_id.clone(),
+                created.is_active,
+            ),
+            via_get_device,
+            options_after_insert,
+            custom_name_via_get_device,
+            after_update,
+            read_after_update,
+            options_after_update_leg,
+            options_null_insert_present,
+            options_null_insert_name,
+            devices_remaining: i32::from(
+                mgr.get_device("dev-1")
+                    .await
+                    .expect("get device after delete count")
+                    .is_some(),
+            ),
+            get_device_after_delete_is_none: mgr
+                .get_device("dev-1")
+                .await
+                .expect("get after delete")
+                .is_none(),
+            options_after_delete,
+        }
+    }
+
+    /// The device round trip runs identically on SQLite and PostgreSQL.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one linear scenario over both backends
+    async fn device_manager_runs_on_both_backends() {
+        use ferrofin_db::Database;
+        use ferrofin_db::dialect::Sql;
+        use ferrofin_db::executor::DbExec as _;
+        use sqlx::Connection as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
+
+        let sqlite = test_db().await;
+        let expected = exercise_device(&sqlite).await;
+        assert!(expected.created_id_positive);
+        assert_eq!(
+            expected.created,
+            (
+                "tok-1".to_owned(),
+                "Phone".to_owned(),
+                "1.0".to_owned(),
+                "dev-1".to_owned(),
+                true
+            )
+        );
+        assert_eq!(
+            expected.via_get_device,
+            (
+                Some("Phone".to_owned()),
+                Some("dev-1".to_owned()),
+                Some("deviceton".to_owned()),
+                false
+            )
+        );
+        assert_eq!(
+            expected.options_after_insert.as_deref(),
+            Some("Living Room")
+        );
+        assert_eq!(
+            expected.custom_name_via_get_device.as_deref(),
+            Some("Living Room")
+        );
+        assert_eq!(
+            expected.after_update,
+            (
+                "tok-2".to_owned(),
+                "dev-1".to_owned(),
+                "Tablet".to_owned(),
+                "2.0".to_owned(),
+                guid_to_db(Uuid::from_u128(0xDE71_0001)),
+                false
+            )
+        );
+        assert_eq!(
+            expected.read_after_update,
+            (
+                Some("Tablet".to_owned()),
+                Some("2.0".to_owned()),
+                Some("deviceton".to_owned())
+            )
+        );
+        assert_eq!(
+            expected.options_after_update_leg.as_deref(),
+            Some("Bedroom")
+        );
+        assert!(expected.options_null_insert_present);
+        assert_eq!(expected.options_null_insert_name, None);
+        assert_eq!(expected.devices_remaining, 0);
+        assert!(expected.get_device_after_delete_is_none);
+        assert_eq!(expected.options_after_delete.as_deref(), Some("Bedroom"));
+
+        let Ok(url) = std::env::var("FERROFIN_TEST_DATABASE_URL") else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        let schema = format!(
+            "device_{}_{}",
+            std::process::id(),
+            NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut admin = sqlx::PgConnection::connect(&url)
+            .await
+            .expect("admin connection");
+        for statement in [
+            format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"),
+            format!("CREATE SCHEMA \"{schema}\""),
+        ] {
+            admin
+                .execute(&Sql::new(statement))
+                .await
+                .expect("admin statement");
+        }
+        let pg_db = Database::connect_postgres_in_schema(&url, &schema)
+            .await
+            .expect("postgres database");
+        let model_db = Database::connect_in_memory().await.expect("sqlite model");
+        model_db.run_migrations().await.expect("migrate model");
+        let model = ferrofin_db::pg_schema::read_sqlite(model_db.pool())
+            .await
+            .expect("read schema");
+        {
+            let mut connection = pg_db.acquire().await.expect("acquire");
+            for statement in ferrofin_db::pg_schema::translate(&model) {
+                connection
+                    .execute(&Sql::new(statement))
+                    .await
+                    .expect("apply schema");
+            }
+        }
+        let actual = exercise_device(&pg_db).await;
+        drop(pg_db);
+        admin
+            .execute(&Sql::new(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+            .await
+            .ok();
+        assert_eq!(expected, actual, "the device round trip agrees");
+    }
 }
