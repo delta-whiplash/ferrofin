@@ -16,6 +16,12 @@ use crate::transfer::Value;
 /// double-quoted identifiers, `--` line comments and `/* */` block comments are
 /// left alone, and doubled quotes inside a string are handled.
 ///
+/// # Panics
+/// Panics on a `?NNN` that does not parse as a non-zero `u32` (an index
+/// beyond `u32::MAX`, or `?0`). Hand-written SQL is programmer-written, so a
+/// malformed placeholder fails loud instead of silently binding the wrong
+/// parameter.
+///
 /// # Examples
 ///
 /// ```
@@ -93,10 +99,20 @@ pub fn postgres_placeholders(sql: &str) -> String {
                 let index = if digits.is_empty() {
                     next
                 } else {
-                    digits.parse::<u32>().unwrap_or(next)
+                    // Hand-written SQL is programmer-written: a placeholder
+                    // that does not parse (or is ?0, which PostgreSQL has no
+                    // $0 for) must fail loud here rather than silently bind
+                    // the wrong parameter.
+                    match digits.parse::<u32>() {
+                        Ok(0) => panic!("invalid placeholder ?{digits} in SQL: {sql}"),
+                        Ok(index) => index,
+                        Err(error) => {
+                            panic!("invalid placeholder ?{digits} in SQL: {sql}: {error}")
+                        }
+                    }
                 };
                 let _ = write!(out, "${index}");
-                next = index + 1;
+                next = index.saturating_add(1);
             }
             _ => out.push(c),
         }
@@ -130,6 +146,26 @@ mod tests {
         assert_eq!(
             postgres_placeholders("A = ? AND B = ?3 AND C = ?"),
             "A = $1 AND B = $3 AND C = $4"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid placeholder ?9999999999 in SQL: A = ?9999999999")]
+    fn placeholder_beyond_u32_panics_instead_of_binding_the_wrong_parameter() {
+        let _ = postgres_placeholders("A = ?9999999999");
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid placeholder ?0 in SQL: A = ?0")]
+    fn zero_placeholder_panics() {
+        let _ = postgres_placeholders("A = ?0");
+    }
+
+    #[test]
+    fn largest_placeholder_saturates_the_counter_instead_of_overflowing() {
+        assert_eq!(
+            postgres_placeholders("A = ?4294967295 AND B = ?"),
+            "A = $4294967295 AND B = $4294967295"
         );
     }
 
