@@ -2234,7 +2234,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
                 .min(entries.len())
         });
         entries.splice(at..at, added);
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.begin().await.map_err(|e| db_err(e.into()))?;
         write_entries_in(&mut tx, &pid, &entries).await?;
         crate::item_persistence_service::stamp_playlist_in(
             &mut tx,
@@ -2243,7 +2243,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
             Some(chrono::Utc::now()),
         )
         .await?;
-        tx.commit().await.map_err(db_err)?;
+        tx.commit().await.map_err(|e| db_err(e.into()))?;
         self.update_rating_to_items(playlist_id).await?;
         drop(edit);
         // "Refresh playlist metadata" (`AddToPlaylistInternal`).
