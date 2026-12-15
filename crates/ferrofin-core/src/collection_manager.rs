@@ -2129,12 +2129,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
         // The share row, committed with its `Data` sync, so `Data` stays an
         // exact copy of the tables.
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.begin_write().await.map_err(|e| db_err(e.into()))?;
         item_data::import_playlist_meta_if_missing_in(&mut tx, request.id).await?;
         item_data::share_playlist_in(
             &mut tx,
@@ -2144,7 +2139,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
         )
         .await?;
         item_data::sync_container_data_in(&mut tx, request.id).await?;
-        tx.commit().await.map_err(db_err)?;
+        tx.commit().await.map_err(|e| db_err(e.into()))?;
         self.announce_updated(request.id).await;
         Ok(())
     }
