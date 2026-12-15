@@ -238,7 +238,7 @@ fn placeholders(n: usize) -> String {
 /// the user settings, and — last, because `BaseItems` cascades on `ParentId`
 /// — deletes the stale views. Returns the number of stale views dropped.
 async fn consolidate(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut dyn DbExec,
     view_type: &str,
     path: &Path,
     canonical: Uuid,
@@ -263,39 +263,44 @@ async fn consolidate(
     let marks = placeholders(stale_ids.len());
     let reparent_sql =
         format!(r#"UPDATE "BaseItems" SET "ParentId" = ? WHERE "ParentId" IN ({marks})"#);
-    let mut reparent = sqlx::query(sqlx::AssertSqlSafe(reparent_sql)).bind(&canonical_db);
+    let mut reparent = Sql::new(reparent_sql);
+    reparent.bind(DbValue::Text(canonical_db.clone()));
     for id in &stale_ids {
-        reparent = reparent.bind(id);
+        reparent.bind(DbValue::Text(id.clone()));
     }
-    let reparented = reparent
-        .execute(&mut **tx)
+    let reparented = tx
+        .execute(&reparent)
         .await
-        .map_err(db_err)?
-        .rows_affected();
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
 
     let retop_sql =
         format!(r#"UPDATE "BaseItems" SET "TopParentId" = ? WHERE "TopParentId" IN ({marks})"#);
-    let mut retop = sqlx::query(sqlx::AssertSqlSafe(retop_sql)).bind(&canonical_db);
+    let mut retop = Sql::new(retop_sql);
+    retop.bind(DbValue::Text(canonical_db.clone()));
     for id in &stale_ids {
-        retop = retop.bind(id);
+        retop.bind(DbValue::Text(id.clone()));
     }
-    retop.execute(&mut **tx).await.map_err(db_err)?;
+    tx.execute(&retop)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
 
     move_ancestors(tx, &canonical_db, &stale_ids).await?;
     move_user_settings(tx, canonical, source_id.as_deref(), &stale_ids).await?;
     move_remaining_references(tx, &canonical_db, &stale_ids).await?;
 
     for id in &stale_ids {
-        crate::item_persistence_service::move_user_data(tx, id, &canonical_db).await?;
+        crate::item_persistence_service::move_user_data(&mut *tx, id, &canonical_db).await?;
     }
     // Nothing points at them any more, and BaseItems cascades on ParentId, so
     // this has to come last.
     let delete_sql = format!(r#"DELETE FROM "BaseItems" WHERE "Id" IN ({marks})"#);
-    let mut delete = sqlx::query(sqlx::AssertSqlSafe(delete_sql));
+    let mut delete = Sql::new(delete_sql);
     for id in &stale_ids {
-        delete = delete.bind(id);
+        delete.bind(DbValue::Text(id.clone()));
     }
-    delete.execute(&mut **tx).await.map_err(db_err)?;
+    tx.execute(&delete)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
 
     tracing::info!(
         reparented,
