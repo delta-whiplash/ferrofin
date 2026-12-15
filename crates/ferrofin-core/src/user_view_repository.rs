@@ -41,7 +41,6 @@ use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::error::ServiceError;
 use uuid::Uuid;
 
-use crate::db_error::db_err;
 use crate::item_type_lookup::{self, IdDerivation, stored_type_name};
 
 /// The `FerrofinMeta` key recording that the consolidation has run.
@@ -104,12 +103,11 @@ pub async fn consolidate_localized_user_views(
         return Ok(0);
     }
 
-    // Reads before it writes: lock first (see `Database::writer`).
+    // Reads before it writes: lock first (see `Database::begin_write`).
     let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
+        .begin_write()
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     let mut dropped = 0u64;
     for (view_type, group) in typed_views(&mut tx).await? {
         let folder = item_type_lookup::valid_filename(&view_type);
@@ -153,15 +151,17 @@ pub async fn consolidate_localized_user_views(
         )
         .await?;
     }
-    sqlx::query(
+    let mut marker = Sql::new(
         r#"INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, '1')
            ON CONFLICT("Key") DO UPDATE SET "Value" = '1'"#,
-    )
-    .bind(USER_VIEWS_CONSOLIDATED_META_KEY)
-    .execute(&mut *tx)
-    .await
-    .map_err(db_err)?;
-    tx.commit().await.map_err(db_err)?;
+    );
+    marker.bind(DbValue::Text(USER_VIEWS_CONSOLIDATED_META_KEY.to_owned()));
+    tx.execute(&marker)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(dropped)
 }
 
