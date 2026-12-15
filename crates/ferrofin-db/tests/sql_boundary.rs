@@ -39,7 +39,7 @@ const CEILINGS: &[(&str, usize)] = &[
     ("crates/ferrofin-core/src/authorization_context.rs", 3),
     ("crates/ferrofin-core/src/collection_manager.rs", 0),
     ("crates/ferrofin-core/src/device_manager.rs", 2),
-    ("crates/ferrofin-core/src/display_preferences_manager.rs", 2),
+    ("crates/ferrofin-core/src/display_preferences_manager.rs", 1),
     ("crates/ferrofin-core/src/dto_service.rs", 10),
     ("crates/ferrofin-core/src/library_manager.rs", 0),
     ("crates/ferrofin-core/src/library_scan.rs", 24),

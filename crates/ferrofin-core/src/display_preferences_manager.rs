@@ -323,32 +323,55 @@ impl DisplayPreferencesManager for FerrofinDisplayPreferencesManager {
         &self,
         display_preferences: &DisplayPreferencesEntity,
     ) -> Result<(), ServiceError> {
-        sqlx::query(
+        let mut connection = self
+            .db
+            .acquire_writer()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(
             r#"UPDATE "DisplayPreferences" SET
                  "ChromecastVersion" = ?1, "DashboardTheme" = ?2,
                  "EnableNextVideoInfoOverlay" = ?3, "IndexBy" = ?4,
                  "ScrollDirection" = ?5, "ShowBackdrop" = ?6, "ShowSidebar" = ?7,
                  "SkipBackwardLength" = ?8, "SkipForwardLength" = ?9, "TvHome" = ?10
                WHERE "UserId" = ?11 AND "ItemId" = ?12 AND "Client" = ?13"#,
-        )
-        .bind(display_preferences.chromecast_version)
-        .bind(display_preferences.dashboard_theme.as_deref())
-        .bind(i64::from(
+        );
+        sql.bind(Value::Integer(i64::from(
+            display_preferences.chromecast_version,
+        )));
+        match &display_preferences.dashboard_theme {
+            Some(theme) => sql.bind(Value::Text(theme.clone())),
+            None => sql.bind_typed(Value::Null, "text"),
+        };
+        sql.bind(Value::Integer(i64::from(
             display_preferences.enable_next_video_info_overlay,
-        ))
-        .bind(display_preferences.index_by)
-        .bind(display_preferences.scroll_direction)
-        .bind(i64::from(display_preferences.show_backdrop))
-        .bind(i64::from(display_preferences.show_sidebar))
-        .bind(display_preferences.skip_backward_length)
-        .bind(display_preferences.skip_forward_length)
-        .bind(display_preferences.tv_home.as_deref())
-        .bind(&display_preferences.user_id)
-        .bind(&display_preferences.item_id)
-        .bind(&display_preferences.client)
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
+        )));
+        match display_preferences.index_by {
+            Some(index_by) => sql.bind(Value::Integer(i64::from(index_by))),
+            None => sql.bind_typed(Value::Null, "bigint"),
+        };
+        sql.bind(Value::Integer(i64::from(
+            display_preferences.scroll_direction,
+        )));
+        sql.bind(Value::Integer(i64::from(display_preferences.show_backdrop)));
+        sql.bind(Value::Integer(i64::from(display_preferences.show_sidebar)));
+        sql.bind(Value::Integer(i64::from(
+            display_preferences.skip_backward_length,
+        )));
+        sql.bind(Value::Integer(i64::from(
+            display_preferences.skip_forward_length,
+        )));
+        match &display_preferences.tv_home {
+            Some(tv_home) => sql.bind(Value::Text(tv_home.clone())),
+            None => sql.bind_typed(Value::Null, "text"),
+        };
+        sql.bind(Value::Text(display_preferences.user_id.clone()));
+        sql.bind(Value::Text(display_preferences.item_id.clone()));
+        sql.bind(Value::Text(display_preferences.client.clone()));
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(())
     }
 
