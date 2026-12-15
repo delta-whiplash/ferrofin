@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use ferrofin_db::Database;
-use ferrofin_db::dialect::Sql;
+use ferrofin_db::dialect::{Sql, insert_or_ignore};
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::enums::PreferenceKind;
 use ferrofin_db::executor::DbExec;
@@ -478,51 +478,64 @@ async fn create_canonical_copy(
 /// under the canonical one instead. The pair is the primary key, so anything
 /// already recorded against the canonical view stays put.
 async fn move_ancestors(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut dyn DbExec,
     canonical_db: &str,
     stale_ids: &[String],
 ) -> Result<(), ServiceError> {
     let marks = placeholders(stale_ids.len());
     let select_sql =
         format!(r#"SELECT DISTINCT "ItemId" FROM "AncestorIds" WHERE "ParentItemId" IN ({marks})"#);
-    let mut select = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(select_sql));
+    let mut select = Sql::new(select_sql);
     for id in stale_ids {
-        select = select.bind(id);
+        select.bind(DbValue::Text(id.clone()));
     }
-    let items = select.fetch_all(&mut **tx).await.map_err(db_err)?;
+    let item_rows = tx
+        .fetch_all(&select)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let items: Vec<String> = item_rows
+        .iter()
+        .filter_map(|row| row.text("ItemId"))
+        .map(str::to_owned)
+        .collect();
 
     let delete_sql = format!(r#"DELETE FROM "AncestorIds" WHERE "ParentItemId" IN ({marks})"#);
-    let mut delete = sqlx::query(sqlx::AssertSqlSafe(delete_sql));
+    let mut delete = Sql::new(delete_sql);
     for id in stale_ids {
-        delete = delete.bind(id);
+        delete.bind(DbValue::Text(id.clone()));
     }
-    delete.execute(&mut **tx).await.map_err(db_err)?;
+    tx.execute(&delete)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
 
     if items.is_empty() {
         return Ok(());
     }
-    let existing: HashSet<Uuid> = sqlx::query_scalar::<_, String>(
-        r#"SELECT "ItemId" FROM "AncestorIds" WHERE "ParentItemId" = ?1"#,
-    )
-    .bind(canonical_db)
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(db_err)?
-    .iter()
-    .filter_map(|id| Uuid::parse_str(id).ok())
-    .collect();
+    let mut existing_sql =
+        Sql::new(r#"SELECT "ItemId" FROM "AncestorIds" WHERE "ParentItemId" = ?1"#);
+    existing_sql.bind(DbValue::Text(canonical_db.to_owned()));
+    let existing_rows = tx
+        .fetch_all(&existing_sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let existing: HashSet<Uuid> = existing_rows
+        .iter()
+        .filter_map(|row| row.text("ItemId"))
+        .filter_map(|id| Uuid::parse_str(id).ok())
+        .collect();
     for item in items {
         if Uuid::parse_str(&item).is_ok_and(|id| existing.contains(&id)) {
             continue;
         }
-        sqlx::query(
-            r#"INSERT OR IGNORE INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#,
-        )
-        .bind(&item)
-        .bind(canonical_db)
-        .execute(&mut **tx)
-        .await
-        .map_err(db_err)?;
+        let mut insert = Sql::new(insert_or_ignore(
+            r#"INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#,
+            tx.dialect(),
+        ));
+        insert.bind(DbValue::Text(item));
+        insert.bind(DbValue::Text(canonical_db.to_owned()));
+        tx.execute(&insert)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
     }
     Ok(())
 }
