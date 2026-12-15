@@ -6,6 +6,7 @@
 //! seam, used only by the similar-items manager.
 
 use ferrofin_db::Database;
+use ferrofin_db::backend::DbDialect;
 use ferrofin_db::dialect::{Sql, nocase};
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::users::UserEntity;
@@ -31,15 +32,6 @@ fn required_text(row: &DbRow, name: &str) -> Result<String, ServiceError> {
     row.text(name)
         .map(str::to_owned)
         .ok_or_else(|| ServiceError::Backend(format!("a similar-items row lost column `{name}`")))
-}
-
-/// A score-pass row: the candidate and its weighted-overlap score.
-#[derive(sqlx::FromRow)]
-struct ScoredRow {
-    #[sqlx(flatten)]
-    item: BaseItemEntity,
-    #[sqlx(rename = "_Score")]
-    score: i64,
 }
 
 /// Raw-SQL data access for similar items and movie recommendations.
@@ -85,19 +77,32 @@ impl SimilarItemsRepository {
         if candidate_types.is_empty() {
             return Ok(Vec::new());
         }
-        let seed = guid_to_db(seed_id);
         let exclude_ids = ferrofin_db::padded_in_list(exclude_ids);
-        let sql = weighted_similar_sql(candidate_types.len(), exclude_ids.len());
-        let mut query = sqlx::query_as::<_, ScoredRow>(sqlx::AssertSqlSafe(sql)).bind(&seed);
+        let mut connection = self.db.acquire().await.map_err(exec_err)?;
+        let sql = weighted_similar_sql(
+            connection.dialect(),
+            candidate_types.len(),
+            exclude_ids.len(),
+        );
+        let mut query = Sql::new(sql);
+        query.bind(Value::Text(guid_to_db(seed_id)));
         for type_name in candidate_types {
-            query = query.bind((*type_name).to_owned());
+            query.bind(Value::Text((*type_name).to_owned()));
         }
         for id in exclude_ids {
-            query = query.bind(guid_to_db(*id));
+            query.bind(Value::Text(guid_to_db(*id)));
         }
-        query = query.bind(i64::from(limit.max(0)));
-        let rows = query.fetch_all(self.db.pool()).await.map_err(db_err)?;
-        Ok(rows.into_iter().map(|row| (row.item, row.score)).collect())
+        query.bind(Value::Integer(i64::from(limit.max(0))));
+        let rows = connection.fetch_all(&query).await.map_err(exec_err)?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                (
+                    BaseItemEntity::from_db_row(row),
+                    row.integer("_Score").unwrap_or_default(),
+                )
+            })
+            .collect())
     }
 
     /// Phase 1 of C# `GetBatchSimilarItemsAsync` (`ComputeBatchScoresAsync`):
@@ -413,12 +418,18 @@ const PERSON_WEIGHT: &str = r#"CASE p0."PersonType" WHEN 'Director' THEN 50 ELSE
 /// The weighted-overlap statement of [`SimilarItemsRepository::weighted_similar_items`]
 /// for `type_count` candidate types and `exclude_count` excluded ids. Binds:
 /// `?1` the seed, then the types, then the excludes, then the limit.
-fn weighted_similar_sql(type_count: usize, exclude_count: usize) -> String {
+fn weighted_similar_sql(dialect: DbDialect, type_count: usize, exclude_count: usize) -> String {
     // `+bi."Type"`: the scored candidate set drives the join through the
     // `Id` primary key. Without the pin the planner (no 12.0 index leads
     // with `Id`+`Type` any more) walks every row of the candidate types
     // and builds an automatic index over `s` — `detail:similar` went from
-    // 4.9 ms to 7.8 ms p50 on the bench corpus before the pin.
+    // 4.9 ms to 7.8 ms p50 on the bench corpus before the pin. The pin is
+    // SQLite-only spelling: PostgreSQL has no unary `+` on a text column,
+    // so there the plain column stands (no plan is pinned there).
+    let type_column = match dialect {
+        DbDialect::Sqlite => r#"+bi."Type""#,
+        DbDialect::Postgres => r#"bi."Type""#,
+    };
     let mut sql = format!(
         r#"SELECT bi.*, s.score AS "_Score" FROM (
                SELECT scored."cand" AS id, SUM(scored."w") AS score FROM (
@@ -439,7 +450,7 @@ fn weighted_similar_sql(type_count: usize, exclude_count: usize) -> String {
                GROUP BY scored."cand"
            ) s
            JOIN "BaseItems" bi ON bi."Id" = s.id
-           WHERE +bi."Type" IN ("#,
+           WHERE {type_column} IN ("#,
     );
     // Bind order: ?1 seed, then the candidate types, then the excludes,
     // then the limit.
@@ -558,6 +569,7 @@ pub(crate) mod test_hooks {
 mod tests {
     use ferrofin_db::Database;
     use ferrofin_db::dialect::Sql;
+    use ferrofin_db::entities::base_items::BaseItemEntity;
     use ferrofin_db::store::guid_to_db;
     use ferrofin_db::transfer::Value;
     use uuid::Uuid;
@@ -574,7 +586,10 @@ mod tests {
     async fn the_seed_people_are_read_distinct_off_the_map_key() {
         let db = Database::connect_in_memory().await.expect("db");
         db.run_migrations().await.expect("migrations");
-        let explain = format!("EXPLAIN QUERY PLAN {}", super::weighted_similar_sql(1, 0));
+        let explain = format!(
+            "EXPLAIN QUERY PLAN {}",
+            super::weighted_similar_sql(ferrofin_db::backend::DbDialect::Sqlite, 1, 0)
+        );
         let plan: Vec<String> =
             sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(explain))
                 .bind("seed")
@@ -842,5 +857,124 @@ mod tests {
         let actual = exercise_simple(&test.db).await;
         test.cleanup().await;
         assert_eq!(expected, actual, "the simple reads answer the same on both");
+    }
+
+    /// Seeds a shared genre and a shared director, then runs the weighted
+    /// score pass against `db`.
+    #[allow(clippy::too_many_lines)] // one linear scenario over the repository
+    async fn exercise_weighted(db: &Database) -> Vec<String> {
+        let seed = Uuid::from_u128(0x61);
+        let both = Uuid::from_u128(0x62);
+        let genre_only = Uuid::from_u128(0x63);
+        let nothing = Uuid::from_u128(0x64);
+
+        let mut connection = db.acquire_writer().await.expect("writer");
+        for (id, name) in [
+            (seed, "Seed"),
+            (both, "Both"),
+            (genre_only, "GenreOnly"),
+            (nothing, "Nothing"),
+        ] {
+            let mut insert = Sql::new(
+                r#"INSERT INTO "BaseItems"
+                   ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+                    "IsSeries", "IsVirtualItem", "Type", "Name")
+                   VALUES (?, 0, 0, 0, 0, 0, 0, 0, 'Movie', ?)"#,
+            );
+            insert
+                .bind(Value::Text(guid_to_db(id)))
+                .bind(Value::Text(name.to_owned()));
+            connection.execute(&insert).await.expect("item");
+        }
+        let value = Sql::new(
+            r#"INSERT INTO "ItemValues" ("ItemValueId", "CleanValue", "Type", "Value")
+               VALUES ('iv-scifi', 'scifi', 2, 'SciFi')"#,
+        );
+        connection.execute(&value).await.expect("value");
+        for item in [seed, both, genre_only] {
+            let mut map = Sql::new(
+                r#"INSERT INTO "ItemValuesMap" ("ItemValueId", "ItemId") VALUES ('iv-scifi', ?)"#,
+            );
+            map.bind(Value::Text(guid_to_db(item)));
+            connection.execute(&map).await.expect("genre map");
+        }
+        let person = Sql::new(
+            r#"INSERT INTO "Peoples" ("Id", "Name", "PersonType")
+               VALUES ('person-director', 'Dee Director', 'Director')"#,
+        );
+        connection.execute(&person).await.expect("person");
+        for item in [seed, both] {
+            let mut credit = Sql::new(
+                r#"INSERT INTO "PeopleBaseItemMap"
+                   ("ItemId", "PeopleId", "Role", "ListOrder", "SortOrder")
+                   VALUES (?, 'person-director', 'Director', 0, 0)"#,
+            );
+            credit.bind(Value::Text(guid_to_db(item)));
+            connection.execute(&credit).await.expect("credit");
+        }
+        drop(connection);
+
+        let repository = SimilarItemsRepository::new(db.clone());
+        let mut out = Vec::new();
+        let scored = |rows: Vec<(BaseItemEntity, i64)>| {
+            rows.into_iter()
+                .map(|(item, score)| (item.id, item.name, score))
+                .collect::<Vec<_>>()
+        };
+        note(
+            &mut out,
+            "weighted",
+            scored(
+                repository
+                    .weighted_similar_items(seed, &["Movie"], &[], 10)
+                    .await
+                    .expect("weighted"),
+            ),
+        );
+        note(
+            &mut out,
+            "weighted excluded",
+            scored(
+                repository
+                    .weighted_similar_items(seed, &["Movie"], &[both], 10)
+                    .await
+                    .expect("weighted excluded"),
+            ),
+        );
+        note(
+            &mut out,
+            "weighted no types",
+            scored(
+                repository
+                    .weighted_similar_items(seed, &[], &[], 10)
+                    .await
+                    .expect("weighted no types"),
+            ),
+        );
+        out
+    }
+
+    #[tokio::test]
+    async fn weighted_similar_round_trips_on_both_backends() {
+        let sqlite = Database::connect_in_memory().await.expect("sqlite");
+        sqlite.run_migrations().await.expect("migrate");
+        let expected = exercise_weighted(&sqlite).await;
+        assert!(
+            expected[0].contains("\"Both\"") && expected[0].contains(", 60)"),
+            "{expected:?}"
+        );
+        assert!(expected[1].contains(", 10)"), "{expected:?}");
+        assert!(expected[2].ends_with("[]"), "{expected:?}");
+
+        let Some(test) = crate::postgres_backend_tests::PostgresTest::new().await else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        let actual = exercise_weighted(&test.db).await;
+        test.cleanup().await;
+        assert_eq!(
+            expected, actual,
+            "the weighted scorer answers the same on both"
+        );
     }
 }
