@@ -6091,4 +6091,284 @@ mod tests {
         );
         assert_eq!(r.extractor.calls(), 0);
     }
+
+    /// What one run of [`exercise_trickplay`] observed.
+    #[derive(Debug, PartialEq, Eq)]
+    struct TrickplayObservations {
+        resolutions_a: Vec<TrickplayInfoEntity>,
+        items_page: Vec<TrickplayInfoEntity>,
+        batch: Vec<(Uuid, Vec<TrickplayInfoEntity>)>,
+        empty_batch_len: usize,
+        resolutions_a_after_upsert: Vec<TrickplayInfoEntity>,
+        playlist: Option<String>,
+        resolutions_a_after_row_delete: Vec<TrickplayInfoEntity>,
+        resolutions_b_after_delete: Vec<TrickplayInfoEntity>,
+        items_after_deletes: Vec<TrickplayInfoEntity>,
+        batch_after_deletes: Vec<(Uuid, Vec<TrickplayInfoEntity>)>,
+    }
+
+    /// Seeds one `BaseItems` row through the neutral executor, so the same
+    /// fixture runs on SQLite and PostgreSQL (`TrickplayInfos.ItemId` is a
+    /// foreign key to it).
+    async fn seed_trickplay_item(db: &Database, id: Uuid) {
+        use ferrofin_db::dialect::Sql;
+        use ferrofin_db::transfer::Value as DbValue;
+
+        let mut connection = db.acquire_writer().await.expect("writer");
+        let mut insert = Sql::new(
+            r#"INSERT INTO "BaseItems"
+               ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+                "IsSeries", "IsVirtualItem", "Type", "Name", "CleanName")
+               VALUES (?, 0, 0, 0, 0, 0, 0, 0, ?, ?, ?)"#,
+        );
+        insert.bind(DbValue::Text(guid_to_db(id)));
+        insert.bind(DbValue::Text(
+            crate::item_type_lookup::stored_type_name(BaseItemKind::Movie)
+                .expect("kind has a stored type name")
+                .to_owned(),
+        ));
+        insert.bind_typed(DbValue::Null, "text");
+        insert.bind_typed(DbValue::Null, "text");
+        connection.execute(&insert).await.expect("seed item");
+    }
+
+    /// A batch map flattened and sorted for cross-backend comparison.
+    fn sorted_batch(
+        map: std::collections::HashMap<Uuid, std::collections::HashMap<i32, TrickplayInfoEntity>>,
+    ) -> Vec<(Uuid, Vec<TrickplayInfoEntity>)> {
+        let mut out: Vec<(Uuid, Vec<TrickplayInfoEntity>)> = map
+            .into_iter()
+            .map(|(id, rows)| {
+                let mut rows: Vec<TrickplayInfoEntity> = rows.into_values().collect();
+                rows.sort_by_key(|row| row.width);
+                (id, rows)
+            })
+            .collect();
+        out.sort_by_key(|(id, _)| *id);
+        out
+    }
+
+    /// Saves, reads, upserts and deletes trickplay rows through the manager,
+    /// returning everything observed (order-normalized where a map carries
+    /// no order).
+    #[allow(clippy::too_many_lines)] // one linear scenario over the manager
+    async fn exercise_trickplay(db: &Database) -> TrickplayObservations {
+        let item_a = Uuid::from_u128(0x7A11_0001);
+        let item_b = Uuid::from_u128(0x7A11_0002);
+        let other = Uuid::from_u128(0x7A11_0003);
+        seed_trickplay_item(db, item_a).await;
+        seed_trickplay_item(db, item_b).await;
+        let r = rig(db, TrickplayOptions::default(), FakeExtractor::new(0, 180));
+
+        r.mgr
+            .save_trickplay_info(&info(item_a, 320))
+            .await
+            .expect("save a320");
+        r.mgr
+            .save_trickplay_info(&info(item_a, 640))
+            .await
+            .expect("save a640");
+        r.mgr
+            .save_trickplay_info(&info(item_b, 320))
+            .await
+            .expect("save b320");
+
+        let mut resolutions_a: Vec<TrickplayInfoEntity> = r
+            .mgr
+            .get_trickplay_resolutions(item_a)
+            .await
+            .expect("resolutions a")
+            .into_values()
+            .collect();
+        resolutions_a.sort_by_key(|row| row.width);
+
+        let mut items_page = r.mgr.get_trickplay_items(10, 0).await.expect("items page");
+        items_page.sort_by(|x, y| (&x.item_id, x.width).cmp(&(&y.item_id, y.width)));
+
+        let batch = sorted_batch(
+            r.mgr
+                .get_trickplay_resolutions_batch(&[item_a, item_b, other])
+                .await
+                .expect("batch"),
+        );
+        let empty_batch_len = r
+            .mgr
+            .get_trickplay_resolutions_batch(&[])
+            .await
+            .expect("empty batch")
+            .len();
+
+        // Re-saving a width upserts rather than duplicating it.
+        let mut bumped = info(item_a, 320);
+        bumped.bandwidth = 999_999;
+        bumped.tile_width = 12;
+        r.mgr
+            .save_trickplay_info(&bumped)
+            .await
+            .expect("upsert a320");
+        let mut resolutions_a_after_upsert: Vec<TrickplayInfoEntity> = r
+            .mgr
+            .get_trickplay_resolutions(item_a)
+            .await
+            .expect("resolutions a after upsert")
+            .into_values()
+            .collect();
+        resolutions_a_after_upsert.sort_by_key(|row| row.width);
+
+        let playlist = r
+            .mgr
+            .get_hls_playlist(item_a, 320, Some("test-key"))
+            .await
+            .expect("playlist");
+
+        r.mgr
+            .delete_trickplay_row(item_a, 640)
+            .await
+            .expect("delete a640");
+        let mut resolutions_a_after_row_delete: Vec<TrickplayInfoEntity> = r
+            .mgr
+            .get_trickplay_resolutions(item_a)
+            .await
+            .expect("resolutions a after row delete")
+            .into_values()
+            .collect();
+        resolutions_a_after_row_delete.sort_by_key(|row| row.width);
+
+        r.mgr.delete_trickplay_data(item_b).await.expect("delete b");
+        let resolutions_b_after_delete: Vec<TrickplayInfoEntity> = r
+            .mgr
+            .get_trickplay_resolutions(item_b)
+            .await
+            .expect("resolutions b after delete")
+            .into_values()
+            .collect();
+
+        let mut items_after_deletes = r
+            .mgr
+            .get_trickplay_items(10, 0)
+            .await
+            .expect("items after deletes");
+        items_after_deletes.sort_by(|x, y| (&x.item_id, x.width).cmp(&(&y.item_id, y.width)));
+
+        let batch_after_deletes = sorted_batch(
+            r.mgr
+                .get_trickplay_resolutions_batch(&[item_a, item_b, other])
+                .await
+                .expect("batch after deletes"),
+        );
+
+        TrickplayObservations {
+            resolutions_a,
+            items_page,
+            batch,
+            empty_batch_len,
+            resolutions_a_after_upsert,
+            playlist,
+            resolutions_a_after_row_delete,
+            resolutions_b_after_delete,
+            items_after_deletes,
+            batch_after_deletes,
+        }
+    }
+
+    /// The trickplay row round trip runs identically on SQLite and
+    /// PostgreSQL.
+    #[tokio::test]
+    async fn trickplay_runs_on_both_backends() {
+        use ferrofin_db::Database;
+        use ferrofin_db::dialect::Sql;
+        use ferrofin_db::executor::DbExec as _;
+        use sqlx::Connection as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
+
+        let item_a = Uuid::from_u128(0x7A11_0001);
+        let item_b = Uuid::from_u128(0x7A11_0002);
+
+        let sqlite = test_db().await;
+        let expected = exercise_trickplay(&sqlite).await;
+        assert_eq!(
+            expected.resolutions_a,
+            vec![info(item_a, 320), info(item_a, 640)]
+        );
+        assert_eq!(
+            expected.items_page,
+            vec![info(item_a, 320), info(item_a, 640), info(item_b, 320)]
+        );
+        assert_eq!(
+            expected.batch,
+            vec![
+                (item_a, vec![info(item_a, 320), info(item_a, 640)]),
+                (item_b, vec![info(item_b, 320)]),
+            ]
+        );
+        assert_eq!(expected.empty_batch_len, 0);
+        let mut bumped = info(item_a, 320);
+        bumped.bandwidth = 999_999;
+        bumped.tile_width = 12;
+        assert_eq!(
+            expected.resolutions_a_after_upsert,
+            vec![bumped.clone(), info(item_a, 640)],
+            "upserting a width replaces its row without duplicating it"
+        );
+        let playlist = expected.playlist.as_deref().expect("a playlist for a320");
+        assert!(playlist.starts_with("#EXTM3U\n"), "{playlist}");
+        assert!(
+            playlist.contains("#EXT-X-TILES:RESOLUTION=320x180,LAYOUT=12x10,DURATION=10"),
+            "{playlist}"
+        );
+        assert_eq!(
+            expected.resolutions_a_after_row_delete,
+            vec![bumped.clone()]
+        );
+        assert_eq!(expected.resolutions_b_after_delete, Vec::new());
+        assert_eq!(expected.items_after_deletes, vec![bumped.clone()]);
+        assert_eq!(expected.batch_after_deletes, vec![(item_a, vec![bumped])]);
+
+        let Ok(url) = std::env::var("FERROFIN_TEST_DATABASE_URL") else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        let schema = format!(
+            "trickplay_{}_{}",
+            std::process::id(),
+            NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut admin = sqlx::PgConnection::connect(&url)
+            .await
+            .expect("admin connection");
+        for statement in [
+            format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"),
+            format!("CREATE SCHEMA \"{schema}\""),
+        ] {
+            admin
+                .execute(&Sql::new(statement))
+                .await
+                .expect("admin statement");
+        }
+        let pg_db = Database::connect_postgres_in_schema(&url, &schema)
+            .await
+            .expect("postgres database");
+        let model_db = Database::connect_in_memory().await.expect("sqlite model");
+        model_db.run_migrations().await.expect("migrate model");
+        let model = ferrofin_db::pg_schema::read_sqlite(model_db.pool())
+            .await
+            .expect("read schema");
+        {
+            let mut connection = pg_db.acquire().await.expect("acquire");
+            for statement in ferrofin_db::pg_schema::translate(&model) {
+                connection
+                    .execute(&Sql::new(statement))
+                    .await
+                    .expect("apply schema");
+            }
+        }
+        let actual = exercise_trickplay(&pg_db).await;
+        drop(pg_db);
+        admin
+            .execute(&Sql::new(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+            .await
+            .ok();
+        assert_eq!(expected, actual, "the trickplay round trip agrees");
+    }
 }
