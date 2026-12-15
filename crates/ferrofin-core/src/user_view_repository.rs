@@ -344,7 +344,7 @@ async fn move_remaining_references(
 /// (`BaseItems.ParentId`), ties broken by the oldest `DateCreated`. Both
 /// orderings are stable, so full ties keep the query order.
 async fn pick_source<'a>(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut dyn DbExec,
     stale: &[&'a BaseItemEntity],
     stale_ids: &[String],
 ) -> Result<&'a BaseItemEntity, ServiceError> {
@@ -353,15 +353,29 @@ async fn pick_source<'a>(
            WHERE "ParentId" IN ({}) GROUP BY "ParentId""#,
         placeholders(stale_ids.len())
     );
-    let mut count = sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(count_sql));
+    let mut count = Sql::new(count_sql);
     for id in stale_ids {
-        count = count.bind(id);
+        count.bind(DbValue::Text(id.clone()));
     }
-    let child_counts: HashMap<String, i64> = count
-        .fetch_all(&mut **tx)
+    let count_rows = tx
+        .fetch_all(&count)
         .await
-        .map_err(db_err)?
-        .into_iter()
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    // Read positionally: SQLite names the aggregate `COUNT(*)`, PostgreSQL
+    // `count`.
+    let child_counts: HashMap<String, i64> = count_rows
+        .iter()
+        .filter_map(|row| {
+            row.text("ParentId").map(|parent| {
+                (
+                    parent.to_owned(),
+                    match row.at(1) {
+                        Some(DbValue::Integer(count)) => *count,
+                        _ => 0,
+                    },
+                )
+            })
+        })
         .collect();
     let mut ordered: Vec<&'a BaseItemEntity> = stale.to_vec();
     ordered.sort_by_key(|view| {
