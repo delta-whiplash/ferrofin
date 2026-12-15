@@ -1,4 +1,4 @@
-//! [`FerrofinPlaybackMetrics`] — the concrete [`PlaybackMetrics`] over SQLite.
+//! [`FerrofinPlaybackMetrics`] — the concrete [`PlaybackMetrics`].
 //!
 //! Writes one `FerrofinPlaybackSessions` row per PlaybackInfo decision and updates it
 //! on playstate start/stop. The point is ranking `TranscodeReasons` by
@@ -43,7 +43,10 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
+use ferrofin_db::executor::ExecError;
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
+use ferrofin_db::transfer::Value;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::metrics::{PlaybackDecision, PlaybackMetrics};
 
@@ -134,13 +137,22 @@ async fn drain(db: Database, mut rx: mpsc::Receiver<Event>) {
     }
 }
 
+/// Binds one optional text column: a value, or a NULL carrying the
+/// PostgreSQL `text` type it must take.
+fn bind_opt_text(sql: &mut Sql, value: Option<&String>) {
+    match value {
+        Some(value) => sql.bind(Value::Text(value.clone())),
+        None => sql.bind_typed(Value::Null, "text"),
+    };
+}
+
 /// Runs `batch` in submission order inside a single transaction.
-async fn apply(db: &Database, batch: &[Event]) -> Result<(), sqlx::Error> {
-    let mut tx = db.writer().begin().await?;
+async fn apply(db: &Database, batch: &[Event]) -> Result<(), ExecError> {
+    let mut tx = db.begin().await?;
     for event in batch {
         match event {
             Event::Decided(decision, at) => {
-                sqlx::query(
+                let mut sql = Sql::new(
                     r#"INSERT INTO "FerrofinPlaybackSessions"
                        ("PlaySessionId", "ItemId", "UserId", "Client", "DeviceId",
                         "PlayMethod", "TranscodeReasons", "Container", "VideoCodec",
@@ -148,45 +160,45 @@ async fn apply(db: &Database, batch: &[Event]) -> Result<(), sqlx::Error> {
                         "TargetAudioCodec", "DecidedAt")
                        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                        ON CONFLICT("PlaySessionId") DO NOTHING"#,
-                )
-                .bind(&decision.play_session_id)
-                .bind(guid_to_db(decision.item_id))
-                .bind(guid_to_db(decision.user_id))
-                .bind(&decision.client)
-                .bind(&decision.device_id)
-                .bind(&decision.play_method)
-                .bind(&decision.transcode_reasons)
-                .bind(&decision.container)
-                .bind(&decision.video_codec)
-                .bind(&decision.audio_codec)
-                .bind(&decision.target_container)
-                .bind(&decision.target_video_codec)
-                .bind(&decision.target_audio_codec)
-                .bind(datetime_to_db(*at))
-                .execute(&mut *tx)
-                .await?;
+                );
+                sql.bind(Value::Text(decision.play_session_id.clone()));
+                sql.bind(Value::Text(guid_to_db(decision.item_id)));
+                sql.bind(Value::Text(guid_to_db(decision.user_id)));
+                bind_opt_text(&mut sql, decision.client.as_ref());
+                bind_opt_text(&mut sql, decision.device_id.as_ref());
+                sql.bind(Value::Text(decision.play_method.clone()));
+                sql.bind(Value::Text(decision.transcode_reasons.clone()));
+                bind_opt_text(&mut sql, decision.container.as_ref());
+                bind_opt_text(&mut sql, decision.video_codec.as_ref());
+                bind_opt_text(&mut sql, decision.audio_codec.as_ref());
+                bind_opt_text(&mut sql, decision.target_container.as_ref());
+                bind_opt_text(&mut sql, decision.target_video_codec.as_ref());
+                bind_opt_text(&mut sql, decision.target_audio_codec.as_ref());
+                sql.bind(Value::Text(datetime_to_db(*at)));
+                tx.execute(&sql).await?;
             }
             Event::Started(play_session_id, at) => {
-                sqlx::query(
+                let mut sql = Sql::new(
                     r#"UPDATE "FerrofinPlaybackSessions" SET "StartedAt" = COALESCE("StartedAt", ?2)
                        WHERE "PlaySessionId" = ?1"#,
-                )
-                .bind(play_session_id)
-                .bind(datetime_to_db(*at))
-                .execute(&mut *tx)
-                .await?;
+                );
+                sql.bind(Value::Text(play_session_id.clone()));
+                sql.bind(Value::Text(datetime_to_db(*at)));
+                tx.execute(&sql).await?;
             }
             Event::Stopped(play_session_id, at, position_ticks) => {
-                sqlx::query(
+                let mut sql = Sql::new(
                     r#"UPDATE "FerrofinPlaybackSessions"
                        SET "StoppedAt" = ?2, "PositionTicks" = ?3
                        WHERE "PlaySessionId" = ?1"#,
-                )
-                .bind(play_session_id)
-                .bind(datetime_to_db(*at))
-                .bind(position_ticks)
-                .execute(&mut *tx)
-                .await?;
+                );
+                sql.bind(Value::Text(play_session_id.clone()));
+                sql.bind(Value::Text(datetime_to_db(*at)));
+                match position_ticks {
+                    Some(position) => sql.bind(Value::Integer(*position)),
+                    None => sql.bind_typed(Value::Null, "bigint"),
+                };
+                tx.execute(&sql).await?;
             }
         }
     }
