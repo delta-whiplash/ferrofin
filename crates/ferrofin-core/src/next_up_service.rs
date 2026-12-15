@@ -66,6 +66,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::backend::DbDialect;
 use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::executor::DbRow;
@@ -458,28 +459,41 @@ impl NextUpService for FerrofinNextUpService {
         // Series (by presentation key) whose most-recently-played episode within
         // the requested libraries (and box set) is at/after the cutoff, newest first.
         let top_parents = ferrofin_db::padded_in_list(&top_parents);
-        let sql = next_up_series_keys_sql(
+        let mut sql = Sql::new(series_keys_sql(
             top_parents.len(),
             descendants.is_some(),
             filter.limit.is_some(),
-        );
-        let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
-            .bind(&user.id)
-            .bind(episode_type)
-            .bind(PLACEHOLDER_ID);
+            self.db.dialect(),
+        ));
+        sql.bind(DbValue::Text(user.id.clone()));
+        sql.bind(DbValue::Text(episode_type.to_owned()));
+        sql.bind(DbValue::Text(PLACEHOLDER_ID.to_owned()));
         for id in top_parents {
-            query = query.bind(guid_to_db(*id));
+            sql.bind(DbValue::Text(guid_to_db(*id)));
         }
         for bind in descendants.iter().flat_map(linked_descendant_binds) {
-            query = query.bind(bind);
+            sql.bind(DbValue::Text(bind));
         }
-        query = query.bind(datetime_to_db(date_cutoff));
+        sql.bind(DbValue::Text(datetime_to_db(date_cutoff)));
         if let Some(limit) = filter.limit {
             // C# `Take(n)` with `n <= 0` yields nothing; SQLite reads a
             // negative `LIMIT` as "no limit".
-            query = query.bind(i64::from(limit.max(0)));
+            sql.bind(DbValue::Integer(i64::from(limit.max(0))));
         }
-        query.fetch_all(self.db.pool()).await.map_err(db_err)
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let rows = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        Ok(rows
+            .iter()
+            .filter_map(|row| row.text("key"))
+            .map(str::to_owned)
+            .collect())
     }
 
     // `NextUpService.GetNextUpEpisodesBatch`'s one flow, in its order.
@@ -1247,6 +1261,19 @@ fn first_after(positions: &[EpisodePos], after: Option<(i64, i64)>) -> Option<Ep
 /// 1,975 index probes and 1.4 s on the bench fixture.
 #[must_use]
 pub fn next_up_series_keys_sql(parents: usize, descendants: bool, limited: bool) -> String {
+    series_keys_sql(parents, descendants, limited, DbDialect::Sqlite)
+}
+
+/// [`next_up_series_keys_sql`] spelled for `dialect`: only the descendant
+/// set's JSON-array expansion differs (`json_each` on SQLite,
+/// `jsonb_array_elements_text(?::jsonb)` on PostgreSQL, as
+/// `translate_query`'s linked-descendant fragments spell it).
+fn series_keys_sql(
+    parents: usize,
+    descendants: bool,
+    limited: bool,
+    dialect: DbDialect,
+) -> String {
     let mut sql = String::from(
         r#"SELECT bi."SeriesPresentationUniqueKey" AS key,
                   MAX(ud."LastPlayedDate") AS last_played
@@ -1261,7 +1288,23 @@ pub fn next_up_series_keys_sql(parents: usize, descendants: bool, limited: bool)
     sql.push(')');
     if descendants {
         sql.push_str(r#" AND bi."Id" IN ("#);
-        sql.push_str(&LINKED_DESCENDANT_IDS.join("?"));
+        match dialect {
+            DbDialect::Sqlite => sql.push_str(&LINKED_DESCENDANT_IDS.join("?")),
+            DbDialect::Postgres => {
+                let each = ferrofin_db::dialect::json_array_each("?", dialect);
+                let (open, close) = each
+                    .split_once('?')
+                    .expect("json_array_each keeps its placeholder");
+                let fragments = [
+                    format!("WITH\n        closure_roots(\"Id\") AS (SELECT value FROM {open}"),
+                    format!("{close}), link_roots(\"Id\") AS (SELECT value FROM {open}"),
+                    format!(
+                        "{close}), closure_direct(\"Id\") AS (\n            SELECT a.\"ItemId\" FROM \"AncestorIds\" a\n            JOIN closure_roots root ON root.\"Id\" = a.\"ParentItemId\"\n        ), all_descendants(\"Id\") AS (\n            SELECT \"Id\" FROM closure_direct\n            UNION\n            SELECT a.\"ItemId\" FROM \"AncestorIds\" a\n            JOIN closure_direct d ON d.\"Id\" = a.\"ParentItemId\"\n            UNION\n            SELECT link.\"ChildId\" FROM \"LinkedChildren\" link\n            JOIN link_roots root ON root.\"Id\" = link.\"ParentId\"\n        ) SELECT \"Id\" FROM all_descendants WHERE \"Id\" <> "
+                    ),
+                ];
+                sql.push_str(&fragments.join("?"));
+            }
+        }
         sql.push_str("?)");
     }
     sql.push_str(
