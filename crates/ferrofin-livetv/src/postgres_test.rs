@@ -61,6 +61,21 @@ impl PostgresTest {
                 .await
                 .expect("apply schema");
         }
+        drop(connection);
+        // The translated DDL alone starts empty; a production baseline also
+        // carries the rows the chain seeds (the placeholder item,
+        // `FerrofinMeta`'s values). Copy them from the migrated SQLite side
+        // so this schema starts in the same seeded state.
+        {
+            let pool = db.postgres_pool().expect("postgres pool");
+            let mut pg_connection = pool.acquire().await.expect("acquire postgres");
+            ferrofin_db::transfer::copy_seeded_tables_to_postgres(
+                sqlite.pool(),
+                &mut pg_connection,
+            )
+            .await
+            .expect("copy seed rows");
+        }
         Some(Self { db, schema, url })
     }
 
