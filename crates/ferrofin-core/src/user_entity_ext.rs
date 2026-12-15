@@ -247,9 +247,9 @@ pub async fn set_preference(
     kind: PreferenceKind,
     values: &[String],
 ) -> Result<(), ServiceError> {
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db.begin().await.map_err(|e| db_err(e.into()))?;
     set_preference_tx(&mut tx, user_id, kind, values).await?;
-    tx.commit().await.map_err(db_err)?;
+    tx.commit().await.map_err(|e| db_err(e.into()))?;
     db.invalidate_user_policy(user_id);
     Ok(())
 }
