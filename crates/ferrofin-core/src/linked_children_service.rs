@@ -468,4 +468,269 @@ mod tests {
             vec![playlist]
         );
     }
+
+    /// What one run of [`exercise_linked_children`] observed.
+    #[derive(Debug, PartialEq, Eq)]
+    struct LinkedObservations {
+        all_children: Vec<Uuid>,
+        manual_children: Vec<Uuid>,
+        manual_after_type_update: Vec<Uuid>,
+        child_count: usize,
+        manual_parents_of_a: Vec<Uuid>,
+        playlist_parents_of_a: Vec<Uuid>,
+        artists: Vec<(String, Vec<String>)>,
+        rerouted_parents: Vec<Uuid>,
+        manual_parents_of_a_after: Vec<Uuid>,
+        manual_parents_of_c: Vec<Uuid>,
+        children_of_parent1_after: Vec<Uuid>,
+        children_of_parent2_after: Vec<Uuid>,
+    }
+
+    /// Seeds one `BaseItems` row through the neutral executor, so the same
+    /// fixture runs on SQLite and PostgreSQL.
+    async fn seed_item_neutral(
+        db: &ferrofin_db::Database,
+        id: Uuid,
+        kind: BaseItemKind,
+        name: Option<&str>,
+        clean_name: Option<&str>,
+    ) {
+        use ferrofin_db::dialect::Sql;
+        use ferrofin_db::store::guid_to_db;
+        use ferrofin_db::transfer::Value as DbValue;
+
+        let mut connection = db.acquire_writer().await.expect("writer");
+        let mut insert = Sql::new(
+            r#"INSERT INTO "BaseItems"
+               ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+                "IsSeries", "IsVirtualItem", "Type", "Name", "CleanName")
+               VALUES (?, 0, 0, 0, 0, 0, 0, 0, ?, ?, ?)"#,
+        );
+        insert.bind(DbValue::Text(guid_to_db(id)));
+        insert.bind(DbValue::Text(
+            crate::item_type_lookup::stored_type_name(kind)
+                .expect("kind has a stored type name")
+                .to_owned(),
+        ));
+        if let Some(name) = name {
+            insert.bind(DbValue::Text(name.to_owned()));
+        } else {
+            insert.bind_typed(DbValue::Null, "text");
+        }
+        if let Some(clean) = clean_name {
+            insert.bind(DbValue::Text(clean.to_owned()));
+        } else {
+            insert.bind_typed(DbValue::Null, "text");
+        }
+        connection.execute(&insert).await.expect("seed item");
+    }
+
+    /// Links, lists, counts, re-types and re-routes children through the
+    /// service, returning everything observed (order-normalized where the
+    /// SQL carries no `ORDER BY`).
+    #[allow(clippy::too_many_lines)] // one linear scenario over the service
+    async fn exercise_linked_children(db: &ferrofin_db::Database) -> LinkedObservations {
+        let parent1 = Uuid::from_u128(0x11CE_0001);
+        let parent2 = Uuid::from_u128(0x11CE_0002);
+        let child_a = Uuid::from_u128(0x11CE_0003);
+        let child_b = Uuid::from_u128(0x11CE_0004);
+        let child_c = Uuid::from_u128(0x11CE_0005);
+        let artist = Uuid::from_u128(0x11CE_0006);
+        seed_item_neutral(db, parent1, BaseItemKind::Playlist, None, None).await;
+        seed_item_neutral(db, parent2, BaseItemKind::BoxSet, None, None).await;
+        seed_item_neutral(db, child_a, BaseItemKind::Movie, None, None).await;
+        seed_item_neutral(db, child_b, BaseItemKind::Movie, None, None).await;
+        seed_item_neutral(db, child_c, BaseItemKind::Movie, None, None).await;
+        let artist_clean = crate::text_util::get_clean_value("Alice Artist");
+        seed_item_neutral(
+            db,
+            artist,
+            BaseItemKind::MusicArtist,
+            Some("Alice Artist"),
+            Some(&artist_clean),
+        )
+        .await;
+
+        let svc = FerrofinLinkedChildrenService::new(db.clone());
+        svc.upsert_linked_child(parent1, child_a, MANUAL_CHILD_TYPE)
+            .await
+            .expect("link a (manual)");
+        svc.upsert_linked_child(parent1, child_b, 1)
+            .await
+            .expect("link b (shortcut)");
+        svc.upsert_linked_child(parent2, child_a, MANUAL_CHILD_TYPE)
+            .await
+            .expect("link a to parent2");
+
+        let all_children = svc
+            .get_linked_children_ids(parent1, None)
+            .await
+            .expect("all children");
+        let child_count = all_children.len();
+        let manual_children = svc
+            .get_linked_children_ids(parent1, Some(MANUAL_CHILD_TYPE))
+            .await
+            .expect("manual children");
+
+        // Upserting an existing pair re-types it in place; no duplicate.
+        svc.upsert_linked_child(parent1, child_b, MANUAL_CHILD_TYPE)
+            .await
+            .expect("re-type b");
+        let manual_after_type_update = svc
+            .get_linked_children_ids(parent1, Some(MANUAL_CHILD_TYPE))
+            .await
+            .expect("manual after re-type");
+
+        let mut manual_parents_of_a = svc
+            .get_manual_linked_parent_ids(child_a, None)
+            .await
+            .expect("manual parents of a");
+        manual_parents_of_a.sort();
+        let playlist_parents_of_a = svc
+            .get_manual_linked_parent_ids(child_a, Some(BaseItemKind::Playlist))
+            .await
+            .expect("playlist parents of a");
+
+        let found = svc
+            .find_artists(&["Alice Artist".to_owned(), "Nobody".to_owned()])
+            .await
+            .expect("find artists");
+        let mut artists: Vec<(String, Vec<String>)> = found
+            .iter()
+            .map(|(name, rows)| {
+                let mut ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+                ids.sort();
+                (name.clone(), ids)
+            })
+            .collect();
+        artists.sort();
+
+        // Re-routing unlinks the old child from both parents and links the
+        // new one in its place, keeping positions.
+        let mut rerouted_parents = svc
+            .reroute_linked_children(child_a, child_c)
+            .await
+            .expect("reroute a to c");
+        rerouted_parents.sort();
+        let manual_parents_of_a_after = svc
+            .get_manual_linked_parent_ids(child_a, None)
+            .await
+            .expect("manual parents of a after");
+        let mut manual_parents_of_c = svc
+            .get_manual_linked_parent_ids(child_c, None)
+            .await
+            .expect("manual parents of c");
+        manual_parents_of_c.sort();
+        let children_of_parent1_after = svc
+            .get_linked_children_ids(parent1, None)
+            .await
+            .expect("parent1 children after");
+        let children_of_parent2_after = svc
+            .get_linked_children_ids(parent2, None)
+            .await
+            .expect("parent2 children after");
+
+        LinkedObservations {
+            all_children,
+            manual_children,
+            manual_after_type_update,
+            child_count,
+            manual_parents_of_a,
+            playlist_parents_of_a,
+            artists,
+            rerouted_parents,
+            manual_parents_of_a_after,
+            manual_parents_of_c,
+            children_of_parent1_after,
+            children_of_parent2_after,
+        }
+    }
+
+    /// The linked-children round trip runs identically on SQLite and
+    /// PostgreSQL.
+    #[tokio::test]
+    async fn linked_children_runs_on_both_backends() {
+        use ferrofin_db::Database;
+        use ferrofin_db::dialect::Sql;
+        use ferrofin_db::executor::DbExec as _;
+        use ferrofin_db::store::guid_to_db;
+        use sqlx::Connection as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
+
+        let parent1 = Uuid::from_u128(0x11CE_0001);
+        let parent2 = Uuid::from_u128(0x11CE_0002);
+        let child_a = Uuid::from_u128(0x11CE_0003);
+        let child_b = Uuid::from_u128(0x11CE_0004);
+        let child_c = Uuid::from_u128(0x11CE_0005);
+        let artist = Uuid::from_u128(0x11CE_0006);
+
+        let sqlite = test_db().await;
+        let expected = exercise_linked_children(&sqlite).await;
+        assert_eq!(expected.all_children, vec![child_a, child_b]);
+        assert_eq!(expected.manual_children, vec![child_a]);
+        assert_eq!(
+            expected.manual_after_type_update,
+            vec![child_a, child_b],
+            "re-typing b adds it to the manual list without duplicating it"
+        );
+        assert_eq!(expected.child_count, 2);
+        assert_eq!(expected.manual_parents_of_a, vec![parent1, parent2]);
+        assert_eq!(expected.playlist_parents_of_a, vec![parent1]);
+        assert_eq!(
+            expected.artists,
+            vec![("Alice Artist".to_owned(), vec![guid_to_db(artist)])]
+        );
+        assert_eq!(expected.rerouted_parents, vec![parent1, parent2]);
+        assert_eq!(expected.manual_parents_of_a_after, Vec::<Uuid>::new());
+        assert_eq!(expected.manual_parents_of_c, vec![parent1, parent2]);
+        assert_eq!(expected.children_of_parent1_after, vec![child_c, child_b]);
+        assert_eq!(expected.children_of_parent2_after, vec![child_c]);
+
+        let Ok(url) = std::env::var("FERROFIN_TEST_DATABASE_URL") else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        let schema = format!(
+            "linked_{}_{}",
+            std::process::id(),
+            NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut admin = sqlx::PgConnection::connect(&url)
+            .await
+            .expect("admin connection");
+        for statement in [
+            format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"),
+            format!("CREATE SCHEMA \"{schema}\""),
+        ] {
+            admin
+                .execute(&Sql::new(statement))
+                .await
+                .expect("admin statement");
+        }
+        let pg_db = Database::connect_postgres_in_schema(&url, &schema)
+            .await
+            .expect("postgres database");
+        let model_db = Database::connect_in_memory().await.expect("sqlite model");
+        model_db.run_migrations().await.expect("migrate model");
+        let model = ferrofin_db::pg_schema::read_sqlite(model_db.pool())
+            .await
+            .expect("read schema");
+        {
+            let mut connection = pg_db.acquire().await.expect("acquire");
+            for statement in ferrofin_db::pg_schema::translate(&model) {
+                connection
+                    .execute(&Sql::new(statement))
+                    .await
+                    .expect("apply schema");
+            }
+        }
+        let actual = exercise_linked_children(&pg_db).await;
+        drop(pg_db);
+        admin
+            .execute(&Sql::new(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+            .await
+            .ok();
+        assert_eq!(expected, actual, "the linked-children round trip agrees");
+    }
 }
