@@ -639,4 +639,226 @@ mod tests {
             .expect("revoke");
         assert!(!live_tv_enabled_for(&db, &user).await.expect("gate"));
     }
+
+    /// What one backend observed, to compare SQLite against PostgreSQL.
+    #[derive(Debug, PartialEq, Eq)]
+    struct PolicyObservations {
+        admin_seeded: bool,
+        devices_seeded: bool,
+        admin_after_set: bool,
+        admin_after_revoke: bool,
+        missing_is_false: bool,
+        folder_preference: Vec<String>,
+        schedule: Vec<bool>,
+        unscheduled_allowed: bool,
+    }
+
+    /// Inserts one `Users` row through the neutral executor (the
+    /// `test_support::seed_user` fixture is SQLite-pool-only).
+    async fn seed_user_neutral(db: &Database, id: Uuid, username: &str) {
+        let mut conn = db.acquire().await.expect("acquire");
+        let mut sql = Sql::new(
+            r#"INSERT INTO "Users"
+               ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
+                "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
+                "EnableNextEpisodeAutoPlay", "EnableUserPreferenceAccess",
+                "HidePlayedInLatest", "InternalId", "InvalidLoginAttemptCount",
+                "MaxActiveSessions", "MustUpdatePassword",
+                "PasswordResetProviderId", "PlayDefaultAudioTrack",
+                "RememberAudioSelections", "RememberSubtitleSelections",
+                "RowVersion", "SubtitleMode", "SyncPlayAccess", "Username", "NormalizedUsername")
+               VALUES (?1, '', 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, '', 1, 1, 1, 0, 0, 0, ?2, ?3)"#,
+        );
+        sql.bind(Value::Text(guid_to_db(id)));
+        sql.bind(Value::Text(username.to_owned()));
+        sql.bind(Value::Text(
+            ferrofin_util::string_extensions::upper_invariant(username),
+        ));
+        conn.execute(&sql).await.expect("insert user");
+    }
+
+    /// `has_permission` on a fresh neutral connection, released before any
+    /// other `Database` call (the in-memory pool has one connection).
+    async fn permission_of(db: &Database, user: &str, kind: PermissionKind) -> bool {
+        let mut conn = db.acquire().await.expect("acquire");
+        has_permission(&mut conn, user, kind)
+            .await
+            .expect("has permission")
+    }
+
+    /// The exercise both backends run: seeded defaults, a set then a revoke,
+    /// a missing row, a list preference round trip, and an `Everyday`
+    /// 09:30–10:30 schedule probed across both fractional-second boundaries.
+    async fn exercise_policy(db: &Database) -> PolicyObservations {
+        use chrono::TimeZone as _;
+        let id = Uuid::from_u128(0x11CE_1001);
+        let bare = Uuid::from_u128(0x11CE_1002);
+        seed_user_neutral(db, id, "policy").await;
+        seed_user_neutral(db, bare, "bare").await;
+        let user = guid_to_db(id);
+
+        let mut tx = db.begin().await.expect("begin");
+        seed_defaults(&mut tx, &user, &[])
+            .await
+            .expect("seed defaults");
+        tx.commit().await.expect("commit");
+
+        let admin_seeded = permission_of(db, &user, PermissionKind::IsAdministrator).await;
+        let devices_seeded = permission_of(db, &user, PermissionKind::EnableAllDevices).await;
+
+        set_permission(db, &user, PermissionKind::IsAdministrator, true)
+            .await
+            .expect("grant");
+        let admin_after_set = permission_of(db, &user, PermissionKind::IsAdministrator).await;
+
+        set_permission(db, &user, PermissionKind::IsAdministrator, false)
+            .await
+            .expect("revoke");
+        let admin_after_revoke = permission_of(db, &user, PermissionKind::IsAdministrator).await;
+
+        let missing_is_false =
+            permission_of(db, &guid_to_db(bare), PermissionKind::EnableAllFolders).await;
+
+        set_preference(
+            db,
+            &user,
+            PreferenceKind::EnabledFolders,
+            &["folder-a".to_owned(), "folder-b".to_owned()],
+        )
+        .await
+        .expect("set preference");
+        let folder_preference = {
+            let mut conn = db.acquire().await.expect("acquire");
+            get_preference(&mut conn, &user, PreferenceKind::EnabledFolders)
+                .await
+                .expect("get preference")
+        };
+
+        {
+            let mut conn = db.acquire().await.expect("acquire");
+            let mut sql = Sql::new(
+                r#"INSERT INTO "AccessSchedules" ("DayOfWeek", "StartHour", "EndHour", "UserId")
+                   VALUES (?1, ?2, ?3, ?4)"#,
+            );
+            sql.bind(Value::Integer(7));
+            sql.bind(Value::Real(9.5));
+            sql.bind(Value::Real(10.5));
+            sql.bind(Value::Text(user.clone()));
+            conn.execute(&sql).await.expect("insert schedule");
+        }
+        let mut schedule = Vec::new();
+        for (hour, minute, second, nanos) in [
+            (9, 29, 59, 999_999_900),
+            (9, 30, 0, 0),
+            (10, 30, 0, 0),
+            (10, 30, 0, 100),
+        ] {
+            let local = chrono::NaiveDate::from_ymd_opt(2026, 10, 5)
+                .unwrap()
+                .and_hms_nano_opt(hour, minute, second, nanos)
+                .unwrap();
+            let now = chrono::Local.from_local_datetime(&local).single().unwrap();
+            let mut conn = db.acquire().await.expect("acquire");
+            schedule.push(
+                is_parental_schedule_allowed(&mut conn, &user, now)
+                    .await
+                    .expect("schedule"),
+            );
+        }
+        let unscheduled_allowed = {
+            let mut conn = db.acquire().await.expect("acquire");
+            is_parental_schedule_allowed(&mut conn, &guid_to_db(bare), chrono::Local::now())
+                .await
+                .expect("unscheduled")
+        };
+
+        PolicyObservations {
+            admin_seeded,
+            devices_seeded,
+            admin_after_set,
+            admin_after_revoke,
+            missing_is_false,
+            folder_preference,
+            schedule,
+            unscheduled_allowed,
+        }
+    }
+
+    /// The user_entity_ext round trip runs identically on SQLite and
+    /// PostgreSQL.
+    #[tokio::test]
+    async fn user_entity_ext_runs_on_both_backends() {
+        use ferrofin_db::executor::DbExec as _;
+        use sqlx::Connection as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
+
+        let sqlite = test_db().await;
+        let expected = exercise_policy(&sqlite).await;
+        assert!(!expected.admin_seeded, "administrators are not seeded");
+        assert!(expected.devices_seeded, "device access is seeded on");
+        assert!(expected.admin_after_set, "a granted permission reads back");
+        assert!(
+            !expected.admin_after_revoke,
+            "a revoked permission reads back"
+        );
+        assert!(!expected.missing_is_false, "a missing row reads as false");
+        assert_eq!(
+            expected.folder_preference,
+            ["folder-a".to_owned(), "folder-b".to_owned()]
+        );
+        assert_eq!(
+            expected.schedule,
+            [false, true, true, false],
+            "09:29:59.999… is before the window, 09:30 and 10:30:00.000 are \
+             inside it, and the first fraction after 10:30 is outside"
+        );
+        assert!(expected.unscheduled_allowed, "no schedules means allowed");
+
+        let Ok(url) = std::env::var("FERROFIN_TEST_DATABASE_URL") else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        let schema = format!(
+            "userentity_{}_{}",
+            std::process::id(),
+            NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut admin = sqlx::PgConnection::connect(&url)
+            .await
+            .expect("admin connection");
+        for statement in [
+            format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"),
+            format!("CREATE SCHEMA \"{schema}\""),
+        ] {
+            admin
+                .execute(&Sql::new(statement))
+                .await
+                .expect("admin statement");
+        }
+        let pg_db = Database::connect_postgres_in_schema(&url, &schema)
+            .await
+            .expect("postgres database");
+        let model_db = Database::connect_in_memory().await.expect("sqlite model");
+        model_db.run_migrations().await.expect("migrate model");
+        let model = ferrofin_db::pg_schema::read_sqlite(model_db.pool())
+            .await
+            .expect("read schema");
+        {
+            let mut connection = pg_db.acquire().await.expect("acquire");
+            for statement in ferrofin_db::pg_schema::translate(&model) {
+                connection
+                    .execute(&Sql::new(statement))
+                    .await
+                    .expect("apply schema");
+            }
+        }
+        let actual = exercise_policy(&pg_db).await;
+        drop(pg_db);
+        admin
+            .execute(&Sql::new(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+            .await
+            .ok();
+        assert_eq!(expected, actual, "the policy round trip agrees");
+    }
 }
