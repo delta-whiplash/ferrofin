@@ -581,27 +581,20 @@ pub async fn open_database(config: &Config) -> anyhow::Result<Database> {
     ferrofin_core::item_data::reconcile_playlist_permissions(&db)
         .await
         .context("failed to import playlist permissions from Data JSON")?;
-    if backend == ferrofin_db::backend::DatabaseBackend::Sqlite {
-        // The one-shot ports of 12.0's data routines: membership from Data JSON
-        // for a database newly adopted from 10.11.8 (never from a 12.0 one, whose
-        // JSON is frozen), orphaned extras, OwnerId relationships, version links.
-        // The membership import expands a container's `%AppDataPath%` path; the
-        // configured metadata path is not loaded yet and not needed, as 10.11
-        // keeps playlists and box sets under the data path.
-        let paths = ferrofin_core::virtual_paths::VirtualPathExpander::from_paths(Arc::new(
-            application_paths(config),
-        ));
-        ferrofin_core::adoption_repairs::run_all(&db, &paths)
-            .await
-            .context("failed to run the adoption repairs")?;
-    } else {
-        // Adoption repairs read and write through the single SQLite writer:
-        // they repair data a Jellyfin or older Ferrofin SQLite database
-        // brought in. A PostgreSQL database can only be created fresh or
-        // copied from an already-repaired SQLite one, so there is nothing for
-        // them to repair here.
-        tracing::debug!("skipping the SQLite adoption repairs on PostgreSQL");
-    }
+    // The one-shot ports of 12.0's data routines: membership from Data JSON
+    // for a database newly adopted from 10.11.8 (never from a 12.0 one, whose
+    // JSON is frozen), orphaned extras, OwnerId relationships, version links.
+    // The membership import expands a container's `%AppDataPath%` path; the
+    // configured metadata path is not loaded yet and not needed, as 10.11
+    // keeps playlists and box sets under the data path. They run on either
+    // backend through the neutral executor; on a fresh PostgreSQL database
+    // they find nothing to repair.
+    let paths = ferrofin_core::virtual_paths::VirtualPathExpander::from_paths(Arc::new(
+        application_paths(config),
+    ));
+    ferrofin_core::adoption_repairs::run_all(&db, &paths)
+        .await
+        .context("failed to run the adoption repairs")?;
     // Rows written before the persistence service derived `SortName` still
     // carry NULL, which makes them unsortable AND unreachable by the A-Z
     // `nameStartsWith` filter. A no-op once repaired, and on an adopted

@@ -45,6 +45,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+#[cfg(test)]
 use crate::db_error::db_err;
 use crate::item_type_lookup::stored_type_name;
 
