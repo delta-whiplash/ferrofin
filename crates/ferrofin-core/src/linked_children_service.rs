@@ -28,7 +28,6 @@ use uuid::Uuid;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::persistence::LinkedChildrenService;
 
-use crate::db_error::db_err;
 use crate::item_type_lookup::stored_type_name;
 
 /// The stored `LinkedChildren.ChildType` discriminant for a manually linked
@@ -296,36 +295,42 @@ impl LinkedChildrenService for FerrofinLinkedChildrenService {
         // table's key is `(ParentId, SortOrder)`, so this is a lookup, not an
         // `ON CONFLICT` — playlists, which may hold the same item twice, never
         // go through here (see `CollectionManager::add_item_to_playlist`).
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         let parent = guid_to_db(parent_id);
         let child = guid_to_db(child_id);
-        let updated = sqlx::query(
+        let mut update = Sql::new(
             r#"UPDATE "LinkedChildren" SET "ChildType" = ?3
                WHERE "ParentId" = ?1 AND "ChildId" = ?2"#,
-        )
-        .bind(&parent)
-        .bind(&child)
-        .bind(i64::from(child_type))
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?
-        .rows_affected();
+        );
+        update.bind(DbValue::Text(parent.clone()));
+        update.bind(DbValue::Text(child.clone()));
+        update.bind(DbValue::Integer(i64::from(child_type)));
+        let updated = tx
+            .execute(&update)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         if updated == 0 {
-            sqlx::query(
+            let mut insert = Sql::new(
                 r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
                    VALUES (?1,
                        (SELECT COALESCE(MAX("SortOrder"), -1) + 1
                         FROM "LinkedChildren" WHERE "ParentId" = ?1),
                        ?2, ?3)"#,
-            )
-            .bind(&parent)
-            .bind(&child)
-            .bind(i64::from(child_type))
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            );
+            insert.bind(DbValue::Text(parent));
+            insert.bind(DbValue::Text(child));
+            insert.bind(DbValue::Integer(i64::from(child_type)));
+            tx.execute(&insert)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
         }
-        tx.commit().await.map_err(db_err)
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))
     }
 }
 
