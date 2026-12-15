@@ -1849,7 +1849,7 @@ impl TrickplayManager for FerrofinTrickplayManager {
 
     async fn save_trickplay_info(&self, info: &TrickplayInfoEntity) -> Result<(), ServiceError> {
         // Upsert on the (ItemId, Width) natural key so a re-scan replaces the row.
-        sqlx::query(
+        let mut sql = Sql::new(
             r#"INSERT INTO "TrickplayInfos"
                ("ItemId", "Width", "Bandwidth", "Height", "Interval",
                 "ThumbnailCount", "TileHeight", "TileWidth")
@@ -1861,18 +1861,24 @@ impl TrickplayManager for FerrofinTrickplayManager {
                  "ThumbnailCount" = excluded."ThumbnailCount",
                  "TileHeight" = excluded."TileHeight",
                  "TileWidth" = excluded."TileWidth""#,
-        )
-        .bind(&info.item_id)
-        .bind(info.width)
-        .bind(info.bandwidth)
-        .bind(info.height)
-        .bind(info.interval)
-        .bind(info.thumbnail_count)
-        .bind(info.tile_height)
-        .bind(info.tile_width)
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
+        );
+        sql.bind(DbValue::Text(info.item_id.clone()));
+        sql.bind(DbValue::Integer(i64::from(info.width)));
+        sql.bind(DbValue::Integer(i64::from(info.bandwidth)));
+        sql.bind(DbValue::Integer(i64::from(info.height)));
+        sql.bind(DbValue::Integer(i64::from(info.interval)));
+        sql.bind(DbValue::Integer(i64::from(info.thumbnail_count)));
+        sql.bind(DbValue::Integer(i64::from(info.tile_height)));
+        sql.bind(DbValue::Integer(i64::from(info.tile_width)));
+        let mut connection = self
+            .db
+            .acquire_writer()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(())
     }
 
