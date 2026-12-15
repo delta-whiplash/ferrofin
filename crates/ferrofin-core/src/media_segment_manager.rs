@@ -843,11 +843,23 @@ impl MediaSegmentManager for FerrofinMediaSegmentManager {
             .collect()
     }
     async fn has_segments(&self, item: Uuid) -> Result<bool, ServiceError> {
-        let count: i64 = sqlx::query_scalar(media_segment_repository::ITEM_ROW_COUNT)
-            .bind(guid_to_db(item))
-            .fetch_one(self.db.pool())
+        let mut statement = Sql::new(media_segment_repository::ITEM_ROW_COUNT);
+        statement.bind(DbValue::Text(guid_to_db(item)));
+        let mut connection = self.db.acquire().await.map_err(|e| db_err(e.into()))?;
+        let rows = connection
+            .fetch_all(&statement)
             .await
-            .map_err(db_err)?;
+            .map_err(|e| db_err(e.into()))?;
+        // `COUNT(*)` names its column differently per backend (`COUNT(*)` on
+        // SQLite, `count` on PostgreSQL), so read it positionally.
+        let count = match rows.first().and_then(|row| row.at(0)) {
+            Some(DbValue::Integer(count)) => *count,
+            _ => {
+                return Err(ServiceError::Backend(
+                    "a MediaSegments count row lost its column".to_owned(),
+                ));
+            }
+        };
         Ok(count > 0)
     }
     async fn get_supported_providers(
