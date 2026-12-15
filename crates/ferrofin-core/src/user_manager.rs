@@ -4179,6 +4179,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // the lockout scenario end to end
     async fn lockout_disables_after_threshold() {
         #[derive(Default)]
         struct RecordingActivity {

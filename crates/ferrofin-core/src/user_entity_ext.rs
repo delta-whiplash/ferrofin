@@ -302,6 +302,7 @@ pub async fn is_parental_schedule_allowed(
 /// A REAL column read from a neutral row: `Real` on both backends, with an
 /// integer spellings (a whole hour stored as `10` rather than `10.0`) still
 /// reading as that hour.
+#[allow(clippy::cast_precision_loss)] // a whole hour is exact in f64
 fn real_column(row: &ferrofin_db::executor::DbRow, name: &str) -> f64 {
     match row.get(name) {
         Some(Value::Real(v)) => *v,
@@ -641,6 +642,7 @@ mod tests {
     }
 
     /// What one backend observed, to compare SQLite against PostgreSQL.
+    #[allow(clippy::struct_excessive_bools)] // one field per observed permission
     #[derive(Debug, PartialEq, Eq)]
     struct PolicyObservations {
         admin_seeded: bool,
