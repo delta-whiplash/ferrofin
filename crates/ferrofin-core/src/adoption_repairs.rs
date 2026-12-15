@@ -168,24 +168,34 @@ pub async fn sync_child_parent_names(db: &Database) -> Result<u64, ServiceError>
         return Ok(0);
     }
     let now = ferrofin_db::store::datetime_to_db(chrono::Utc::now());
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db
+        .begin()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let dialect = tx.dialect();
     let mut changed = 0;
     for (name, parent) in [("SeriesName", "SeriesId"), ("SeasonName", "SeasonId")] {
-        let sql = format!(
+        // PostgreSQL has no `IS NOT` between values.
+        let comparison = match dialect {
+            ferrofin_db::backend::DbDialect::Sqlite => "IS NOT",
+            ferrofin_db::backend::DbDialect::Postgres => "IS DISTINCT FROM",
+        };
+        let mut sql = Sql::new(format!(
             r#"UPDATE "BaseItems" SET "{name}" = parent."Name", "DateLastSaved" = ?1
                FROM "BaseItems" AS parent
                WHERE parent."Id" = "BaseItems"."{parent}"
                  AND nullif(parent."Name", '') IS NOT NULL
-                 AND "BaseItems"."{name}" IS NOT parent."Name""#
-        );
-        changed += sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(&now)
-            .execute(&mut *tx)
+                 AND "BaseItems"."{name}" {comparison} parent."Name""#
+        ));
+        sql.bind(DbValue::Text(now.clone()));
+        changed += tx
+            .execute(&sql)
             .await
-            .map_err(db_err)?
-            .rows_affected();
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
     }
-    tx.commit().await.map_err(db_err)?;
+    tx.commit()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     done(db, KEY).await?;
     Ok(changed)
 }
@@ -244,25 +254,40 @@ pub async fn import_membership_once(
         stored_type_name(BaseItemKind::Movie).unwrap_or_default(),
         stored_type_name(BaseItemKind::Episode).unwrap_or_default(),
     ];
-    let rows: Vec<ImportRow> = sqlx::query_as(
-        r#"SELECT "Id", "Type", "Path", "IsFolder", "Data" FROM "BaseItems"
-           WHERE "Data" IS NOT NULL AND "Type" IN (?1, ?2, ?3, ?4, ?5)"#,
-    )
-    .bind(playlist)
-    .bind(boxset)
-    .bind(video_types[0])
-    .bind(video_types[1])
-    .bind(video_types[2])
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)?;
+    let rows: Vec<ImportRow> = {
+        let mut connection = db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(
+            r#"SELECT "Id", "Type", "Path", "IsFolder", "Data" FROM "BaseItems"
+               WHERE "Data" IS NOT NULL AND "Type" IN (?1, ?2, ?3, ?4, ?5)"#,
+        );
+        for value in [playlist, boxset, video_types[0], video_types[1], video_types[2]] {
+            sql.bind(DbValue::Text(value.to_owned()));
+        }
+        connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .map(|row| {
+                (
+                    row.text("Id").unwrap_or_default().to_owned(),
+                    row.text("Type").unwrap_or_default().to_owned(),
+                    row.text("Path").map(str::to_owned),
+                    row.integer("IsFolder").is_some_and(|v| v != 0),
+                    row.text("Data").map(str::to_owned),
+                )
+            })
+            .collect()
+    };
 
-    // Reads before it writes: lock first (see `Database::writer`).
+    // Reads before it writes: lock first (see `Database::begin_write`).
     let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
+        .begin_write()
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     let mut written = 0usize;
     let mut dropped = 0usize;
     for (id, type_, path, is_folder, data) in rows {
@@ -300,16 +325,22 @@ pub async fn import_membership_once(
     // Upstream's `RestorePlaylistChildrenFromMetadata` runs later in the same
     // migration pass: [`run_all`] runs it at that point on this boot, keyed by
     // this marker, which commits with the flag.
-    sqlx::query(r#"INSERT OR REPLACE INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, '1')"#)
-        .bind(RESTORE_PLAYLISTS_KEY)
-        .execute(&mut *tx)
+    let mut meta = Sql::new(
+        r#"INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, '1')
+           ON CONFLICT("Key") DO UPDATE SET "Value" = '1'"#,
+    );
+    meta.bind(DbValue::Text(RESTORE_PLAYLISTS_KEY.to_owned()));
+    tx.execute(&meta)
         .await
-        .map_err(db_err)?;
-    sqlx::query(r#"UPDATE "FerrofinAdoption" SET "MembershipImportDone" = 1"#)
-        .execute(&mut *tx)
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    tx.execute(&Sql::new(
+        r#"UPDATE "FerrofinAdoption" SET "MembershipImportDone" = 1"#,
+    ))
+    .await
+    .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    tx.commit()
         .await
-        .map_err(db_err)?;
-    tx.commit().await.map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     if dropped > 0 {
         tracing::warn!(dropped, "dropped unresolvable LinkedChildren entries");
     }
@@ -520,20 +551,27 @@ async fn restore_playlist_children_once(
     }
     let listed = listed_playlist_entries(db, paths, &mut done).await?;
     let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
+        .begin_write()
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let order = match tx.dialect() {
+        ferrofin_db::backend::DbDialect::Sqlite => "rowid",
+        ferrofin_db::backend::DbDialect::Postgres => r#""Id""#,
+    };
     for (id, file, entries) in listed {
         // `None`: the other version deleted the playlist since it was read.
-        let children: Option<i64> = sqlx::query_scalar(
-            r#"SELECT (SELECT COUNT(*) FROM "LinkedChildren" WHERE "ParentId" = p."Id")
-               FROM "BaseItems" p WHERE p."Id" = ?1"#,
-        )
-        .bind(&id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        let children: Option<i64> = {
+            let mut sql = Sql::new(
+                r#"SELECT (SELECT COUNT(*) AS "N" FROM "LinkedChildren" WHERE "ParentId" = p."Id") AS "N"
+                   FROM "BaseItems" p WHERE p."Id" = ?1"#,
+            );
+            sql.bind(DbValue::Text(id.clone()));
+            tx.fetch_all(&sql)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?
+                .first()
+                .and_then(|row| row.integer("N"))
+        };
         let Some(children) = children else {
             continue;
         };
@@ -553,29 +591,36 @@ async fn restore_playlist_children_once(
         let mut order = 0_i64;
         for entry in &entries {
             // Upstream's map takes the first row of each `Path`, as stored.
-            let child: Option<String> = sqlx::query_scalar(
-                r#"SELECT "Id" FROM "BaseItems" WHERE "Path" = ?1 ORDER BY rowid LIMIT 1"#,
-            )
-            .bind(entry)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            let child: Option<String> = {
+                let mut sql = Sql::new(format!(
+                    r#"SELECT "Id" FROM "BaseItems" WHERE "Path" = ?1 ORDER BY {order} LIMIT 1"#
+                ));
+                sql.bind(DbValue::Text(entry.clone()));
+                tx.fetch_all(&sql)
+                    .await
+                    .map_err(|e| ServiceError::Backend(e.to_string()))?
+                    .first()
+                    .and_then(|row| row.text("Id").map(str::to_owned))
+            };
             let Some(child) = child else {
                 tracing::debug!(item_id = %id.to_ascii_lowercase(), path = %entry, "no item has this playlist.xml path");
                 done.unresolved += 1;
                 continue;
             };
-            sqlx::query(
+            let mut insert = Sql::new(
                 r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
                    VALUES (?1, ?2, ?3, ?4)"#,
-            )
-            .bind(&id)
-            .bind(order)
-            .bind(child)
-            .bind(i32::from(ferrofin_db::enums::LinkedChildType::Manual))
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            );
+            insert
+                .bind(DbValue::Text(id.clone()))
+                .bind(DbValue::Integer(order))
+                .bind(DbValue::Text(child))
+                .bind(DbValue::Integer(i64::from(
+                    ferrofin_db::enums::LinkedChildType::Manual,
+                )));
+            tx.execute(&insert)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
             order += 1;
         }
         if order > 0 {
@@ -584,12 +629,14 @@ async fn restore_playlist_children_once(
             done.entries += usize::try_from(order).unwrap_or_default();
         }
     }
-    sqlx::query(r#"DELETE FROM "FerrofinMeta" WHERE "Key" = ?1"#)
-        .bind(RESTORE_PLAYLISTS_KEY)
-        .execute(&mut *tx)
+    let mut delete = Sql::new(r#"DELETE FROM "FerrofinMeta" WHERE "Key" = ?1"#);
+    delete.bind(DbValue::Text(RESTORE_PLAYLISTS_KEY.to_owned()));
+    tx.execute(&delete)
         .await
-        .map_err(db_err)?;
-    tx.commit().await.map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(done)
 }
 
@@ -600,7 +647,7 @@ async fn restore_playlist_children_once(
 /// left alone (local beats linked), a linked version pointing at an item the
 /// parent owns is skipped.
 async fn import_video_alternate_versions(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut dyn DbExec,
     parent_db: &str,
     map: &Map<String, Value>,
     virtual_paths: &VirtualPathExpander,
@@ -639,27 +686,29 @@ async fn import_video_alternate_versions(
     let mut written = 0usize;
     for (child_db, child_type) in candidates {
         if child_type == LINKED_ALTERNATE_VERSION {
-            let owned: Option<i64> = sqlx::query_scalar(
-                r#"SELECT 1 FROM "BaseItems" WHERE "Id" = ?1 AND "OwnerId" = ?2"#,
-            )
-            .bind(&child_db)
-            .bind(parent_db)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_err)?;
-            if owned.is_some() {
+            let mut sql = Sql::new(
+                r#"SELECT 1 AS "One" FROM "BaseItems" WHERE "Id" = ?1 AND "OwnerId" = ?2"#,
+            );
+            sql.bind(DbValue::Text(child_db.clone()))
+                .bind(DbValue::Text(parent_db.to_owned()));
+            let owned = tx
+                .fetch_all(&sql)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            if !owned.is_empty() {
                 continue;
             }
         }
-        let exists: Option<i64> = sqlx::query_scalar(
-            r#"SELECT 1 FROM "LinkedChildren" WHERE "ParentId" = ?1 AND "ChildId" = ?2"#,
-        )
-        .bind(parent_db)
-        .bind(&child_db)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        if exists.is_some() {
+        let mut sql = Sql::new(
+            r#"SELECT 1 AS "One" FROM "LinkedChildren" WHERE "ParentId" = ?1 AND "ChildId" = ?2"#,
+        );
+        sql.bind(DbValue::Text(parent_db.to_owned()))
+            .bind(DbValue::Text(child_db.clone()));
+        let exists = tx
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        if !exists.is_empty() {
             continue;
         }
         append_link(tx, parent_db, &child_db, child_type).await?;
