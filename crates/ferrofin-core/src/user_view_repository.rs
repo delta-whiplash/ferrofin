@@ -689,10 +689,15 @@ pub fn rewrite_view_preference(value: &str, stale: &[Uuid], canonical: Uuid) -> 
 /// warm-view test: Jellyfin refreshes the view once it creates it.
 #[cfg(test)]
 pub(crate) async fn seed_adopted_folder_view(db: &Database, id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query(r#"UPDATE "BaseItems" SET "Path" = '%MetadataPath%\views\folders', "IsFolder" = 1, "DateLastRefreshed" = '2024-01-01 00:00:00', "DateLastSaved" = '2024-01-01 00:00:00' WHERE "Id" = ?1"#)
-        .bind(guid_to_db(id))
-        .execute(db.writer())
-        .await?;
+    let mut connection = db.acquire_writer().await.map_err(sqlx::Error::from)?;
+    let mut update = Sql::new(
+        r#"UPDATE "BaseItems" SET "Path" = '%MetadataPath%\views\folders', "IsFolder" = 1, "DateLastRefreshed" = '2024-01-01 00:00:00', "DateLastSaved" = '2024-01-01 00:00:00' WHERE "Id" = ?1"#,
+    );
+    update.bind(DbValue::Text(guid_to_db(id)));
+    connection
+        .execute(&update)
+        .await
+        .map_err(sqlx::Error::from)?;
     Ok(())
 }
 
@@ -703,11 +708,14 @@ pub(crate) async fn seed_view_sort_name(
     id: Uuid,
     name: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(r#"UPDATE "BaseItems" SET "SortName" = ?2 WHERE "Id" = ?1"#)
-        .bind(guid_to_db(id))
-        .bind(name)
-        .execute(db.writer())
-        .await?;
+    let mut connection = db.acquire_writer().await.map_err(sqlx::Error::from)?;
+    let mut update = Sql::new(r#"UPDATE "BaseItems" SET "SortName" = ?2 WHERE "Id" = ?1"#);
+    update.bind(DbValue::Text(guid_to_db(id)));
+    update.bind(DbValue::Text(name.to_owned()));
+    connection
+        .execute(&update)
+        .await
+        .map_err(sqlx::Error::from)?;
     Ok(())
 }
 
