@@ -3800,29 +3800,44 @@ pub async fn remove_orphaned_playlists(
     }
     // Owners before users: a user the previous version adds meanwhile is
     // read with the users, so their new playlist never looks orphaned.
-    let owners: BTreeSet<Uuid> = sqlx::query_scalar::<_, String>(
-        r#"SELECT DISTINCT p."OwnerUserId" FROM "FerrofinPlaylists" p
-           JOIN "BaseItems" bi ON bi."Id" = p."PlaylistId"
-           WHERE p."OwnerUserId" IS NOT NULL"#,
-    )
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)?
-    .iter()
-    .filter_map(|id| Uuid::parse_str(id).ok())
-    .filter(|owner| !owner.is_nil())
-    .collect();
+    let owners: BTreeSet<Uuid> = {
+        let mut connection = db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        connection
+            .fetch_all(&Sql::new(
+                r#"SELECT DISTINCT p."OwnerUserId" FROM "FerrofinPlaylists" p
+                   JOIN "BaseItems" bi ON bi."Id" = p."PlaylistId"
+                   WHERE p."OwnerUserId" IS NOT NULL"#,
+            ))
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .filter_map(|row| {
+                row.text("OwnerUserId")
+                    .and_then(|id| Uuid::parse_str(id).ok())
+            })
+            .filter(|owner| !owner.is_nil())
+            .collect()
+    };
     if owners.is_empty() {
         done(db, KEY).await?;
         return Ok(0);
     }
-    let users: HashSet<Uuid> = sqlx::query_scalar::<_, String>(r#"SELECT "Id" FROM "Users""#)
-        .fetch_all(db.pool())
-        .await
-        .map_err(db_err)?
-        .iter()
-        .filter_map(|id| Uuid::parse_str(id).ok())
-        .collect();
+    let users: HashSet<Uuid> = {
+        let mut connection = db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        connection
+            .fetch_all(&Sql::new(r#"SELECT "Id" FROM "Users""#))
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .filter_map(|row| row.text("Id").and_then(|id| Uuid::parse_str(id).ok()))
+            .collect()
+    };
     if users.is_empty() {
         // Every owner would look missing: never delete on that.
         tracing::warn!(
@@ -4017,13 +4032,16 @@ pub async fn run_cleanup_orphaned_external_data(
 
 /// Every stored item's id (`context.BaseItems.Select(b => b.Id)`).
 async fn stored_item_ids(db: &Database) -> Result<HashSet<Uuid>, ServiceError> {
-    let ids: Vec<String> = sqlx::query_scalar(r#"SELECT "Id" FROM "BaseItems""#)
-        .fetch_all(db.pool())
+    let mut connection = db
+        .acquire()
         .await
-        .map_err(db_err)?;
-    Ok(ids
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    Ok(connection
+        .fetch_all(&Sql::new(r#"SELECT "Id" FROM "BaseItems""#))
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
         .iter()
-        .filter_map(|id| Uuid::parse_str(id).ok())
+        .filter_map(|row| row.text("Id").and_then(|id| Uuid::parse_str(id).ok()))
         .collect())
 }
 
@@ -4257,40 +4275,48 @@ async fn items_from_deleted_libraries(
     db: &Database,
     folders: &[VirtualFolderInfo],
 ) -> Result<Vec<(Uuid, Option<String>)>, ServiceError> {
-    use futures_util::TryStreamExt;
-    let mut tx = db.pool().begin().await.map_err(db_err)?;
+    let mut tx = db
+        .begin()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     let mut stored: BTreeSet<Uuid> = folders
         .iter()
         .filter_map(|folder| Uuid::parse_str(folder.item_id.as_deref()?).ok())
         .collect();
+    for row in tx
+        .fetch_all(&Sql::new(r#"SELECT "Id" FROM "BaseItems""#))
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
     {
-        let mut ids =
-            sqlx::query_scalar::<_, String>(r#"SELECT "Id" FROM "BaseItems""#).fetch(&mut *tx);
-        while let Some(id) = ids.try_next().await.map_err(db_err)? {
-            stored.extend(Uuid::parse_str(&id).ok());
-        }
+        stored.extend(row.text("Id").and_then(|id| Uuid::parse_str(id).ok()));
     }
     let mut orphaned = Vec::new();
-    {
-        let mut rows = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+    for row in tx
+        .fetch_all(&Sql::new(
             r#"SELECT "Id", "TopParentId", "Path" FROM "BaseItems""#,
-        )
-        .fetch(&mut *tx);
-        while let Some((id, top, path)) = rows.try_next().await.map_err(db_err)? {
-            let Some(top) = top.as_deref().and_then(|top| Uuid::parse_str(top).ok()) else {
-                continue;
-            };
-            let Ok(id) = Uuid::parse_str(&id) else {
-                continue;
-            };
-            if stored.contains(&top) {
-                continue;
-            }
-            tracing::debug!(item_id = %id, path = ?path, top_parent_id = %top, "removing item: its library is gone");
-            orphaned.push((id, path));
+        ))
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+    {
+        let Some(top) = row
+            .text("TopParentId")
+            .and_then(|top| Uuid::parse_str(top).ok())
+        else {
+            continue;
+        };
+        let Some(id) = row.text("Id").and_then(|id| Uuid::parse_str(id).ok()) else {
+            continue;
+        };
+        let path = row.text("Path").map(str::to_owned);
+        if stored.contains(&top) {
+            continue;
         }
+        tracing::debug!(item_id = %id, path = ?path, top_parent_id = %top, "removing item: its library is gone");
+        orphaned.push((id, path));
     }
-    tx.commit().await.map_err(db_err)?;
+    tx.commit()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(orphaned)
 }
 
@@ -4310,16 +4336,24 @@ async fn stale_file_items(
     internal_metadata: &str,
     user_views: &str,
 ) -> Result<Vec<(Uuid, Option<String>)>, ServiceError> {
-    use futures_util::TryStreamExt;
     let mut rows: Vec<(Uuid, String)> = Vec::new();
     {
-        let mut stored = sqlx::query_as::<_, (String, String)>(
-            r#"SELECT "Id", "Path" FROM "BaseItems"
-               WHERE "Path" IS NOT NULL AND "Path" <> '' AND NOT "IsFolder" AND NOT "IsVirtualItem""#,
-        )
-        .fetch(db.pool());
-        while let Some((id, path)) = stored.try_next().await.map_err(db_err)? {
-            if let Ok(id) = Uuid::parse_str(&id) {
+        let mut connection = db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let stored = connection
+            .fetch_all(&Sql::new(
+                r#"SELECT "Id", "Path" FROM "BaseItems"
+                   WHERE "Path" IS NOT NULL AND "Path" <> '' AND NOT "IsFolder" AND NOT "IsVirtualItem""#,
+            ))
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        for row in &stored {
+            if let (Some(id), Some(path)) = (
+                row.text("Id").and_then(|id| Uuid::parse_str(id).ok()),
+                row.text("Path").map(str::to_owned),
+            ) {
                 rows.push((id, path));
             }
         }
@@ -4604,23 +4638,58 @@ fn same_folder(a: &str, b: &str) -> bool {
 /// ([`data_paths`]) and is left out.
 async fn listing_videos(db: &Database, key: &str) -> Result<Vec<GroupRow>, ServiceError> {
     let types = grouped_type_names();
-    let rows: Vec<GroupRow> = sqlx::query_as(
-        r#"SELECT "Id", "Type", "Path", "Data" FROM "BaseItems"
-           WHERE "Type" IN (?1, ?2, ?3, ?4) AND "ExtraType" IS NULL AND "Path" IS NOT NULL
-             AND "Data" IS NOT NULL AND instr("Data", ?5) > 0
-             AND json_array_length(CASE WHEN json_valid("Data") THEN "Data" END, ?6) > 0
-           ORDER BY "Id""#,
-    )
-    .bind(types[0])
-    .bind(types[1])
-    .bind(types[2])
-    .bind(types[3])
-    .bind(format!("\"{key}\""))
-    .bind(format!("$.{key}"))
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)?;
-    Ok(rows)
+    let mut connection = db
+        .acquire()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let dialect = connection.dialect();
+    let text = match dialect {
+        ferrofin_db::backend::DbDialect::Sqlite => {
+            r#"SELECT "Id", "Type", "Path", "Data" FROM "BaseItems"
+               WHERE "Type" IN (?1, ?2, ?3, ?4) AND "ExtraType" IS NULL AND "Path" IS NOT NULL
+                 AND "Data" IS NOT NULL AND instr("Data", ?5) > 0
+                 AND json_array_length(CASE WHEN json_valid("Data") THEN "Data" END, ?6) > 0
+               ORDER BY "Id""#
+        }
+        ferrofin_db::backend::DbDialect::Postgres => {
+            r#"SELECT "Id", "Type", "Path", "Data" FROM "BaseItems"
+               WHERE "Type" IN (?1, ?2, ?3, ?4) AND "ExtraType" IS NULL AND "Path" IS NOT NULL
+                 AND "Data" IS NOT NULL AND position(?5 in "Data") > 0
+                 AND CASE WHEN "Data" ~ '^\s*[\{\[]'
+                          THEN coalesce(jsonb_array_length(
+                                 CASE WHEN jsonb_typeof("Data"::jsonb -> ?6) = 'array'
+                                      THEN "Data"::jsonb -> ?6 ELSE '[]'::jsonb END), 0) > 0
+                          ELSE false END
+               ORDER BY "Id""#
+        }
+    };
+    let mut sql = Sql::new(text);
+    for value in [types[0], types[1], types[2], types[3]] {
+        sql.bind(DbValue::Text(value.to_owned()));
+    }
+    sql.bind(DbValue::Text(format!("\"{key}\"")));
+    match dialect {
+        ferrofin_db::backend::DbDialect::Sqlite => {
+            sql.bind(DbValue::Text(format!("$.{key}")));
+        }
+        // PostgreSQL spells ?6 twice; the renderer makes both $6, so the
+        // key is bound once.
+        ferrofin_db::backend::DbDialect::Postgres => {
+            sql.bind(DbValue::Text(key.to_owned()));
+        }
+    }
+    Ok(connection
+        .fetch_all(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .iter()
+        .map(|row| GroupRow {
+            id: row.text("Id").unwrap_or_default().to_owned(),
+            type_: row.text("Type").unwrap_or_default().to_owned(),
+            path: row.text("Path").map(str::to_owned),
+            data: row.text("Data").map(str::to_owned),
+        })
+        .collect())
 }
 
 /// The paths of `row`'s `Data` list `key`.
@@ -4647,21 +4716,33 @@ async fn rows_at(db: &Database, path: &str, owner: &str) -> Result<Vec<GroupRow>
         stored_type_name(BaseItemKind::Video).unwrap_or_default(),
         stored_type_name(BaseItemKind::Episode).unwrap_or_default(),
     ];
-    sqlx::query_as(
+    let mut connection = db
+        .acquire()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut sql = Sql::new(
         r#"SELECT "Id", "Type", "Path", "Data" FROM "BaseItems"
            WHERE "Path" = ?1 AND "Id" <> ?2 AND "ExtraType" IS NULL
              AND "Type" IN (?3, ?4, ?5, ?6)
            ORDER BY "Id""#,
-    )
-    .bind(path)
-    .bind(owner)
-    .bind(video_types[0])
-    .bind(video_types[1])
-    .bind(video_types[2])
-    .bind(video_types[3])
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)
+    );
+    sql.bind(DbValue::Text(path.to_owned()))
+        .bind(DbValue::Text(owner.to_owned()));
+    for value in video_types {
+        sql.bind(DbValue::Text(value.to_owned()));
+    }
+    Ok(connection
+        .fetch_all(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .iter()
+        .map(|row| GroupRow {
+            id: row.text("Id").unwrap_or_default().to_owned(),
+            type_: row.text("Type").unwrap_or_default().to_owned(),
+            path: row.text("Path").map(str::to_owned),
+            data: row.text("Data").map(str::to_owned),
+        })
+        .collect())
 }
 
 /// The pair of `owner` and the rows at `path`: the child is the row of
@@ -4706,23 +4787,39 @@ async fn version_pairs(db: &Database) -> Result<Vec<OwnedPair>, ServiceError> {
         }
     }
     let types = grouped_type_names();
-    let linked: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
-        r#"SELECT p."Id", p."Type", p."Path", c."Path"
-           FROM "LinkedChildren" lc
-           JOIN "BaseItems" p ON p."Id" = lc."ParentId"
-           JOIN "BaseItems" c ON c."Id" = lc."ChildId"
-           WHERE lc."ChildType" = ?1 AND p."Type" IN (?2, ?3, ?4, ?5) AND p."ExtraType" IS NULL
-             AND c."ExtraType" IS NULL AND c."Path" IS NOT NULL AND p."Path" IS NOT NULL
-           ORDER BY lc."ParentId", lc."SortOrder""#,
-    )
-    .bind(LOCAL_ALTERNATE_VERSION)
-    .bind(types[0])
-    .bind(types[1])
-    .bind(types[2])
-    .bind(types[3])
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)?;
+    let linked: Vec<(String, String, Option<String>, String)> = {
+        let mut connection = db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(
+            r#"SELECT p."Id" AS "Id", p."Type" AS "Type", p."Path" AS "Path", c."Path" AS "ChildPath"
+               FROM "LinkedChildren" lc
+               JOIN "BaseItems" p ON p."Id" = lc."ParentId"
+               JOIN "BaseItems" c ON c."Id" = lc."ChildId"
+               WHERE lc."ChildType" = ?1 AND p."Type" IN (?2, ?3, ?4, ?5) AND p."ExtraType" IS NULL
+                 AND c."ExtraType" IS NULL AND c."Path" IS NOT NULL AND p."Path" IS NOT NULL
+               ORDER BY lc."ParentId", lc."SortOrder""#,
+        );
+        sql.bind(DbValue::Integer(LOCAL_ALTERNATE_VERSION));
+        for value in [types[0], types[1], types[2], types[3]] {
+            sql.bind(DbValue::Text(value.to_owned()));
+        }
+        connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .map(|row| {
+                (
+                    row.text("Id").unwrap_or_default().to_owned(),
+                    row.text("Type").unwrap_or_default().to_owned(),
+                    row.text("Path").map(str::to_owned),
+                    row.text("ChildPath").unwrap_or_default().to_owned(),
+                )
+            })
+            .collect()
+    };
     for (id, type_, path, child_path) in linked {
         primaries.entry(id.clone()).or_insert_with(|| GroupRow {
             id: id.clone(),
@@ -5388,6 +5485,14 @@ async fn repoint_references(
         r#"UPDATE "UserData" SET "ItemId" = ?2 WHERE "ItemId" = ?1"#,
     ];
     for text in statements {
+        // PostgreSQL has no `IS` between values; `IS NOT DISTINCT FROM` is
+        // its null-aware equality.
+        let text = match conn.dialect() {
+            ferrofin_db::backend::DbDialect::Sqlite => text.to_owned(),
+            ferrofin_db::backend::DbDialect::Postgres => {
+                text.replace(" IS \"", " IS NOT DISTINCT FROM \"")
+            }
+        };
         let mut sql = Sql::new(text);
         sql.bind(DbValue::Text(dup.to_owned()));
         sql.bind(DbValue::Text(keeper.to_owned()));
@@ -5404,14 +5509,31 @@ type PeopleGroups = std::collections::BTreeMap<(String, Option<String>), Vec<(St
 /// `MergePeoplesRowsAsync`: the `Peoples` lookup table, grouped by
 /// `(lower(Name), PersonType)`.
 async fn merge_peoples_rows(db: &Database) -> Result<usize, ServiceError> {
-    let rows: Vec<(String, String, Option<String>, i64)> = sqlx::query_as(
-        r#"SELECT p."Id", p."Name", p."PersonType",
-                  (SELECT COUNT(*) FROM "PeopleBaseItemMap" m WHERE m."PeopleId" = p."Id")
-           FROM "Peoples" p ORDER BY p."Id""#,
-    )
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)?;
+    let rows: Vec<(String, String, Option<String>, i64)> = {
+        let mut connection = db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        // COUNT(*) gets a name: PostgreSQL does not name it stably.
+        connection
+            .fetch_all(&Sql::new(
+                r#"SELECT p."Id", p."Name", p."PersonType",
+                          (SELECT COUNT(*) AS "MapCount" FROM "PeopleBaseItemMap" m WHERE m."PeopleId" = p."Id") AS "MapCount"
+                   FROM "Peoples" p ORDER BY p."Id""#,
+            ))
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .map(|row| {
+                (
+                    row.text("Id").unwrap_or_default().to_owned(),
+                    row.text("Name").unwrap_or_default().to_owned(),
+                    row.text("PersonType").map(str::to_owned),
+                    row.integer("MapCount").unwrap_or_default(),
+                )
+            })
+            .collect()
+    };
     let mut groups: PeopleGroups = std::collections::BTreeMap::new();
     for (id, name, person_type, maps) in rows {
         groups
@@ -5419,39 +5541,51 @@ async fn merge_peoples_rows(db: &Database) -> Result<usize, ServiceError> {
             .or_default()
             .push((id, maps));
     }
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db
+        .begin()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     let mut deleted = 0usize;
     for mut members in groups.into_values().filter(|g| g.len() > 1) {
         // Most map rows keeps them; tie → lowest Id (the input is Id-ordered).
         members.sort_by_key(|(_, maps)| std::cmp::Reverse(*maps));
         let keeper = members[0].0.clone();
         for (dup, _) in members.iter().skip(1) {
-            sqlx::query(
+            let comparison = match tx.dialect() {
+                ferrofin_db::backend::DbDialect::Sqlite => "IS",
+                ferrofin_db::backend::DbDialect::Postgres => "IS NOT DISTINCT FROM",
+            };
+            let mut delete = Sql::new(format!(
                 r#"DELETE FROM "PeopleBaseItemMap" WHERE "PeopleId" = ?1
                    AND EXISTS (SELECT 1 FROM "PeopleBaseItemMap" k WHERE k."PeopleId" = ?2
                                AND k."ItemId" = "PeopleBaseItemMap"."ItemId"
-                               AND k."Role" IS "PeopleBaseItemMap"."Role")"#,
-            )
-            .bind(dup)
-            .bind(&keeper)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-            sqlx::query(r#"UPDATE "PeopleBaseItemMap" SET "PeopleId" = ?2 WHERE "PeopleId" = ?1"#)
-                .bind(dup)
-                .bind(&keeper)
-                .execute(&mut *tx)
+                               AND k."Role" {comparison} "PeopleBaseItemMap"."Role")"#
+            ));
+            delete
+                .bind(DbValue::Text(dup.clone()))
+                .bind(DbValue::Text(keeper.clone()));
+            tx.execute(&delete)
                 .await
-                .map_err(db_err)?;
-            sqlx::query(r#"DELETE FROM "Peoples" WHERE "Id" = ?1"#)
-                .bind(dup)
-                .execute(&mut *tx)
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            let mut update =
+                Sql::new(r#"UPDATE "PeopleBaseItemMap" SET "PeopleId" = ?2 WHERE "PeopleId" = ?1"#);
+            update
+                .bind(DbValue::Text(dup.clone()))
+                .bind(DbValue::Text(keeper.clone()));
+            tx.execute(&update)
                 .await
-                .map_err(db_err)?;
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            let mut delete_people = Sql::new(r#"DELETE FROM "Peoples" WHERE "Id" = ?1"#);
+            delete_people.bind(DbValue::Text(dup.clone()));
+            tx.execute(&delete_people)
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
             deleted += 1;
         }
     }
-    tx.commit().await.map_err(db_err)?;
+    tx.commit()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(deleted)
 }
 
@@ -5493,6 +5627,26 @@ const CONFLICTING_GROUPS: &str = r#"SELECT "ItemId", "UserId" FROM "UserData"
                     ELSE substr("LastPlayedDate" || '0000000', 1, 27) END)
            IS NOT
            MAX(CASE WHEN instr("LastPlayedDate", '.') = 0 THEN "LastPlayedDate" || '.0000000'
+                    ELSE substr("LastPlayedDate" || '0000000', 1, 27) END))
+   ORDER BY "ItemId", "UserId"
+   LIMIT ?4"#;
+
+/// [`CONFLICTING_GROUPS`] on PostgreSQL: `instr` becomes `position`,
+/// `substr` is `substring` spelled `substr` (both accept it), and the
+/// null-aware date comparison is `IS DISTINCT FROM`.
+const CONFLICTING_GROUPS_PG: &str = r#"SELECT "ItemId", "UserId" FROM "UserData"
+   WHERE "ItemId" <> ?1
+     AND ("ItemId" > ?2 OR ("ItemId" = ?2 AND "UserId" > ?3))
+   GROUP BY "ItemId", "UserId"
+   HAVING COUNT(*) > 1
+      AND (MIN("PlaybackPositionTicks") <> MAX("PlaybackPositionTicks")
+        OR MIN("PlayCount") <> MAX("PlayCount")
+        OR MIN("Played") <> MAX("Played")
+        OR MIN("IsFavorite") <> MAX("IsFavorite")
+        OR MIN(CASE WHEN position('.' in "LastPlayedDate") = 0 THEN "LastPlayedDate" || '.0000000'
+                    ELSE substr("LastPlayedDate" || '0000000', 1, 27) END)
+           IS DISTINCT FROM
+           MAX(CASE WHEN position('.' in "LastPlayedDate") = 0 THEN "LastPlayedDate" || '.0000000'
                     ELSE substr("LastPlayedDate" || '0000000', 1, 27) END))
    ORDER BY "ItemId", "UserId"
    LIMIT ?4"#;
@@ -5599,14 +5753,31 @@ async fn conflicting_groups(
     after: (&str, &str),
     limit: i64,
 ) -> Result<Vec<(String, String)>, ServiceError> {
-    sqlx::query_as(CONFLICTING_GROUPS)
-        .bind(PLACEHOLDER_ID)
-        .bind(after.0)
-        .bind(after.1)
-        .bind(limit)
-        .fetch_all(db.pool())
+    let mut connection = db
+        .acquire()
         .await
-        .map_err(db_err)
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let text = match connection.dialect() {
+        ferrofin_db::backend::DbDialect::Sqlite => CONFLICTING_GROUPS.to_owned(),
+        ferrofin_db::backend::DbDialect::Postgres => CONFLICTING_GROUPS_PG.to_owned(),
+    };
+    let mut sql = Sql::new(text);
+    sql.bind(DbValue::Text(PLACEHOLDER_ID.to_owned()))
+        .bind(DbValue::Text(after.0.to_owned()))
+        .bind(DbValue::Text(after.1.to_owned()))
+        .bind(DbValue::Integer(limit));
+    Ok(connection
+        .fetch_all(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .iter()
+        .map(|row| {
+            (
+                row.text("ItemId").unwrap_or_default().to_owned(),
+                row.text("UserId").unwrap_or_default().to_owned(),
+            )
+        })
+        .collect())
 }
 
 /// Harmonizes one partition of groups in one write transaction. Returns the
