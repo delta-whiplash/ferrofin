@@ -13245,4 +13245,398 @@ mod postgres_repairs_tests {
         })
         .await;
     }
+    fn derivation_on() -> IdDerivation {
+        IdDerivation::from_meta(None, Some("/pd".to_string()))
+    }
+
+    #[tokio::test]
+    async fn restore_playlist_children_on_both_backends() {
+        both(|db| async move {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let folder = dir.path().join("playlists/P");
+            std::fs::create_dir_all(&folder).expect("folder");
+            std::fs::write(
+                folder.join("playlist.xml"),
+                "<Playlist><PlaylistItem><Path>/m/a.mkv</Path></PlaylistItem></Playlist>",
+            )
+            .expect("xml");
+            db.meta_set(RESTORE_PLAYLISTS_KEY, "1")
+                .await
+                .expect("marker");
+            let (playlist, movie) = (Uuid::from_u128(0x2001), Uuid::from_u128(0x2002));
+            seed_item_on(
+                &db,
+                playlist,
+                BaseItemKind::Playlist,
+                Seed {
+                    path: Some(folder.to_string_lossy().into_owned()),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            seed_item_on(
+                &db,
+                movie,
+                BaseItemKind::Movie,
+                Seed {
+                    path: Some("/m/a.mkv".into()),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            let done = restore_playlist_children_once(&db, &VirtualPathExpander::identity())
+                .await
+                .expect("restore");
+            let links = count_of(
+                &db,
+                r#"SELECT COUNT(*) FROM "LinkedChildren" WHERE "ParentId" = ?1"#,
+                playlist,
+            )
+            .await;
+            (
+                String::new(),
+                i64::try_from(done.entries).unwrap_or_default() + links,
+            )
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn merge_duplicate_music_artists_on_both_backends() {
+        both(|db| async move {
+            let (keeper, dup) = (Uuid::from_u128(0x2101), Uuid::from_u128(0x2102));
+            for (id, name, created) in [
+                (keeper, "Prince", "2026-01-01 00:00:00"),
+                (dup, "PRINCE", "2026-01-02 00:00:00"),
+            ] {
+                seed_item_on(
+                    &db,
+                    id,
+                    BaseItemKind::MusicArtist,
+                    Seed {
+                        name: Some(name.into()),
+                        date_created: Some(created.into()),
+                        ..Seed::default()
+                    },
+                )
+                .await;
+            }
+            let merged = merge_duplicate_music_artists(&db).await.expect("merge");
+            let left = count_of(
+                &db,
+                r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#,
+                dup,
+            )
+            .await;
+            (
+                String::new(),
+                i64::try_from(merged).unwrap_or_default() + left,
+            )
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn retype_merged_links_on_both_backends() {
+        both(|db| async move {
+            let (parent, child, kept_child, kept_parent) = (
+                Uuid::from_u128(0x2201),
+                Uuid::from_u128(0x2202),
+                Uuid::from_u128(0x2203),
+                Uuid::from_u128(0x2204),
+            );
+            for id in [parent, child, kept_child, kept_parent] {
+                seed_item_on(&db, id, BaseItemKind::Movie, Seed::default()).await;
+            }
+            seed_link_on(&db, parent, child, 0, LOCAL_ALTERNATE_VERSION).await;
+            seed_link_on(&db, kept_parent, kept_child, 0, LOCAL_ALTERNATE_VERSION).await;
+            {
+                let mut conn = db.acquire().await.expect("acquire");
+                let mut sql = Sql::new(r#"UPDATE "BaseItems" SET "OwnerId" = ?2 WHERE "Id" = ?1"#);
+                sql.bind(DbValue::Text(guid_to_db(kept_child)))
+                    .bind(DbValue::Text(guid_to_db(kept_parent)));
+                conn.execute(&sql).await.expect("own");
+            }
+            let retyped = retype_merged_version_links(&db).await.expect("retype");
+            let mut conn = db.acquire().await.expect("acquire");
+            let mut query =
+                Sql::new(r#"SELECT "ChildType" AS "N" FROM "LinkedChildren" WHERE "ChildId" = ?1"#);
+            query.bind(DbValue::Text(guid_to_db(child)));
+            let kind = conn
+                .fetch_all(&query)
+                .await
+                .expect("read")
+                .first()
+                .and_then(|row| row.integer("N"))
+                .unwrap_or_default();
+            (
+                String::new(),
+                i64::try_from(retyped).unwrap_or_default() * 10 + kind,
+            )
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_orphaned_external_data_on_both_backends() {
+        both(|db| async move {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let roots = ExtractedDataRoots {
+                data: dir.path().join("data"),
+                trickplay: dir.path().join("trickplay"),
+                internal_metadata: dir.path().join("metadata"),
+            };
+            let (kept, orphan) = (Uuid::from_u128(0x2301), Uuid::from_u128(0x2302));
+            seed_item_on(&db, kept, BaseItemKind::Movie, Seed::default()).await;
+            for (root, id) in [(&roots.trickplay, kept), (&roots.trickplay, orphan)] {
+                let folder = root
+                    .join(&id.simple().to_string()[..2])
+                    .join(id.simple().to_string());
+                std::fs::create_dir_all(&folder).expect("folder");
+                std::fs::write(folder.join("tile.jpg"), b"x").expect("tile");
+            }
+            let removed = cleanup_orphaned_external_data(&db, &roots)
+                .await
+                .expect("cleanup");
+            let kept_left = roots
+                .trickplay
+                .join(&kept.simple().to_string()[..2])
+                .join(kept.simple().to_string())
+                .exists();
+            (
+                if kept_left {
+                    "kept".into()
+                } else {
+                    "gone".into()
+                },
+                i64::try_from(removed).unwrap_or_default(),
+            )
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rekey_by_name_rows_on_both_backends() {
+        both(|db| async move {
+            let derivation = derivation_on();
+            let identity = crate::item_type_lookup::ByNameIdentity::new(
+                &derivation,
+                "/pd/metadata/Genre",
+                "/pd/metadata/MusicGenre",
+                "/pd/metadata/Studio",
+                "/pd/metadata/Artists",
+            )
+            .expect("identity");
+            let old = Uuid::from_u128(0x2401);
+            seed_item_on(
+                &db,
+                old,
+                BaseItemKind::Genre,
+                Seed {
+                    name: Some("Rock".into()),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            {
+                let mut conn = db.acquire().await.expect("acquire");
+                let mut sql = Sql::new(
+                    r#"INSERT INTO "ItemValues" ("ItemValueId", "CleanValue", "Type", "Value")
+                       VALUES (?, 'rock', 2, ?)"#,
+                );
+                sql.bind(DbValue::Text(guid_to_db(old)))
+                    .bind(DbValue::Text("Rock".to_owned()));
+                conn.execute(&sql).await.expect("seed value");
+            }
+            let moved =
+                rekey_by_name_rows(&db, &identity, &VirtualPathExpander::identity(), None, None)
+                    .await
+                    .expect("rekey");
+            let to = identity.id(BaseItemKind::Genre, "Rock").expect("derived");
+            let left = count_of(
+                &db,
+                r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#,
+                old,
+            )
+            .await;
+            let arrived = count_of(
+                &db,
+                r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#,
+                to,
+            )
+            .await;
+            (
+                format!("{left}:{arrived}"),
+                i64::try_from(moved).unwrap_or_default(),
+            )
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rekey_virtual_seasons_on_both_backends() {
+        both(|db| async move {
+            let derivation = derivation_on();
+            let (series, legacy) = (Uuid::from_u128(0x2501), Uuid::from_u128(0x2502));
+            let legacy_id =
+                legacy_virtual_season_id(&derivation, "/m/Show", Some(0)).expect("legacy");
+            seed_item_on(
+                &db,
+                series,
+                BaseItemKind::Series,
+                Seed {
+                    path: Some("/m/Show".into()),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            seed_item_on(
+                &db,
+                legacy_id,
+                BaseItemKind::Season,
+                Seed {
+                    parent: Some(series),
+                    index_number: Some(0),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            let _ = legacy;
+            let moved = rekey_virtual_seasons(
+                &db,
+                &derivation,
+                &VirtualPathExpander::identity(),
+                None,
+                None,
+            )
+            .await
+            .expect("rekey");
+            let name = crate::library_scan::SeasonNames::default().virtual_season(Some(0));
+            let to = virtual_season_id(&derivation, series, Some(0), &name).expect("derived");
+            let arrived = count_of(
+                &db,
+                r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#,
+                to,
+            )
+            .await;
+            (
+                String::new(),
+                i64::try_from(moved).unwrap_or_default() + arrived,
+            )
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rekey_pathless_playlists_on_both_backends() {
+        both(|db| async move {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let playlists = dir.path().join("playlists");
+            std::fs::create_dir_all(&playlists).expect("folder");
+            let derivation = derivation_on();
+            let playlist = Uuid::from_u128(0x2601);
+            seed_item_on(
+                &db,
+                playlist,
+                BaseItemKind::Playlist,
+                Seed {
+                    name: Some("Mine".into()),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            let moved = rekey_pathless_playlists(
+                &db,
+                &derivation,
+                &playlists.to_string_lossy(),
+                &VirtualPathExpander::identity(),
+                None,
+                None,
+            )
+            .await
+            .expect("rekey");
+            let _ = playlist;
+            // The row moved to its folder-derived id; read any playlist path.
+            let any_path = {
+                let mut conn = db.acquire().await.expect("acquire");
+                let mut query =
+                    Sql::new(r#"SELECT "Path" AS "P" FROM "BaseItems" WHERE "Name" = ?1"#);
+                query.bind(DbValue::Text("Mine".to_owned()));
+                conn.fetch_all(&query)
+                    .await
+                    .expect("read")
+                    .first()
+                    .and_then(|row| row.text("P").map(str::to_owned))
+            };
+            (
+                if any_path.is_some() {
+                    "filed".into()
+                } else {
+                    "pathless".into()
+                },
+                i64::try_from(moved).unwrap_or_default(),
+            )
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rehome_local_versions_on_both_backends() {
+        both(|db| async move {
+            let derivation = derivation_on();
+            let (primary, child) = (Uuid::from_u128(0x2701), Uuid::from_u128(0x2702));
+            seed_item_on(
+                &db,
+                primary,
+                BaseItemKind::Movie,
+                Seed {
+                    path: Some("/m/p.mkv".into()),
+                    data: Some(r#"{"LocalAlternateVersions":["/m/v.mkv"]}"#.into()),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            seed_item_on(
+                &db,
+                child,
+                BaseItemKind::Video,
+                Seed {
+                    path: Some("/m/v.mkv".into()),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            let persistence =
+                crate::item_persistence_service::FerrofinItemPersistenceService::new(db.clone());
+            let out = rehome_local_versions(
+                &db,
+                &derivation,
+                &VirtualPathExpander::identity(),
+                None,
+                None,
+                &persistence,
+            )
+            .await
+            .expect("rehome");
+            let mut conn = db.acquire().await.expect("acquire");
+            let mut query =
+                Sql::new(r#"SELECT "OwnerId" AS "O" FROM "BaseItems" WHERE "Path" = ?1"#);
+            query.bind(DbValue::Text("/m/v.mkv".to_owned()));
+            let owner = conn
+                .fetch_all(&query)
+                .await
+                .expect("read")
+                .first()
+                .and_then(|row| row.text("O").map(str::to_owned));
+            (
+                if owner == Some(guid_to_db(primary)) {
+                    "owned".into()
+                } else {
+                    owner.unwrap_or_default()
+                },
+                i64::try_from(out.versions).unwrap_or_default(),
+            )
+        })
+        .await;
+    }
 }
