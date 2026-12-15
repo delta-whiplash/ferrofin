@@ -65,6 +65,12 @@ pub enum TransferError {
     /// SQLite reported a storage class the model does not know.
     #[error("SQLite returned storage class `{0}`, which is not supported")]
     StorageClass(String),
+    /// The schema has no such table.
+    #[error("table `{table}` is not in the schema")]
+    MissingTable {
+        /// The table.
+        table: String,
+    },
 }
 
 /// Reads one SQLite row into the canonical model.
@@ -661,6 +667,55 @@ pub async fn copy_all_to_postgres(
         sqlx::query(AssertSqlSafe(statement))
             .execute(&mut *to)
             .await?;
+    }
+    Ok(report)
+}
+
+/// The tables a freshly migrated SQLite chain holds rows in: the
+/// placeholder item (`0001_initial`), and `FerrofinMeta`'s
+/// `item_id_derivation` (`0009_hermit_additive_objects`, renamed by `0014`)
+/// and `SchemaCompatLevel` (`0061_schema_compat_level`). Every other
+/// migration `INSERT` copies rows between its own rebuild tables or reads
+/// rows a prior table already holds, so a fresh chain seeds nothing else —
+/// verified by dumping each table of a database migrated to head. Extend
+/// this list beside any migration that starts seeding a table.
+const SEEDED_TABLES: [&str; 2] = ["BaseItems", "FerrofinMeta"];
+
+/// Copies just the seed rows of [`SEEDED_TABLES`] from SQLite to a
+/// PostgreSQL schema that already holds the translated tables.
+///
+/// The production baseline gets these rows from [`copy_all_to_postgres`];
+/// a schema built by applying `translate` DDL alone (the test harnesses)
+/// starts empty, so a row referencing the placeholder item fails its
+/// foreign key there. Copying from the migrated SQLite side keeps the
+/// seeded state from drifting from the chain. The seeded rows are
+/// self-consistent under the already-created foreign keys (the
+/// placeholder's parent/owner references are NULL), and neither seeded
+/// table has a sequence to restore.
+///
+/// # Errors
+/// A database error, a value the target column cannot hold losslessly, or
+/// a seeded table missing from the SQLite schema.
+pub async fn copy_seeded_tables_to_postgres(
+    from: &SqlitePool,
+    to: &mut PgConnection,
+) -> Result<CopyReport, TransferError> {
+    let schema = crate::pg_schema::read_sqlite(from).await?;
+    let mut report = CopyReport { tables: 0, rows: 0 };
+    for table in SEEDED_TABLES {
+        let shape = schema
+            .tables
+            .get(table)
+            .ok_or_else(|| TransferError::MissingTable {
+                table: table.to_owned(),
+            })?;
+        let columns: Vec<(&str, &str)> = shape
+            .columns
+            .iter()
+            .map(|(name, column)| (name.as_str(), column.pg_type.as_str()))
+            .collect();
+        report.rows += copy_table_to_postgres(from, to, table, &columns).await?;
+        report.tables += 1;
     }
     Ok(report)
 }
