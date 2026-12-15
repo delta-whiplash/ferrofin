@@ -498,12 +498,19 @@ impl FerrofinTrickplayManager {
 
     /// Deletes the stored trickplay row for one (item, width) pair.
     async fn delete_trickplay_row(&self, item_id: Uuid, width: i32) -> Result<(), ServiceError> {
-        sqlx::query(r#"DELETE FROM "TrickplayInfos" WHERE "ItemId" = ?1 AND "Width" = ?2"#)
-            .bind(guid_to_db(item_id))
-            .bind(width)
-            .execute(self.db.writer())
+        let mut sql =
+            Sql::new(r#"DELETE FROM "TrickplayInfos" WHERE "ItemId" = ?1 AND "Width" = ?2"#);
+        sql.bind(DbValue::Text(guid_to_db(item_id)));
+        sql.bind(DbValue::Integer(i64::from(width)));
+        let mut connection = self
+            .db
+            .acquire_writer()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(())
     }
 
