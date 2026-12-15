@@ -31,9 +31,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::enums::PreferenceKind;
+use ferrofin_db::executor::DbExec;
 use ferrofin_db::store::{guid_to_db, opt_datetime_to_db};
+use ferrofin_db::transfer::Value as DbValue;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::error::ServiceError;
 use sqlx::{Sqlite, Transaction};
@@ -310,25 +313,30 @@ async fn consolidate(
 /// cannot be re-pointed without risking a collision, and a view listing
 /// linked children is meaningless anyway.
 async fn move_remaining_references(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut dyn DbExec,
     canonical_db: &str,
     stale_ids: &[String],
 ) -> Result<(), ServiceError> {
     let marks = placeholders(stale_ids.len());
     let reown_sql = format!(r#"UPDATE "BaseItems" SET "OwnerId" = ? WHERE "OwnerId" IN ({marks})"#);
-    let mut reown = sqlx::query(sqlx::AssertSqlSafe(reown_sql)).bind(canonical_db);
+    let mut reown = Sql::new(reown_sql);
+    reown.bind(DbValue::Text(canonical_db.to_owned()));
     for id in stale_ids {
-        reown = reown.bind(id);
+        reown.bind(DbValue::Text(id.clone()));
     }
-    reown.execute(&mut *tx).await.map_err(db_err)?;
+    tx.execute(&reown)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     let unlink_sql = format!(
         r#"DELETE FROM "LinkedChildren" WHERE "ParentId" IN ({marks}) OR "ChildId" IN ({marks})"#
     );
-    let mut unlink = sqlx::query(sqlx::AssertSqlSafe(unlink_sql));
+    let mut unlink = Sql::new(unlink_sql);
     for id in stale_ids.iter().chain(stale_ids) {
-        unlink = unlink.bind(id);
+        unlink.bind(DbValue::Text(id.clone()));
     }
-    unlink.execute(&mut *tx).await.map_err(db_err)?;
+    tx.execute(&unlink)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 
