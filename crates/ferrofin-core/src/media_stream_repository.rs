@@ -16,6 +16,7 @@
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
+use ferrofin_db::backend::DbDialect;
 use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::base_items::MediaStreamInfoEntity;
 use ferrofin_db::executor::{DbRow, ExecError};
@@ -27,7 +28,7 @@ use uuid::Uuid;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::persistence::{MediaStreamQuery, MediaStreamRepository};
 
-use crate::db_error::{db_err, media_stream_type_disc};
+use crate::db_error::media_stream_type_disc;
 
 /// The DTO builder's `HasSubtitles`/`HasLyrics` probe: the subset of `ids` that
 /// carry at least one stream of the bound type. `?1` is the stream-type
@@ -140,6 +141,38 @@ fn stream_row(row: &DbRow) -> Result<MediaStreamInfoEntity, ServiceError> {
         title: optional_text(row, "Title"),
         width: optional_i64(row, "Width"),
     })
+}
+
+/// Binds a nullable text value, naming its type on PostgreSQL.
+fn bind_text(sql: &mut Sql, value: Option<&str>) {
+    match value {
+        Some(value) => sql.bind(Value::Text(value.to_owned())),
+        None => sql.bind_typed(Value::Null, "text"),
+    };
+}
+
+/// Binds a nullable integer value, naming its type on PostgreSQL.
+fn bind_i64(sql: &mut Sql, value: Option<i64>) {
+    match value {
+        Some(value) => sql.bind(Value::Integer(value)),
+        None => sql.bind_typed(Value::Null, "bigint"),
+    };
+}
+
+/// Binds a nullable real value, naming its type on PostgreSQL.
+fn bind_f64(sql: &mut Sql, value: Option<f64>) {
+    match value {
+        Some(value) => sql.bind(Value::Real(value)),
+        None => sql.bind_typed(Value::Null, "double precision"),
+    };
+}
+
+/// Binds a nullable boolean, stored as a `0`/`1` integer on both backends.
+fn bind_flag(sql: &mut Sql, value: Option<bool>) {
+    match value {
+        Some(value) => sql.bind(Value::Integer(i64::from(value))),
+        None => sql.bind_typed(Value::Null, "bigint"),
+    };
 }
 
 /// The concrete media-stream repository.
@@ -300,10 +333,14 @@ impl MediaStreamRepository for FerrofinMediaStreamRepository {
 
     async fn sync_has_subtitles(&self, item_id: Uuid) -> Result<(), ServiceError> {
         let id = guid_to_db(item_id);
-        // The JSON functions read `Data` only once `json_valid` passed: they
-        // raise on malformed input, which would fail the statement.
-        let written = sqlx::query(
-            r#"UPDATE "BaseItems"
+        let mut connection = self.db.acquire_writer().await.map_err(exec_err)?;
+        // The JSON functions read `Data` only once it is known valid JSON:
+        // they raise on malformed input, which would fail the statement. On
+        // PostgreSQL `pg_input_is_valid` is that guard, `jsonb_set` the set,
+        // and the null-safe `IS NOT` is `IS DISTINCT FROM`.
+        let text = match connection.dialect() {
+            DbDialect::Sqlite => {
+                r#"UPDATE "BaseItems"
                SET "Data" = json_set(coalesce(nullif("Data", ''), '{}'), '$.HasSubtitles',
                    json(CASE WHEN EXISTS (SELECT 1 FROM "MediaStreamInfos"
                                           WHERE "ItemId" = ?1 AND "StreamType" = ?2)
@@ -314,14 +351,28 @@ impl MediaStreamRepository for FerrofinMediaStreamRepository {
                           AND json_extract(coalesce(nullif("Data", ''), '{}'), '$.HasSubtitles')
                               IS NOT EXISTS (SELECT 1 FROM "MediaStreamInfos"
                                              WHERE "ItemId" = ?1 AND "StreamType" = ?2)
-                     ELSE 0 END"#,
-        )
-        .bind(&id)
-        .bind(i64::from(media_stream_type_disc(MediaStreamType::Subtitle)))
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?
-        .rows_affected();
+                     ELSE 0 END"#
+            }
+            DbDialect::Postgres => {
+                r#"UPDATE "BaseItems"
+               SET "Data" = jsonb_set(coalesce(nullif("Data", ''), '{}')::jsonb, '{HasSubtitles}',
+                   to_jsonb(EXISTS (SELECT 1 FROM "MediaStreamInfos"
+                                    WHERE "ItemId" = ?1 AND "StreamType" = ?2)))::text
+               WHERE "Id" = ?1
+                 AND CASE WHEN pg_input_is_valid(coalesce(nullif("Data", ''), '{}'), 'jsonb')
+                     THEN jsonb_typeof(coalesce(nullif("Data", ''), '{}')::jsonb) = 'object'
+                          AND (coalesce(nullif("Data", ''), '{}')::jsonb -> 'HasSubtitles')
+                              IS DISTINCT FROM to_jsonb(EXISTS (SELECT 1 FROM "MediaStreamInfos"
+                                             WHERE "ItemId" = ?1 AND "StreamType" = ?2))
+                     ELSE false END"#
+            }
+        };
+        let mut sql = Sql::new(text);
+        sql.bind(Value::Text(id.clone()));
+        sql.bind(Value::Integer(i64::from(media_stream_type_disc(
+            MediaStreamType::Subtitle,
+        ))));
+        let written = connection.execute(&sql).await.map_err(exec_err)?;
         if written > 0 {
             self.db.note_items_written([id.as_str()]);
         }
@@ -380,81 +431,77 @@ impl MediaStreamRepository for FerrofinMediaStreamRepository {
         streams: &[MediaStreamInfoEntity],
     ) -> Result<(), ServiceError> {
         let item_id_db = guid_to_db(item_id);
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        sqlx::query(r#"DELETE FROM "MediaStreamInfos" WHERE "ItemId" = ?1"#)
-            .bind(&item_id_db)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.begin().await.map_err(exec_err)?;
+        let mut delete = Sql::new(r#"DELETE FROM "MediaStreamInfos" WHERE "ItemId" = ?1"#);
+        delete.bind(Value::Text(item_id_db.clone()));
+        tx.execute(&delete).await.map_err(exec_err)?;
         // Many rows per statement (gl-1181): a scan saves every item's
         // streams, one awaited statement per stream otherwise.
         let columns = STREAM_COLUMNS.split(',').count();
         for chunk in
             ferrofin_db::power_of_two_chunks(streams, ferrofin_db::BATCH_BIND_CHUNK / columns)
         {
-            let sql = format!(
+            let mut sql = Sql::new(format!(
                 r#"INSERT INTO "MediaStreamInfos" ({STREAM_COLUMNS}) VALUES {}"#,
                 ferrofin_db::values_rows(chunk.len(), columns)
-            );
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+            ));
             for s in chunk {
-                query = query
-                    .bind(&item_id_db)
-                    .bind(s.stream_index)
-                    .bind(&s.aspect_ratio)
-                    .bind(s.average_frame_rate)
-                    .bind(s.bit_depth)
-                    .bind(s.bit_rate)
-                    .bind(s.bl_present_flag)
-                    .bind(&s.channel_layout)
-                    .bind(s.channels)
-                    .bind(&s.codec)
-                    .bind(&s.codec_tag)
-                    .bind(&s.codec_time_base)
-                    .bind(&s.color_primaries)
-                    .bind(&s.color_space)
-                    .bind(&s.color_transfer)
-                    .bind(&s.comment)
-                    .bind(s.dv_bl_signal_compatibility_id)
-                    .bind(s.dv_level)
-                    .bind(s.dv_profile)
-                    .bind(s.dv_version_major)
-                    .bind(s.dv_version_minor)
-                    .bind(s.el_present_flag)
-                    .bind(s.hdr10_plus_present_flag)
-                    .bind(s.height)
-                    .bind(s.is_anamorphic)
-                    .bind(s.is_avc)
-                    .bind(s.is_default)
-                    .bind(s.is_external)
-                    .bind(s.is_forced)
-                    .bind(s.is_hearing_impaired)
-                    .bind(s.is_interlaced)
-                    .bind(s.is_original)
-                    .bind(&s.key_frames)
-                    .bind(&s.language)
-                    .bind(s.level)
-                    .bind(&s.nal_length_size)
-                    .bind(
-                        s.path
-                            .as_deref()
-                            .map(|path| self.virtual_paths.reverse(path)),
-                    )
-                    .bind(&s.pixel_format)
-                    .bind(&s.profile)
-                    .bind(s.real_frame_rate)
-                    .bind(s.ref_frames)
-                    .bind(s.rotation)
-                    .bind(s.rpu_present_flag)
-                    .bind(s.sample_rate)
-                    .bind(s.stream_type)
-                    .bind(&s.time_base)
-                    .bind(&s.title)
-                    .bind(s.width);
+                sql.bind(Value::Text(item_id_db.clone()));
+                sql.bind(Value::Integer(s.stream_index));
+                bind_text(&mut sql, s.aspect_ratio.as_deref());
+                bind_f64(&mut sql, s.average_frame_rate);
+                bind_i64(&mut sql, s.bit_depth);
+                bind_i64(&mut sql, s.bit_rate);
+                bind_flag(&mut sql, s.bl_present_flag);
+                bind_text(&mut sql, s.channel_layout.as_deref());
+                bind_i64(&mut sql, s.channels);
+                bind_text(&mut sql, s.codec.as_deref());
+                bind_text(&mut sql, s.codec_tag.as_deref());
+                bind_text(&mut sql, s.codec_time_base.as_deref());
+                bind_text(&mut sql, s.color_primaries.as_deref());
+                bind_text(&mut sql, s.color_space.as_deref());
+                bind_text(&mut sql, s.color_transfer.as_deref());
+                bind_text(&mut sql, s.comment.as_deref());
+                bind_i64(&mut sql, s.dv_bl_signal_compatibility_id);
+                bind_i64(&mut sql, s.dv_level);
+                bind_i64(&mut sql, s.dv_profile);
+                bind_i64(&mut sql, s.dv_version_major);
+                bind_i64(&mut sql, s.dv_version_minor);
+                bind_flag(&mut sql, s.el_present_flag);
+                bind_flag(&mut sql, s.hdr10_plus_present_flag);
+                bind_i64(&mut sql, s.height);
+                bind_flag(&mut sql, s.is_anamorphic);
+                bind_flag(&mut sql, s.is_avc);
+                bind_flag(&mut sql, Some(s.is_default));
+                bind_flag(&mut sql, Some(s.is_external));
+                bind_flag(&mut sql, Some(s.is_forced));
+                bind_flag(&mut sql, s.is_hearing_impaired);
+                bind_flag(&mut sql, s.is_interlaced);
+                bind_flag(&mut sql, Some(s.is_original));
+                bind_text(&mut sql, s.key_frames.as_deref());
+                bind_text(&mut sql, s.language.as_deref());
+                bind_f64(&mut sql, s.level);
+                bind_text(&mut sql, s.nal_length_size.as_deref());
+                let path = s
+                    .path
+                    .as_deref()
+                    .map(|path| self.virtual_paths.reverse(path));
+                bind_text(&mut sql, path.as_deref());
+                bind_text(&mut sql, s.pixel_format.as_deref());
+                bind_text(&mut sql, s.profile.as_deref());
+                bind_f64(&mut sql, s.real_frame_rate);
+                bind_i64(&mut sql, s.ref_frames);
+                bind_i64(&mut sql, s.rotation);
+                bind_flag(&mut sql, s.rpu_present_flag);
+                bind_i64(&mut sql, s.sample_rate);
+                sql.bind(Value::Integer(i64::from(s.stream_type)));
+                bind_text(&mut sql, s.time_base.as_deref());
+                bind_text(&mut sql, s.title.as_deref());
+                bind_i64(&mut sql, s.width);
             }
-            query.execute(&mut *tx).await.map_err(db_err)?;
+            tx.execute(&sql).await.map_err(exec_err)?;
         }
-        tx.commit().await.map_err(db_err)?;
+        tx.commit().await.map_err(exec_err)?;
         Ok(())
     }
 }
@@ -462,8 +509,12 @@ impl MediaStreamRepository for FerrofinMediaStreamRepository {
 #[cfg(test)]
 mod tests {
     use super::FerrofinMediaStreamRepository;
+    use crate::postgres_backend_tests::PostgresTest;
     use crate::test_support::{seed_item, test_db};
+    use ferrofin_db::Database;
+    use ferrofin_db::dialect::Sql;
     use ferrofin_db::entities::base_items::MediaStreamInfoEntity;
+    use ferrofin_db::transfer::Value;
     use ferrofin_model::data::BaseItemKind;
     use ferrofin_model::entities::MediaStreamType;
     use ferrofin_traits::persistence::{MediaStreamQuery, MediaStreamRepository};
@@ -798,5 +849,270 @@ mod tests {
                 "{n} ids: subtitle probe must not sort for DISTINCT, got: {plan:?}"
             );
         }
+    }
+
+    /// Seeds one minimal `BaseItems` row through the neutral executor, so the
+    /// same fixture stands on either backend.
+    async fn seed_neutral(db: &Database, id: Uuid) {
+        let mut sql = Sql::new(
+            r#"INSERT INTO "BaseItems"
+               ("Id", "Type", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
+                "IsRepeat", "IsSeries", "IsVirtualItem")
+               VALUES (?, 'Movie', 0, 0, 0, 0, 0, 0, 0)"#,
+        );
+        sql.bind(Value::Text(ferrofin_db::store::guid_to_db(id)));
+        let mut connection = db.acquire_writer().await.expect("writer");
+        connection.execute(&sql).await.expect("seed item");
+    }
+
+    /// Sets one item's `Data` blob through the neutral executor.
+    async fn set_data(db: &Database, id: Uuid, data: Option<&str>) {
+        let mut sql = Sql::new(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#);
+        sql.bind(Value::Text(ferrofin_db::store::guid_to_db(id)));
+        match data {
+            Some(data) => sql.bind(Value::Text(data.to_owned())),
+            None => sql.bind_typed(Value::Null, "text"),
+        };
+        let mut connection = db.acquire_writer().await.expect("writer");
+        connection.execute(&sql).await.expect("set data");
+    }
+
+    /// One item's stored `Data` blob, `None` when the row or the blob is absent.
+    async fn get_data(db: &Database, id: Uuid) -> Option<String> {
+        let mut sql = Sql::new(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#);
+        sql.bind(Value::Text(ferrofin_db::store::guid_to_db(id)));
+        let mut connection = db.acquire().await.expect("reader");
+        let rows = connection.fetch_all(&sql).await.expect("read data");
+        rows.first()
+            .and_then(|row| row.text("Data").map(str::to_owned))
+    }
+
+    /// One labelled observation, so the two backends can be compared.
+    fn note(out: &mut Vec<String>, label: &str, value: impl std::fmt::Debug) {
+        out.push(format!("{label}: {value:?}"));
+    }
+
+    /// Runs every ported function against `db` and returns what each answered,
+    /// one labelled line each, so the two backends can be compared.
+    #[allow(clippy::too_many_lines)] // one linear scenario over the repository
+    async fn exercise(db: &Database) -> Vec<String> {
+        let repo = FerrofinMediaStreamRepository::new(db.clone());
+        let mut out = Vec::new();
+        let item1 = Uuid::from_u128(0xA001);
+        let item2 = Uuid::from_u128(0xA002);
+        seed_neutral(db, item1).await;
+        seed_neutral(db, item2).await;
+
+        let mut video = stream(0, 1, None);
+        video.average_frame_rate = Some(24.5);
+        video.bit_depth = Some(10);
+        video.bl_present_flag = Some(true);
+        video.height = Some(1080);
+        video.is_default = true;
+        video.level = Some(4.1);
+        video.width = Some(1920);
+        repo.save_media_streams(
+            item1,
+            &[video, stream(1, 0, Some("eng")), stream(2, 2, Some("eng"))],
+        )
+        .await
+        .expect("save item1");
+        let lyric_disc = crate::db_error::media_stream_type_disc(MediaStreamType::Lyric);
+        repo.save_media_streams(
+            item2,
+            &[
+                stream(0, 2, Some("fra")),
+                stream(1, lyric_disc, Some("eng")),
+            ],
+        )
+        .await
+        .expect("save item2");
+
+        let shape = |rows: Vec<MediaStreamInfoEntity>| {
+            rows.iter()
+                .map(|s| {
+                    (
+                        s.stream_index,
+                        s.stream_type,
+                        s.codec.clone(),
+                        s.language.clone(),
+                        s.average_frame_rate,
+                        s.bit_depth,
+                        s.bl_present_flag,
+                        s.height,
+                        s.is_default,
+                        s.level,
+                        s.width,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        note(
+            &mut out,
+            "all",
+            shape(
+                repo.get_media_streams(&MediaStreamQuery {
+                    item_id: item1,
+                    stream_type: None,
+                    index: None,
+                })
+                .await
+                .expect("all"),
+            ),
+        );
+        note(
+            &mut out,
+            "audio",
+            shape(
+                repo.get_media_streams(&MediaStreamQuery {
+                    item_id: item1,
+                    stream_type: Some(MediaStreamType::Audio),
+                    index: None,
+                })
+                .await
+                .expect("audio"),
+            ),
+        );
+        note(
+            &mut out,
+            "by index",
+            shape(
+                repo.get_media_streams(&MediaStreamQuery {
+                    item_id: item1,
+                    stream_type: None,
+                    index: Some(2),
+                })
+                .await
+                .expect("by index"),
+            ),
+        );
+
+        let batch = repo
+            .get_media_streams_batch(&[item1, item2])
+            .await
+            .expect("batch");
+        let mut batch_shape: Vec<(String, usize, Vec<i64>)> = batch
+            .iter()
+            .map(|(id, rows)| {
+                (
+                    id.to_string(),
+                    rows.len(),
+                    rows.iter().map(|s| s.stream_index).collect(),
+                )
+            })
+            .collect();
+        batch_shape.sort();
+        note(&mut out, "batch", batch_shape);
+
+        let mut subs = repo
+            .get_item_ids_with_subtitles(&[item1, item2])
+            .await
+            .expect("subtitle probe");
+        subs.sort();
+        note(&mut out, "with subtitles", subs);
+        let mut lyrics = repo
+            .get_item_ids_with_lyrics(&[item1, item2])
+            .await
+            .expect("lyric probe");
+        lyrics.sort();
+        note(&mut out, "with lyrics", lyrics);
+
+        let mut sub_langs = repo
+            .get_media_stream_languages(MediaStreamType::Subtitle)
+            .await
+            .expect("subtitle languages");
+        sub_langs.sort();
+        note(&mut out, "subtitle languages", sub_langs);
+        note(
+            &mut out,
+            "audio languages",
+            repo.get_media_stream_languages(MediaStreamType::Audio)
+                .await
+                .expect("audio languages"),
+        );
+
+        // `sync_has_subtitles` over the stored-blob shapes the SQLite suite
+        // pins: the answer is compared as parsed JSON, because PostgreSQL's
+        // `jsonb` spelling differs from SQLite's `json_set` text.
+        note(
+            &mut out,
+            "sync absent is ok",
+            repo.sync_has_subtitles(Uuid::from_u128(0xFA17))
+                .await
+                .is_ok(),
+        );
+        let cases: [(Option<&str>, bool); 8] = [
+            (None, true),
+            (Some(""), false),
+            (Some(r#"{"A":1}"#), false),
+            (Some(r#"{"HasSubtitles":null}"#), true),
+            (Some(r#"{"HasSubtitles":true,"A":1}"#), false),
+            (Some(r#"{"HasSubtitles": true, "A" : 1}"#), true),
+            (Some("not json"), true),
+            (Some("[1]"), true),
+        ];
+        for (i, (data, subtitle)) in cases.iter().enumerate() {
+            let item = Uuid::from_u128(0xB000 + u128::try_from(i).expect("case index"));
+            seed_neutral(db, item).await;
+            set_data(db, item, *data).await;
+            let mut rows = vec![stream(0, 1, None)];
+            if *subtitle {
+                rows.push(stream(1, 2, Some("eng")));
+            }
+            repo.save_media_streams(item, &rows).await.expect("rows");
+            repo.sync_has_subtitles(item).await.expect("sync");
+            let stored = get_data(db, item).await;
+            let canonical = stored.map(|raw| {
+                serde_json::from_str::<serde_json::Value>(&raw)
+                    .map_or_else(|_| raw.clone(), |value| value.to_string())
+            });
+            note(&mut out, &format!("sync case {i}"), canonical);
+        }
+
+        // A second save replaces the item's streams wholesale.
+        repo.save_media_streams(item1, &[stream(0, 1, None)])
+            .await
+            .expect("replace");
+        note(
+            &mut out,
+            "after replace",
+            repo.get_media_streams(&MediaStreamQuery {
+                item_id: item1,
+                stream_type: None,
+                index: None,
+            })
+            .await
+            .expect("after replace")
+            .len(),
+        );
+        out
+    }
+
+    /// The media-stream repository answers the same on both backends: a rich
+    /// stream row round-trips (reals, optionals, flags), the filtered, batch,
+    /// probe and language reads agree, a wholesale re-save replaces, and
+    /// `sync_has_subtitles` stores the same flag from every blob shape —
+    /// including leaving a non-JSON or non-object blob untouched.
+    #[tokio::test]
+    async fn media_streams_round_trip_on_both_backends() {
+        let sqlite = test_db().await;
+        let expected = exercise(&sqlite).await;
+        assert!(
+            expected
+                .contains(&"with subtitles: [00000000-0000-0000-0000-00000000a001, 00000000-0000-0000-0000-00000000a002]".to_owned()),
+            "both items carry subtitles: {expected:?}"
+        );
+        assert!(
+            expected.contains(&"sync case 6: Some(\"not json\")".to_owned()),
+            "an invalid blob is left alone: {expected:?}"
+        );
+
+        let Some(test) = PostgresTest::new().await else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        let actual = exercise(&test.db).await;
+        test.cleanup().await;
+        assert_eq!(expected, actual, "media streams answer the same on both");
     }
 }
