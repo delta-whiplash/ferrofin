@@ -192,7 +192,7 @@ pub(crate) fn writer_pool_options(
 /// dump could swallow a neighbour whose name differs only there. A
 /// double quote inside the name is doubled, as `pg_dump` reads it.
 fn pg_dump_schema_arg(schema: &str) -> String {
-    format!("--schema=\"{}\"", schema.replace('"', "\"\""))
+    format!("--schema={}", crate::pg_schema::quote_ident(schema))
 }
 
 impl Database {
@@ -401,7 +401,10 @@ impl Database {
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the pool cannot be
     /// opened.
     pub async fn connect_postgres_in_schema(url: &str, schema: &str) -> Result<Self> {
-        let statement = format!("SET search_path TO \"{schema}\", public");
+        let statement = format!(
+            "SET search_path TO {}, public",
+            crate::pg_schema::quote_ident(schema)
+        );
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(default_pool_size())
             .after_connect(move |connection, _meta| {
@@ -3893,21 +3896,25 @@ mod tests {
 
         let mut offenders = Vec::new();
         for t in &tables {
-            let cols: Vec<String> =
-                sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA table_info(\"{t}\")")))
-                    .fetch_all(db.pool())
-                    .await
-                    .expect("cols")
-                    .into_iter()
-                    .filter(|r| r.get::<String, _>("type").eq_ignore_ascii_case("TEXT"))
-                    .map(|r| r.get::<String, _>("name"))
-                    .collect();
+            let cols: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "PRAGMA table_info({})",
+                crate::pg_schema::quote_ident(t)
+            )))
+            .fetch_all(db.pool())
+            .await
+            .expect("cols")
+            .into_iter()
+            .filter(|r| r.get::<String, _>("type").eq_ignore_ascii_case("TEXT"))
+            .map(|r| r.get::<String, _>("name"))
+            .collect();
             for c in cols {
                 if allowed_lowercase.contains(&(t.as_str(), c.as_str())) {
                     continue;
                 }
                 let vals: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                    "SELECT \"{c}\" FROM \"{t}\" WHERE \"{c}\" IS NOT NULL"
+                    "SELECT {qc} FROM {qt} WHERE {qc} IS NOT NULL",
+                    qc = crate::pg_schema::quote_ident(&c),
+                    qt = crate::pg_schema::quote_ident(t)
                 )))
                 .fetch_all(db.pool())
                 .await

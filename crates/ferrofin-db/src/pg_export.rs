@@ -69,9 +69,12 @@ pub async fn copy_postgres_to_sqlite_file(
         });
     }
     for table in model.tables.keys() {
-        sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM \"{table}\"")))
-            .execute(&writer)
-            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {}",
+            crate::pg_schema::quote_ident(table)
+        )))
+        .execute(&writer)
+        .await?;
     }
     sqlx::query("DELETE FROM sqlite_sequence")
         .execute(&writer)

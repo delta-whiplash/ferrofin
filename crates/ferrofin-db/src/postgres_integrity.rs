@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 
 use sqlx::{AssertSqlSafe, PgConnection, Row as _};
 
+use crate::pg_schema::quote_ident;
 use crate::{Database, DbError, Result};
 
 /// Runs every PostgreSQL integrity check on `conn`, whose `search_path`
@@ -35,11 +36,6 @@ pub(crate) async fn check(conn: &mut PgConnection) -> Result<()> {
     check_schema(conn).await?;
     check_constraints_validated(conn).await?;
     check_foreign_keys(conn).await
-}
-
-/// Quotes an SQL identifier the way PostgreSQL does.
-fn quote(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 /// Refuses the database when any constraint in the schema was left
@@ -153,21 +149,21 @@ async fn dangling_rows(conn: &mut PgConnection, key: &ForeignKey) -> Result<i64>
     let not_null = key
         .from
         .iter()
-        .map(|column| format!("c.{} IS NOT NULL", quote(column)))
+        .map(|column| format!("c.{} IS NOT NULL", quote_ident(column)))
         .collect::<Vec<_>>()
         .join(" AND ");
     let matches = key
         .from
         .iter()
         .zip(&key.to)
-        .map(|(from, to)| format!("p.{} = c.{}", quote(to), quote(from)))
+        .map(|(from, to)| format!("p.{} = c.{}", quote_ident(to), quote_ident(from)))
         .collect::<Vec<_>>()
         .join(" AND ");
     let statement = format!(
         "SELECT count(*) FROM {} c WHERE {not_null} \
          AND NOT EXISTS (SELECT 1 FROM {} p WHERE {matches})",
-        quote(&key.child),
-        quote(&key.parent)
+        quote_ident(&key.child),
+        quote_ident(&key.parent)
     );
     let count: i64 = sqlx::query_scalar(AssertSqlSafe(statement))
         .fetch_one(&mut *conn)

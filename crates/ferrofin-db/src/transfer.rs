@@ -15,6 +15,8 @@ use std::fmt::Write as _;
 use sqlx::{AssertSqlSafe, PgConnection, QueryBuilder, Row, SqlitePool, TypeInfo};
 use sqlx::{Postgres, Sqlite};
 
+use crate::pg_schema::quote_ident;
+
 /// A cell in the canonical model: SQLite's five storage classes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -194,7 +196,8 @@ async fn insert_chunk_to_postgres(
     chunk: &[Vec<Value>],
 ) -> Result<(), TransferError> {
     for batch in chunk.chunks(rows_per_insert(columns.len())) {
-        let mut query = QueryBuilder::<Postgres>::new(format!("INSERT INTO \"{table}\" ("));
+        let mut query =
+            QueryBuilder::<Postgres>::new(format!("INSERT INTO {} (", quote_ident(table)));
         query.push(column_names);
         query.push(") VALUES ");
         for (r, values) in batch.iter().enumerate() {
@@ -233,7 +236,7 @@ pub async fn copy_table_to_postgres(
     table: &str,
     columns: &[(&str, &str)],
 ) -> Result<u64, TransferError> {
-    let names: Vec<String> = columns.iter().map(|(c, _)| format!("\"{c}\"")).collect();
+    let names: Vec<String> = columns.iter().map(|(c, _)| quote_ident(c)).collect();
     let column_names = names.join(", ");
     // Bound once per copy; 512 cannot overflow an i64.
     let limit = i64::try_from(TRANSFER_CHUNK_ROWS).unwrap_or(i64::MAX);
@@ -245,7 +248,8 @@ pub async fn copy_table_to_postgres(
     loop {
         let rows = if without_rowid {
             let select = format!(
-                "SELECT {column_names} FROM \"{table}\" ORDER BY {column_names} LIMIT ? OFFSET ?"
+                "SELECT {column_names} FROM {} ORDER BY {column_names} LIMIT ? OFFSET ?",
+                quote_ident(table)
             );
             sqlx::query(AssertSqlSafe(select))
                 .bind(limit)
@@ -254,8 +258,9 @@ pub async fn copy_table_to_postgres(
                 .await?
         } else if let Some(last) = last_rowid {
             let select = format!(
-                "SELECT {column_names}, rowid FROM \"{table}\" \
-                 WHERE rowid > ? ORDER BY rowid LIMIT ?"
+                "SELECT {column_names}, rowid FROM {} \
+                     WHERE rowid > ? ORDER BY rowid LIMIT ?",
+                quote_ident(table)
             );
             sqlx::query(AssertSqlSafe(select))
                 .bind(last)
@@ -263,8 +268,10 @@ pub async fn copy_table_to_postgres(
                 .fetch_all(from)
                 .await?
         } else {
-            let select =
-                format!("SELECT {column_names}, rowid FROM \"{table}\" ORDER BY rowid LIMIT ?");
+            let select = format!(
+                "SELECT {column_names}, rowid FROM {} ORDER BY rowid LIMIT ?",
+                quote_ident(table)
+            );
             sqlx::query(AssertSqlSafe(select))
                 .bind(limit)
                 .fetch_all(from)
@@ -340,7 +347,7 @@ pub async fn copy_table_to_sqlite(
     table: &str,
     columns: &[(&str, &str)],
 ) -> Result<u64, TransferError> {
-    let names: Vec<String> = columns.iter().map(|(c, _)| format!("\"{c}\"")).collect();
+    let names: Vec<String> = columns.iter().map(|(c, _)| quote_ident(c)).collect();
     let column_names = names.join(", ");
     // Bound once per copy; 512 cannot overflow an i64.
     let limit = i64::try_from(TRANSFER_CHUNK_ROWS).unwrap_or(i64::MAX);
@@ -350,8 +357,10 @@ pub async fn copy_table_to_sqlite(
     loop {
         // `ctid` gives PostgreSQL its physical row order — the stable total
         // order a `LIMIT`/`OFFSET` walk needs (ctids are unique per row).
-        let select =
-            format!("SELECT {column_names} FROM \"{table}\" ORDER BY ctid LIMIT $1 OFFSET $2");
+        let select = format!(
+            "SELECT {column_names} FROM {} ORDER BY ctid LIMIT $1 OFFSET $2",
+            quote_ident(table)
+        );
         let rows = sqlx::query(AssertSqlSafe(select))
             .bind(limit)
             .bind(offset)
@@ -390,7 +399,8 @@ async fn insert_chunk_to_sqlite(
     chunk: &[Vec<Value>],
 ) -> Result<(), TransferError> {
     for batch in chunk.chunks(rows_per_insert(columns)) {
-        let mut query = QueryBuilder::<Sqlite>::new(format!("INSERT INTO \"{table}\" ("));
+        let mut query =
+            QueryBuilder::<Sqlite>::new(format!("INSERT INTO {} (", quote_ident(table)));
         query.push(column_names);
         query.push(") VALUES ");
         for (r, values) in batch.iter().enumerate() {
@@ -499,15 +509,17 @@ pub async fn set_postgres_sequences(
             // `setval` rejects 0: an empty table whose high-water mark is 0 is
             // `setval(1, is_called => false)`, whose next value is 1.
             let statement = format!(
-                "WITH m AS (SELECT max(\"{name}\") AS v FROM \"{table}\"), \
+                "WITH m AS (SELECT max({}) AS v FROM {}), \
                       s AS (SELECT GREATEST(COALESCE((SELECT v FROM m), 0), COALESCE($3::bigint, 0)) AS v) \
                  SELECT setval( \
                    pg_get_serial_sequence($1, $2)::regclass, \
                    GREATEST((SELECT v FROM s), 1), \
-                   (SELECT v FROM s) > 0)"
+                   (SELECT v FROM s) > 0)",
+                quote_ident(name),
+                quote_ident(table)
             );
             sqlx::query(AssertSqlSafe(statement))
-                .bind(format!("\"{table}\""))
+                .bind(quote_ident(table))
                 .bind(name)
                 .bind(high_water.get(table).copied())
                 .execute(&mut *conn)
@@ -534,7 +546,7 @@ pub async fn postgres_sequences(
             }
             let sequence: Option<String> =
                 sqlx::query_scalar("SELECT pg_get_serial_sequence($1, $2)")
-                    .bind(format!("\"{table}\""))
+                    .bind(quote_ident(table))
                     .bind(name)
                     .fetch_one(&mut *conn)
                     .await?;

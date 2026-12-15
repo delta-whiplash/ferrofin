@@ -35,8 +35,8 @@ use sqlx::{AssertSqlSafe, PgConnection, Row};
 
 use crate::Result;
 use crate::pg_schema::{
-    Column, Schema, Table, column_definition, normalize_definition, shorten, translate_functions,
-    translate_tables,
+    Column, Schema, Table, column_definition, normalize_definition, quote_ident, shorten,
+    translate_functions, translate_tables,
 };
 
 /// Converges the live schema of the connection's current schema onto `target`.
@@ -62,7 +62,11 @@ pub(crate) async fn converge(conn: &mut PgConnection, target: &Schema) -> Result
         for (old, new) in &renames {
             execute(
                 conn,
-                &format!("ALTER TABLE {} RENAME TO {}", quote(old), quote(new)),
+                &format!(
+                    "ALTER TABLE {} RENAME TO {}",
+                    quote_ident(old),
+                    quote_ident(new)
+                ),
             )
             .await?;
         }
@@ -81,7 +85,7 @@ pub(crate) async fn converge(conn: &mut PgConnection, target: &Schema) -> Result
     for name in &dropped {
         execute(
             conn,
-            &format!("DROP TABLE IF EXISTS {} CASCADE", quote(name)),
+            &format!("DROP TABLE IF EXISTS {} CASCADE", quote_ident(name)),
         )
         .await?;
         live.tables.remove(name);
@@ -110,11 +114,6 @@ pub(crate) async fn converge(conn: &mut PgConnection, target: &Schema) -> Result
     // past the ids the rows already carry (`PG-17`).
     crate::transfer::set_postgres_sequences(conn, target, &BTreeMap::new()).await?;
     Ok(())
-}
-
-/// Quotes an SQL identifier the way PostgreSQL does.
-fn quote(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 /// Runs one statement, naming it when it fails.
@@ -208,9 +207,9 @@ async fn alter_table(
     live: &Table,
     target: &Table,
 ) -> Result<()> {
-    let table = quote(name);
+    let table = quote_ident(name);
     for (column_name, column) in &target.columns {
-        let column_ref = format!("TABLE {table} ALTER COLUMN {}", quote(column_name));
+        let column_ref = format!("TABLE {table} ALTER COLUMN {}", quote_ident(column_name));
         match live.columns.get(column_name) {
             None => {
                 execute(
@@ -273,7 +272,7 @@ async fn rebuild_table(
     let shadow = format!("{name}__ferrofin_upgrade");
     execute(
         conn,
-        &format!("DROP TABLE IF EXISTS {} CASCADE", quote(&shadow)),
+        &format!("DROP TABLE IF EXISTS {} CASCADE", quote_ident(&shadow)),
     )
     .await?;
     create_table(conn, &shadow, target).await?;
@@ -286,25 +285,29 @@ async fn rebuild_table(
     if !common.is_empty() {
         let columns = common
             .iter()
-            .map(|column| quote(column))
+            .map(|column| quote_ident(column))
             .collect::<Vec<_>>()
             .join(", ");
         execute(
             conn,
             &format!(
                 "INSERT INTO {} ({columns}) SELECT {columns} FROM {}",
-                quote(&shadow),
-                quote(name)
+                quote_ident(&shadow),
+                quote_ident(name)
             ),
         )
         .await?;
     }
     // `CASCADE` drops the foreign keys of other tables that reference this one;
     // the reconciliation below re-adds the ones the target still has.
-    execute(conn, &format!("DROP TABLE {} CASCADE", quote(name))).await?;
+    execute(conn, &format!("DROP TABLE {} CASCADE", quote_ident(name))).await?;
     execute(
         conn,
-        &format!("ALTER TABLE {} RENAME TO {}", quote(&shadow), quote(name)),
+        &format!(
+            "ALTER TABLE {} RENAME TO {}",
+            quote_ident(&shadow),
+            quote_ident(name)
+        ),
     )
     .await?;
     Ok(())
@@ -338,8 +341,8 @@ async fn reconcile_uniques(conn: &mut PgConnection, name: &str, target: &Table) 
             conn,
             &format!(
                 "ALTER TABLE {} DROP CONSTRAINT {}",
-                quote(name),
-                quote(&constraint)
+                quote_ident(name),
+                quote_ident(&constraint)
             ),
         )
         .await?;
@@ -347,12 +350,12 @@ async fn reconcile_uniques(conn: &mut PgConnection, name: &str, target: &Table) 
     for columns in desired {
         let columns = columns
             .iter()
-            .map(|column| quote(column))
+            .map(|column| quote_ident(column))
             .collect::<Vec<_>>()
             .join(", ");
         execute(
             conn,
-            &format!("ALTER TABLE {} ADD UNIQUE ({columns})", quote(name)),
+            &format!("ALTER TABLE {} ADD UNIQUE ({columns})", quote_ident(name)),
         )
         .await?;
     }
@@ -395,8 +398,8 @@ async fn drop_referencing_foreign_keys(
             conn,
             &format!(
                 "ALTER TABLE {} DROP CONSTRAINT {}",
-                quote(&child),
-                quote(&constraint)
+                quote_ident(&child),
+                quote_ident(&constraint)
             ),
         )
         .await?;
@@ -437,8 +440,8 @@ async fn reconcile_checks(conn: &mut PgConnection, name: &str, target: &Table) -
             conn,
             &format!(
                 "ALTER TABLE {} DROP CONSTRAINT {}",
-                quote(name),
-                quote(&constraint)
+                quote_ident(name),
+                quote_ident(&constraint)
             ),
         )
         .await?;
@@ -446,7 +449,7 @@ async fn reconcile_checks(conn: &mut PgConnection, name: &str, target: &Table) -
     for check in &target.checks {
         execute(
             conn,
-            &format!("ALTER TABLE {} ADD CHECK ({check})", quote(name)),
+            &format!("ALTER TABLE {} ADD CHECK ({check})", quote_ident(name)),
         )
         .await?;
     }
@@ -486,7 +489,11 @@ async fn reconcile_indexes(conn: &mut PgConnection, live: &Schema, target: &Sche
         .cloned()
         .collect();
     for name in dropped {
-        execute(conn, &format!("DROP INDEX IF EXISTS {}", quote(&name))).await?;
+        execute(
+            conn,
+            &format!("DROP INDEX IF EXISTS {}", quote_ident(&name)),
+        )
+        .await?;
     }
     for (name, index) in &target.indexes {
         if same(name, live) {
@@ -497,8 +504,8 @@ async fn reconcile_indexes(conn: &mut PgConnection, live: &Schema, target: &Sche
             conn,
             &format!(
                 "CREATE {unique}INDEX {} ON {} {}",
-                quote(name),
-                quote(&index.table),
+                quote_ident(name),
+                quote_ident(&index.table),
                 index.definition
             ),
         )
@@ -601,8 +608,8 @@ async fn reconcile_foreign_keys(conn: &mut PgConnection, target: &Schema) -> Res
             conn,
             &format!(
                 "ALTER TABLE {} DROP CONSTRAINT {}",
-                quote(&child),
-                quote(&name)
+                quote_ident(&child),
+                quote_ident(&name)
             ),
         )
         .await?;
@@ -611,20 +618,20 @@ async fn reconcile_foreign_keys(conn: &mut PgConnection, target: &Schema) -> Res
         let columns = wanted
             .columns
             .iter()
-            .map(|column| quote(column))
+            .map(|column| quote_ident(column))
             .collect::<Vec<_>>()
             .join(", ");
         let referenced = wanted
             .referenced
             .iter()
-            .map(|column| quote(column))
+            .map(|column| quote_ident(column))
             .collect::<Vec<_>>()
             .join(", ");
         let mut statement = format!(
             "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({columns}) REFERENCES {} ({referenced})",
-            quote(&wanted.child),
-            quote(&wanted.name),
-            quote(&wanted.parent)
+            quote_ident(&wanted.child),
+            quote_ident(&wanted.name),
+            quote_ident(&wanted.parent)
         );
         if !wanted.on_delete.eq_ignore_ascii_case("NO ACTION") {
             use std::fmt::Write as _;
@@ -636,8 +643,8 @@ async fn reconcile_foreign_keys(conn: &mut PgConnection, target: &Schema) -> Res
             conn,
             &format!(
                 "ALTER TABLE {} VALIDATE CONSTRAINT {}",
-                quote(&wanted.child),
-                quote(&wanted.name)
+                quote_ident(&wanted.child),
+                quote_ident(&wanted.name)
             ),
         )
         .await?;

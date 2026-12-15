@@ -19,8 +19,8 @@ use sqlx::ConnectOptions as _;
 use sqlx::SqliteConnection;
 use sqlx::sqlite::SqliteConnectOptions;
 
-use super::drop_objects::quoted;
 use crate::Result;
+use crate::pg_schema::quote_ident;
 
 /// Jellyfin's schema: the 12.2 pin, which 12.3 and 12.4 do not change. The
 /// tests' fixture is the one copy, which the schema tests compare a fresh
@@ -64,11 +64,11 @@ pub(super) async fn rebuild(conn: &mut SqliteConnection) -> Result<Vec<String>> 
         if ours == theirs || sorted(&ours) != sorted(&theirs) {
             continue;
         }
-        let (table, new) = (quoted(&name), quoted(&format!("{name}_jellyfin")));
+        let (table, new) = (quote_ident(&name), quote_ident(&format!("{name}_jellyfin")));
         let columns = theirs
             .0
             .iter()
-            .map(|(column, ..)| quoted(column))
+            .map(|(column, ..)| quote_ident(column))
             .collect::<Vec<_>>()
             .join(", ");
         let indexes: Vec<String> = sqlx::query_scalar(

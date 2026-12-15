@@ -160,7 +160,8 @@ async fn data_column(conn: &mut SqliteConnection, table: &str) -> Result<Vec<Str
     }
     // The table name is one of the two above.
     Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        r#"SELECT "Data" FROM "{table}" ORDER BY rowid"#
+        r#"SELECT "Data" FROM {} ORDER BY rowid"#,
+        crate::pg_schema::quote_ident(table)
     )))
     .fetch_all(&mut *conn)
     .await?)
@@ -174,7 +175,7 @@ async fn column_or(
     default: &str,
 ) -> Result<String> {
     Ok(if has_column(conn, table, column).await? {
-        format!(r#""{column}""#)
+        crate::pg_schema::quote_ident(column)
     } else {
         default.to_owned()
     })
@@ -190,7 +191,8 @@ async fn timers(conn: &mut SqliteConnection) -> Result<Vec<TimerRow>> {
     }
     let manual = column_or(conn, TIMERS, "IsManual", "0").await?;
     let rows: Vec<(String, String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        r#"SELECT "Id", "Data", {manual} FROM "{TIMERS}" ORDER BY rowid"#
+        r#"SELECT "Id", "Data", {manual} FROM {} ORDER BY rowid"#,
+        crate::pg_schema::quote_ident(TIMERS)
     )))
     .fetch_all(&mut *conn)
     .await?;
@@ -271,7 +273,8 @@ async fn series_timers(conn: &mut SqliteConnection) -> Result<Vec<SeriesTimerRow
     let external = column_or(conn, TABLE, "ExternalId", "''").await?;
     let series = column_or(conn, TABLE, "SeriesId", "NULL").await?;
     let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        r#"SELECT "Data", {external}, {series} FROM "{TABLE}" ORDER BY rowid"#
+        r#"SELECT "Data", {external}, {series} FROM {} ORDER BY rowid"#,
+        crate::pg_schema::quote_ident(TABLE)
     )))
     .fetch_all(&mut *conn)
     .await?;

@@ -138,12 +138,16 @@ pub(super) async fn rewrite(
         }
         // Table and column names come from `PATH_COLUMNS`. The column is named
         // with its table: `json_each` has a `path` column of its own.
+        let (quoted_table, quoted_column) = (
+            crate::pg_schema::quote_ident(table),
+            crate::pg_schema::quote_ident(column),
+        );
         let found: Vec<(i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            r#"SELECT rowid, "{column}" FROM "{table}"
+            r"SELECT rowid, {quoted_column} FROM {quoted_table}
                WHERE EXISTS (SELECT 1 FROM json_each(?1) AS d
-                             WHERE "{table}"."{column}" = d.value
-                                OR substr("{table}"."{column}", 1, length(d.value) + 1)
-                                   = d.value || '/')"#
+                             WHERE {quoted_table}.{quoted_column} = d.value
+                                OR substr({quoted_table}.{quoted_column}, 1, length(d.value) + 1)
+                                   = d.value || '/')"
         )))
         .bind(&froms)
         .fetch_all(&mut *conn)
@@ -162,11 +166,15 @@ pub(super) async fn rewrite(
         // The documents holding a string that starts with `/`, however it is
         // spelled (`/`, `\/`, `\u002F`): every directory a path moves from
         // is absolute. Which of them moves is `moved_json`'s to say.
+        let (quoted_table, quoted_column) = (
+            crate::pg_schema::quote_ident(table),
+            crate::pg_schema::quote_ident(column),
+        );
         let found: Vec<(i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            r#"SELECT rowid, "{column}" FROM "{table}"
-               WHERE "{column}" IS NOT NULL
-                 AND (instr("{column}", '"/') > 0 OR instr("{column}", '"\/') > 0
-                      OR instr(lower("{column}"), '"\u002f') > 0)"#
+            r#"SELECT rowid, {quoted_column} FROM {quoted_table}
+               WHERE {quoted_column} IS NOT NULL
+                 AND (instr({quoted_column}, '"/') > 0 OR instr({quoted_column}, '"\/') > 0
+                      OR instr(lower({quoted_column}), '"\u002f') > 0)"#
         )))
         .fetch_all(&mut *conn)
         .await?;
@@ -337,7 +345,9 @@ async fn update(
 ) -> Result<u64> {
     // Table and column names come from the column lists above.
     Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
-        r#"UPDATE "{table}" SET "{column}" = ?1 WHERE rowid = ?2"#
+        r"UPDATE {} SET {} = ?1 WHERE rowid = ?2",
+        crate::pg_schema::quote_ident(table),
+        crate::pg_schema::quote_ident(column)
     )))
     .bind(value)
     .bind(rowid)

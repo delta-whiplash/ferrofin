@@ -296,10 +296,17 @@ mod tests {
             return;
         };
         let mut admin = PgConnection::connect(&url).await.expect("admin connection");
-        let schema = format!("pool_{}", std::process::id());
+        // A quote in the name on purpose: creating the schema, setting it as
+        // the search_path and dropping it all quote it through
+        // `quote_ident`, so this round-trips a name the raw interpolation
+        // used to break.
+        let schema = format!("pool\"_{}", std::process::id());
         for statement in [
-            format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"),
-            format!("CREATE SCHEMA \"{schema}\""),
+            format!(
+                "DROP SCHEMA IF EXISTS {} CASCADE",
+                crate::pg_schema::quote_ident(&schema)
+            ),
+            format!("CREATE SCHEMA {}", crate::pg_schema::quote_ident(&schema)),
         ] {
             sqlx::query(sqlx::AssertSqlSafe(statement))
                 .execute(&mut admin)
@@ -321,7 +328,8 @@ mod tests {
         }
         drop(db);
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DROP SCHEMA \"{schema}\" CASCADE"
+            "DROP SCHEMA {} CASCADE",
+            crate::pg_schema::quote_ident(&schema)
         )))
         .execute(&mut admin)
         .await

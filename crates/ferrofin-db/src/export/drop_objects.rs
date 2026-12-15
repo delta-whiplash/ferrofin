@@ -7,6 +7,7 @@
 use sqlx::SqliteConnection;
 
 use crate::Result;
+use crate::pg_schema::quote_ident;
 
 /// One table the export removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +43,7 @@ pub(super) async fn remove(conn: &mut SqliteConnection) -> Result<DroppedObjects
     for name in names {
         let rows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM {}",
-            quoted(&name)
+            quote_ident(&name)
         )))
         .fetch_one(&mut *conn)
         .await?;
@@ -54,7 +55,7 @@ pub(super) async fn remove(conn: &mut SqliteConnection) -> Result<DroppedObjects
     for table in &tables {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP TABLE {}",
-            quoted(&table.name)
+            quote_ident(&table.name)
         )))
         .execute(&mut *conn)
         .await?;
@@ -66,16 +67,14 @@ pub(super) async fn remove(conn: &mut SqliteConnection) -> Result<DroppedObjects
     .fetch_all(&mut *conn)
     .await?;
     for index in &indexes {
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP INDEX {}", quoted(index))))
-            .execute(&mut *conn)
-            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP INDEX {}",
+            quote_ident(index)
+        )))
+        .execute(&mut *conn)
+        .await?;
     }
     Ok(DroppedObjects { tables, indexes })
-}
-
-/// `name` as an SQLite identifier, any `"` in it doubled.
-pub(super) fn quoted(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 #[cfg(test)]
@@ -83,11 +82,13 @@ mod tests {
     use sqlx::ConnectOptions as _;
     use sqlx::sqlite::SqliteConnectOptions;
 
-    use super::{DroppedTable, quoted, remove};
+    use super::{DroppedTable, remove};
+
+    use crate::pg_schema::quote_ident;
 
     #[test]
     fn a_quote_in_a_name_is_doubled() {
-        assert_eq!(quoted(r#"Ferrofin"X"#), r#""Ferrofin""X""#);
+        assert_eq!(quote_ident(r#"Ferrofin"X"#), r#""Ferrofin""X""#);
     }
 
     /// Rows are counted before any drop: dropping the parent first would
