@@ -6115,4 +6115,229 @@ mod tests {
         task.set_interval_days(0);
         assert_eq!(days(&task), 7);
     }
+
+    /// What one run of [`exercise_scheduled_library`] observed.
+    #[derive(Debug, PartialEq)]
+    struct ScheduledLibraryObservations {
+        lufs: Option<f64>,
+        peoples: Vec<(String, String)>,
+        people_map: Vec<(String, String, String)>,
+    }
+
+    /// Seeds one minimal `BaseItems` row through the neutral executor, so
+    /// the same fixture runs on SQLite and PostgreSQL.
+    async fn seed_base_item_neutral(db: &Database, id: Uuid) {
+        let mut connection = db.acquire_writer().await.expect("writer");
+        let mut insert = Sql::new(
+            r#"INSERT INTO "BaseItems"
+               ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+                "IsSeries", "IsVirtualItem", "Type")
+               VALUES (?, 0, 0, 0, 0, 0, 0, 0, 'MediaBrowser.Controller.Entities.Movie')"#,
+        );
+        insert.bind(DbValue::Text(guid_to_db(id)));
+        connection.execute(&insert).await.expect("seed item");
+    }
+
+    /// Seeds one `Peoples` row and one `PeopleBaseItemMap` row through the
+    /// neutral executor.
+    async fn seed_person_neutral(db: &Database, id: Uuid, name: &str) {
+        let mut connection = db.acquire_writer().await.expect("writer");
+        let mut insert = Sql::new(
+            r#"INSERT INTO "Peoples" ("Id", "Name", "PersonType") VALUES (?, ?, 'Actor')"#,
+        );
+        insert.bind(DbValue::Text(guid_to_db(id)));
+        insert.bind(DbValue::Text(name.to_owned()));
+        connection.execute(&insert).await.expect("seed person");
+    }
+
+    /// Seeds one person-to-item link through the neutral executor.
+    async fn seed_person_link_neutral(db: &Database, item: Uuid, person: Uuid, role: &str) {
+        let mut connection = db.acquire_writer().await.expect("writer");
+        let mut insert = Sql::new(
+            r#"INSERT INTO "PeopleBaseItemMap" ("ItemId", "PeopleId", "Role") VALUES (?, ?, ?)"#,
+        );
+        insert.bind(DbValue::Text(guid_to_db(item)));
+        insert.bind(DbValue::Text(guid_to_db(person)));
+        insert.bind(DbValue::Text(role.to_owned()));
+        connection.execute(&insert).await.expect("seed link");
+    }
+
+    /// Saves a LUFS reading and dedupes people (including a link that
+    /// collides with the survivor's), returning everything observed.
+    async fn exercise_scheduled_library(db: &Database) -> ScheduledLibraryObservations {
+        let lufs_item = Uuid::from_u128(0x5CE0_0001);
+        let item1 = Uuid::from_u128(0x5CE0_0002);
+        let item2 = Uuid::from_u128(0x5CE0_0003);
+        let (keep, dup, orphan) = (
+            Uuid::from_u128(0x5CE0_0010),
+            Uuid::from_u128(0x5CE0_0011),
+            Uuid::from_u128(0x5CE0_0012),
+        );
+        for id in [lufs_item, item1, item2] {
+            seed_base_item_neutral(db, id).await;
+        }
+        seed_person_neutral(db, keep, "John Smith").await;
+        seed_person_neutral(db, dup, "John Smith").await;
+        seed_person_neutral(db, orphan, "Ghost").await;
+        seed_person_link_neutral(db, item1, dup, "Hero").await;
+        seed_person_link_neutral(db, item2, keep, "Hero").await;
+        // Collides with the row above once re-pointed at the survivor: the
+        // merge must drop it, not fail on the pair's key.
+        seed_person_link_neutral(db, item2, dup, "Hero").await;
+
+        let media = tempfile::tempdir().expect("tempdir");
+        let audio_task = AudioNormalizationTask::new(
+            db.clone(),
+            library_manager_over(db.clone()),
+            Arc::new(FakeFolders(Vec::new())),
+            Arc::new(FakeEncoder {
+                fail_extract: false,
+            }),
+            Arc::new(FakeRunner {
+                stderr: String::new(),
+                calls: Mutex::new(Vec::new()),
+            }),
+            Arc::new(crate::FerrofinServerApplicationPaths::new(
+                media.path().join("data"),
+                media.path().join("logs"),
+                media.path().join("config"),
+                media.path().join("cache"),
+                media.path().join("web"),
+            )),
+        );
+        audio_task
+            .save_lufs(&guid_to_db(lufs_item), -21.5)
+            .await
+            .expect("save lufs");
+
+        let people_task = unwired_people_task(db, Arc::new(RecordingProviders::default()));
+        people_task
+            .dedupe_and_orphans(&TaskProgress::default())
+            .await
+            .expect("dedupe and orphans");
+
+        let mut connection = db.acquire().await.expect("acquire");
+        let mut lufs_sql = Sql::new(r#"SELECT "LUFS" FROM "BaseItems" WHERE "Id" = ?1"#);
+        lufs_sql.bind(DbValue::Text(guid_to_db(lufs_item)));
+        let lufs_rows = connection.fetch_all(&lufs_sql).await.expect("read lufs");
+        let lufs = match lufs_rows.first().and_then(|row| row.get("LUFS")) {
+            Some(DbValue::Real(value)) => Some(*value),
+            _ => None,
+        };
+        let people_rows = connection
+            .fetch_all(&Sql::new(r#"SELECT "Id", "Name" FROM "Peoples""#))
+            .await
+            .expect("read peoples");
+        let mut peoples: Vec<(String, String)> = people_rows
+            .iter()
+            .filter_map(|row| Some((row.text("Id")?.to_owned(), row.text("Name")?.to_owned())))
+            .collect();
+        peoples.sort();
+        let map_rows = connection
+            .fetch_all(&Sql::new(
+                r#"SELECT "ItemId", "PeopleId", "Role" FROM "PeopleBaseItemMap""#,
+            ))
+            .await
+            .expect("read map");
+        let mut people_map: Vec<(String, String, String)> = map_rows
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    row.text("ItemId")?.to_owned(),
+                    row.text("PeopleId")?.to_owned(),
+                    row.text("Role")?.to_owned(),
+                ))
+            })
+            .collect();
+        people_map.sort();
+        ScheduledLibraryObservations {
+            lufs,
+            peoples,
+            people_map,
+        }
+    }
+
+    /// The scheduled-library DB writes (`save_lufs`, `dedupe_and_orphans`)
+    /// run identically on SQLite and PostgreSQL.
+    #[tokio::test]
+    async fn scheduled_library_runs_on_both_backends() {
+        use ferrofin_db::executor::DbExec as _;
+        use sqlx::Connection as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
+
+        let sqlite = test_db().await;
+        let expected = exercise_scheduled_library(&sqlite).await;
+        assert_eq!(expected.lufs, Some(-21.5));
+        assert_eq!(
+            expected.peoples,
+            vec![(
+                guid_to_db(Uuid::from_u128(0x5CE0_0010)),
+                "John Smith".to_owned()
+            )],
+            "duplicate merged onto the first id, orphan removed"
+        );
+        assert_eq!(
+            expected.people_map,
+            vec![
+                (
+                    guid_to_db(Uuid::from_u128(0x5CE0_0002)),
+                    guid_to_db(Uuid::from_u128(0x5CE0_0010)),
+                    "Hero".to_owned(),
+                ),
+                (
+                    guid_to_db(Uuid::from_u128(0x5CE0_0003)),
+                    guid_to_db(Uuid::from_u128(0x5CE0_0010)),
+                    "Hero".to_owned(),
+                ),
+            ],
+            "links re-pointed at the survivor without duplicating the colliding one"
+        );
+
+        let Ok(url) = std::env::var("FERROFIN_TEST_DATABASE_URL") else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        let schema = format!(
+            "schedlib_{}_{}",
+            std::process::id(),
+            NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut admin = sqlx::PgConnection::connect(&url)
+            .await
+            .expect("admin connection");
+        for statement in [
+            format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"),
+            format!("CREATE SCHEMA \"{schema}\""),
+        ] {
+            admin
+                .execute(&Sql::new(statement))
+                .await
+                .expect("admin statement");
+        }
+        let pg_db = Database::connect_postgres_in_schema(&url, &schema)
+            .await
+            .expect("postgres database");
+        let model_db = Database::connect_in_memory().await.expect("sqlite model");
+        model_db.run_migrations().await.expect("migrate model");
+        let model = ferrofin_db::pg_schema::read_sqlite(model_db.pool())
+            .await
+            .expect("read schema");
+        {
+            let mut connection = pg_db.acquire().await.expect("acquire");
+            for statement in ferrofin_db::pg_schema::translate(&model) {
+                connection
+                    .execute(&Sql::new(statement))
+                    .await
+                    .expect("apply schema");
+            }
+        }
+        let actual = exercise_scheduled_library(&pg_db).await;
+        drop(pg_db);
+        admin
+            .execute(&Sql::new(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+            .await
+            .ok();
+        assert_eq!(expected, actual, "the scheduled-library writes agree");
+    }
 }
