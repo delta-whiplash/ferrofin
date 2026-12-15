@@ -12502,3 +12502,747 @@ mod playlist_container_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod postgres_repairs_tests {
+    //! Two-backend legs for the adoption repairs: seed the pre-repair rows
+    //! neutrally, run the repair, and assert the same post-state on SQLite
+    //! and PostgreSQL (modelled on `postgres_backend_tests`).
+
+    use ferrofin_db::Database;
+    use ferrofin_db::backend::DbDialect;
+    use ferrofin_db::dialect::Sql;
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_db::transfer::Value as DbValue;
+    use ferrofin_model::data::BaseItemKind;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::postgres_backend_tests::PostgresTest;
+
+    async fn fresh_sqlite() -> Database {
+        let db = Database::connect_in_memory().await.expect("sqlite");
+        db.run_migrations().await.expect("migrate");
+        db
+    }
+
+    async fn both<F, Fut>(exercise: F)
+    where
+        F: Fn(Database) -> Fut,
+        Fut: std::future::Future<Output = (String, i64)>,
+    {
+        let sqlite = fresh_sqlite().await;
+        let expected = exercise(sqlite).await;
+        let Some(test) = PostgresTest::new().await else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        let actual = exercise(test.db.clone()).await;
+        test.cleanup().await;
+        assert_eq!(expected, actual, "the repair agrees on both backends");
+    }
+
+    /// One seeded `BaseItems` row with the columns the repairs read.
+    #[derive(Default)]
+    struct Seed {
+        name: Option<String>,
+        path: Option<String>,
+        data: Option<String>,
+        owner: Option<Uuid>,
+        parent: Option<Uuid>,
+        series_id: Option<Uuid>,
+        season_id: Option<Uuid>,
+        series_name: Option<String>,
+        season_name: Option<String>,
+        primary: Option<Uuid>,
+        key: Option<String>,
+        extra_type: Option<i64>,
+        index_number: Option<i64>,
+        is_folder: bool,
+        date_created: Option<String>,
+        date_last_refreshed: Option<String>,
+    }
+
+    fn bind_opt(sql: &mut Sql, value: Option<String>) {
+        match value {
+            Some(value) => {
+                sql.bind(DbValue::Text(value));
+            }
+            None => {
+                sql.bind_typed(DbValue::Null, "text");
+            }
+        }
+    }
+
+    async fn seed_item_on(db: &Database, id: Uuid, kind: BaseItemKind, seed: Seed) {
+        let mut conn = db.acquire().await.expect("acquire");
+        let mut sql = Sql::new(
+            r#"INSERT INTO "BaseItems"
+               ("Id", "Type", "Name", "Path", "Data", "OwnerId", "ParentId",
+                "SeriesId", "SeasonId", "SeriesName", "SeasonName",
+                "PrimaryVersionId", "PresentationUniqueKey", "ExtraType",
+                "IndexNumber", "IsFolder", "IsInMixedFolder", "IsLocked",
+                "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem",
+                "DateCreated", "DateLastRefreshed")
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, ?, ?)"#,
+        );
+        sql.bind(DbValue::Text(guid_to_db(id)));
+        sql.bind(DbValue::Text(
+            stored_type_name(kind).expect("type name").to_owned(),
+        ));
+        bind_opt(&mut sql, seed.name);
+        bind_opt(&mut sql, seed.path);
+        bind_opt(&mut sql, seed.data);
+        bind_opt(&mut sql, seed.owner.map(guid_to_db));
+        bind_opt(&mut sql, seed.parent.map(guid_to_db));
+        bind_opt(&mut sql, seed.series_id.map(guid_to_db));
+        bind_opt(&mut sql, seed.season_id.map(guid_to_db));
+        bind_opt(&mut sql, seed.series_name);
+        bind_opt(&mut sql, seed.season_name);
+        bind_opt(&mut sql, seed.primary.map(guid_to_db));
+        bind_opt(&mut sql, seed.key);
+        match seed.extra_type {
+            Some(extra) => {
+                sql.bind(DbValue::Integer(extra));
+            }
+            None => {
+                sql.bind_typed(DbValue::Null, "bigint");
+            }
+        }
+        match seed.index_number {
+            Some(index) => {
+                sql.bind(DbValue::Integer(index));
+            }
+            None => {
+                sql.bind_typed(DbValue::Null, "bigint");
+            }
+        }
+        sql.bind(DbValue::Integer(i64::from(seed.is_folder)));
+        bind_opt(&mut sql, seed.date_created);
+        bind_opt(&mut sql, seed.date_last_refreshed);
+        conn.execute(&sql).await.expect("seed item");
+    }
+
+    #[allow(dead_code)]
+    async fn seed_user_on(db: &Database, id: Uuid, username: &str) {
+        let mut conn = db.acquire().await.expect("acquire");
+        let mut sql = Sql::new(
+            r#"INSERT INTO "Users"
+               ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
+                "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
+                "EnableNextEpisodeAutoPlay", "EnableUserPreferenceAccess",
+                "HidePlayedInLatest", "InternalId", "InvalidLoginAttemptCount",
+                "MaxActiveSessions", "MustUpdatePassword",
+                "PasswordResetProviderId", "PlayDefaultAudioTrack",
+                "RememberAudioSelections", "RememberSubtitleSelections",
+                "RowVersion", "SubtitleMode", "SyncPlayAccess", "Username", "NormalizedUsername")
+               VALUES (?, '', 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, '', 1, 1, 1, 0, 0, 0, ?, ?)"#,
+        );
+        sql.bind(DbValue::Text(guid_to_db(id)));
+        sql.bind(DbValue::Text(username.to_owned()));
+        sql.bind(DbValue::Text(
+            ferrofin_util::string_extensions::upper_invariant(username),
+        ));
+        conn.execute(&sql).await.expect("seed user");
+    }
+
+    async fn seed_link_on(db: &Database, parent: Uuid, child: Uuid, sort: i64, kind: i64) {
+        let mut conn = db.acquire().await.expect("acquire");
+        let mut sql = Sql::new(
+            r#"INSERT INTO "LinkedChildren" ("ParentId", "ChildId", "SortOrder", "ChildType")
+               VALUES (?, ?, ?, ?)"#,
+        );
+        sql.bind(DbValue::Text(guid_to_db(parent)))
+            .bind(DbValue::Text(guid_to_db(child)))
+            .bind(DbValue::Integer(sort))
+            .bind(DbValue::Integer(kind));
+        conn.execute(&sql).await.expect("seed link");
+    }
+
+    async fn text_of(db: &Database, sql: &str, id: Uuid) -> Option<String> {
+        let mut conn = db.acquire().await.expect("acquire");
+        let mut query = Sql::new(sql);
+        query.bind(DbValue::Text(guid_to_db(id)));
+        conn.fetch_all(&query)
+            .await
+            .expect("read")
+            .first()
+            .and_then(|row| {
+                row.at(0).and_then(|value| match value {
+                    DbValue::Text(text) => Some(text.clone()),
+                    _ => None,
+                })
+            })
+    }
+
+    async fn count_of(db: &Database, sql: &str, id: Uuid) -> i64 {
+        let mut conn = db.acquire().await.expect("acquire");
+        let mut query = Sql::new(sql);
+        query.bind(DbValue::Text(guid_to_db(id)));
+        conn.fetch_all(&query)
+            .await
+            .expect("count")
+            .first()
+            .and_then(|row| match row.at(0) {
+                Some(DbValue::Integer(count)) => Some(*count),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn sync_child_parent_names_repairs_on_both_backends() {
+        both(|db| async move {
+            let (series, episode) = (Uuid::from_u128(0x1001), Uuid::from_u128(0x1002));
+            seed_item_on(
+                &db,
+                series,
+                BaseItemKind::Series,
+                Seed {
+                    name: Some("New Series".into()),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            seed_item_on(
+                &db,
+                episode,
+                BaseItemKind::Episode,
+                Seed {
+                    series_id: Some(series),
+                    series_name: Some("Old Series".into()),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            let changed = sync_child_parent_names(&db).await.expect("sync");
+            let name = text_of(
+                &db,
+                r#"SELECT "SeriesName" FROM "BaseItems" WHERE "Id" = ?1"#,
+                episode,
+            )
+            .await
+            .unwrap_or_default();
+            (name, i64::try_from(changed).unwrap_or_default())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn strip_embedded_repairs_on_both_backends() {
+        both(|db| async move {
+            let playlist = Uuid::from_u128(0x1101);
+            seed_item_on(
+                &db,
+                playlist,
+                BaseItemKind::Playlist,
+                Seed {
+                    data: Some(
+                        r#"{"OpenAccess":true,"LinkedChildren":[],"ExtraIds":["x"]}"#.into(),
+                    ),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            let stripped = strip_embedded_linked_children(&db).await.expect("strip");
+            let data = text_of(
+                &db,
+                r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#,
+                playlist,
+            )
+            .await
+            .unwrap_or_default();
+            let parsed: Value = serde_json::from_str(&data).expect("json");
+            (
+                parsed.to_string(),
+                i64::try_from(stripped).unwrap_or_default(),
+            )
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn alternate_version_links_repair_on_both_backends() {
+        both(|db| async move {
+            let (primary, child) = (Uuid::from_u128(0x1201), Uuid::from_u128(0x1202));
+            for id in [primary, child] {
+                seed_item_on(&db, id, BaseItemKind::Movie, Seed::default()).await;
+            }
+            // Backfill writes the link from PrimaryVersionId; repair then
+            // points the child at the primary.
+            {
+                let mut conn = db.acquire().await.expect("acquire");
+                let mut sql =
+                    Sql::new(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?2 WHERE "Id" = ?1"#);
+                sql.bind(DbValue::Text(guid_to_db(child)))
+                    .bind(DbValue::Text(guid_to_db(primary)));
+                conn.execute(&sql).await.expect("point");
+            }
+            let backfilled = backfill_alternate_version_links(&db)
+                .await
+                .expect("backfill");
+            let (repaired, promoted) = repair_alternate_version_links(&db).await.expect("repair");
+            let point = text_of(
+                &db,
+                r#"SELECT "PrimaryVersionId" FROM "BaseItems" WHERE "Id" = ?1"#,
+                child,
+            )
+            .await
+            .unwrap_or_default();
+            let links = count_of(
+                &db,
+                r#"SELECT COUNT(*) FROM "LinkedChildren" WHERE "ChildId" = ?1"#,
+                child,
+            )
+            .await;
+            (
+                format!("{point}:{links}"),
+                i64::try_from(backfilled + repaired + promoted).unwrap_or_default(),
+            )
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rederive_adopted_versions_on_both_backends() {
+        both(|db| async move {
+            db.record_adoption("10.11.8").await.expect("record");
+            db.meta_set("rehome_local_versions_v12", "1")
+                .await
+                .expect("rehome done");
+            let (primary, child) = (Uuid::from_u128(0x1301), Uuid::from_u128(0x1302));
+            seed_item_on(&db, primary, BaseItemKind::Movie, Seed::default()).await;
+            seed_item_on(
+                &db,
+                child,
+                BaseItemKind::Movie,
+                Seed {
+                    date_last_refreshed: Some("2026-01-01 00:00:00".into()),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            seed_link_on(&db, primary, child, 0, LOCAL_ALTERNATE_VERSION).await;
+            let handed = rederive_adopted_versions(&db).await.expect("rederive");
+            let stamp = text_of(
+                &db,
+                r#"SELECT "DateLastRefreshed" FROM "BaseItems" WHERE "Id" = ?1"#,
+                child,
+            )
+            .await;
+            (
+                stamp.unwrap_or_else(|| "null".into()),
+                i64::try_from(handed).unwrap_or_default(),
+            )
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_orphaned_extras_on_both_backends() {
+        both(|db| async move {
+            let extra = Uuid::from_u128(0x1401);
+            // The placeholder row Jellyfin's seed inserts (0001) — the
+            // translated PostgreSQL schema starts empty, so seed it here.
+            let placeholder = Uuid::parse_str(PLACEHOLDER_ID).expect("placeholder");
+            if count_of(
+                &db,
+                r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#,
+                placeholder,
+            )
+            .await
+                == 0
+            {
+                seed_item_on(&db, placeholder, BaseItemKind::Folder, Seed::default()).await;
+            }
+            seed_item_on(
+                &db,
+                extra,
+                BaseItemKind::Trailer,
+                Seed {
+                    owner: Uuid::parse_str(PLACEHOLDER_ID).ok(),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            let removed = cleanup_orphaned_extras(&db).await.expect("cleanup");
+            let left = count_of(
+                &db,
+                r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#,
+                extra,
+            )
+            .await;
+            (
+                String::new(),
+                i64::try_from(removed).unwrap_or_default() + left,
+            )
+        })
+        .await;
+    }
+    #[tokio::test]
+    async fn fix_owner_reattach_repairs_on_both_backends() {
+        both(|db| async move {
+            let (extra, movie, missing) = (
+                Uuid::from_u128(0x1501),
+                Uuid::from_u128(0x1502),
+                Uuid::from_u128(0x1599),
+            );
+            seed_item_on(
+                &db,
+                movie,
+                BaseItemKind::Movie,
+                Seed {
+                    path: Some("/m/movie.mkv".into()),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            // The extra's owner is gone: seed it with FK checks off, as a
+            // deleted owner's row leaves it. One connection carries the
+            // dialect's FK-off switch.
+            {
+                let mut conn = db.acquire().await.expect("acquire");
+                let off = match conn.dialect() {
+                    DbDialect::Sqlite => "PRAGMA foreign_keys = OFF",
+                    DbDialect::Postgres => "SET session_replication_role = replica",
+                };
+                conn.execute(&Sql::new(off)).await.expect("fk off");
+                let mut sql = Sql::new(
+                    r#"INSERT INTO "BaseItems"
+                       ("Id", "Type", "Path", "OwnerId", "ExtraType",
+                        "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
+                        "IsRepeat", "IsSeries", "IsVirtualItem")
+                       VALUES (?, ?, ?, ?, 1, 0, 0, 0, 0, 0, 0, 0)"#,
+                );
+                sql.bind(DbValue::Text(guid_to_db(extra)));
+                sql.bind(DbValue::Text(
+                    stored_type_name(BaseItemKind::Trailer)
+                        .expect("type")
+                        .to_owned(),
+                ));
+                sql.bind(DbValue::Text("/m/extra.mkv".to_owned()));
+                sql.bind(DbValue::Text(guid_to_db(missing)));
+                conn.execute(&sql).await.expect("seed extra");
+                let on = match conn.dialect() {
+                    DbDialect::Sqlite => "PRAGMA foreign_keys = ON",
+                    DbDialect::Postgres => "SET session_replication_role = origin",
+                };
+                conn.execute(&Sql::new(on)).await.expect("fk on");
+            }
+            let changed = fix_owner_id_relationships(&db).await.expect("repair");
+            let owner = text_of(
+                &db,
+                r#"SELECT "OwnerId" FROM "BaseItems" WHERE "Id" = ?1"#,
+                extra,
+            )
+            .await
+            .unwrap_or_default();
+            (
+                if owner == guid_to_db(movie) {
+                    "movie".into()
+                } else {
+                    owner
+                },
+                i64::try_from(changed).unwrap_or_default(),
+            )
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn harmonize_repairs_on_both_backends() {
+        both(|db| async move {
+            let (item, user) = (Uuid::from_u128(0x1601), Uuid::from_u128(0x1602));
+            seed_user_on(&db, user, "u").await;
+            seed_item_on(&db, item, BaseItemKind::Movie, Seed::default()).await;
+            for (key, plays, date) in [("k1", 1, "2026-01-02 00:00:00"), ("k2", 5, "2026-01-01 00:00:00")] {
+                let mut conn = db.acquire().await.expect("acquire");
+                let mut sql = Sql::new(
+                    r#"INSERT INTO "UserData"
+                       ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
+                        "PlaybackPositionTicks", "Played", "LastPlayedDate")
+                       VALUES (?, ?, ?, 0, ?, 0, 1, ?)"#,
+                );
+                sql.bind(DbValue::Text(guid_to_db(item)))
+                    .bind(DbValue::Text(guid_to_db(user)))
+                    .bind(DbValue::Text(key.to_owned()))
+                    .bind(DbValue::Integer(plays))
+                    .bind(DbValue::Text(date.to_owned()));
+                conn.execute(&sql).await.expect("seed user data");
+            }
+            let rows = harmonize_conflicting_user_data(&db).await.expect("harmonize");
+            let mut conn = db.acquire().await.expect("acquire");
+            let mut sql = Sql::new(
+                r#"SELECT "PlayCount" AS "N" FROM "UserData" WHERE "ItemId" = ?1 ORDER BY "CustomDataKey""#,
+            );
+            sql.bind(DbValue::Text(guid_to_db(item)));
+            let found = conn.fetch_all(&sql).await.expect("read");
+            let plays: Vec<String> = found
+                .iter()
+                .map(|row| row.integer("N").unwrap_or_default().to_string())
+                .collect();
+            (plays.join(","), i64::try_from(rows).unwrap_or_default())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn merge_duplicate_people_on_both_backends() {
+        both(|db| async move {
+            let (keeper, dup, user) = (
+                Uuid::from_u128(0x1701),
+                Uuid::from_u128(0x1702),
+                Uuid::from_u128(0x1703),
+            );
+            seed_user_on(&db, user, "u").await;
+            for (id, name, created) in [
+                (keeper, "Alice", "2026-01-01 00:00:00"),
+                (dup, "ALICE", "2026-01-02 00:00:00"),
+            ] {
+                seed_item_on(
+                    &db,
+                    id,
+                    BaseItemKind::Person,
+                    Seed {
+                        name: Some(name.into()),
+                        date_created: Some(created.into()),
+                        ..Seed::default()
+                    },
+                )
+                .await;
+            }
+            {
+                let mut conn = db.acquire().await.expect("acquire");
+                let mut sql = Sql::new(
+                    r#"INSERT INTO "UserData"
+                       ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
+                        "PlaybackPositionTicks", "Played")
+                       VALUES (?, ?, ?, 0, 1, 0, 1)"#,
+                );
+                sql.bind(DbValue::Text(guid_to_db(dup)))
+                    .bind(DbValue::Text(guid_to_db(user)))
+                    .bind(DbValue::Text(guid_to_db(dup)));
+                conn.execute(&sql).await.expect("seed user data");
+            }
+            let merged = merge_duplicate_people(&db).await.expect("merge");
+            let dup_left = count_of(
+                &db,
+                r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#,
+                dup,
+            )
+            .await;
+            let moved = count_of(
+                &db,
+                r#"SELECT COUNT(*) FROM "UserData" WHERE "ItemId" = ?1"#,
+                keeper,
+            )
+            .await;
+            (
+                format!("{dup_left}:{moved}"),
+                i64::try_from(merged).unwrap_or_default(),
+            )
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn store_has_subtitles_repairs_on_both_backends() {
+        both(|db| async move {
+            let (with_subs, without, preset, empty) = (
+                Uuid::from_u128(0x1801),
+                Uuid::from_u128(0x1802),
+                Uuid::from_u128(0x1803),
+                Uuid::from_u128(0x1804),
+            );
+            for (id, data) in [
+                (with_subs, "{}"),
+                (without, "{}"),
+                (preset, r#"{"HasSubtitles":true}"#),
+                (empty, ""),
+            ] {
+                seed_item_on(
+                    &db,
+                    id,
+                    BaseItemKind::Movie,
+                    Seed {
+                        data: Some(data.into()),
+                        ..Seed::default()
+                    },
+                )
+                .await;
+            }
+            {
+                let mut conn = db.acquire().await.expect("acquire");
+                let mut sql = Sql::new(
+                    r#"INSERT INTO "MediaStreamInfos"
+                       ("ItemId", "StreamIndex", "StreamType", "IsDefault", "IsExternal", "IsForced")
+                       VALUES (?, 0, ?, 0, 0, 0)"#,
+                );
+                sql.bind(DbValue::Text(guid_to_db(with_subs))).bind(DbValue::Integer(i64::from(
+                    i32::from(ferrofin_db::enums::MediaStreamTypeEntity::Subtitle),
+                )));
+                conn.execute(&sql).await.expect("seed stream");
+            }
+            let stored = store_has_subtitles(&db).await.expect("store");
+            let mut flags = Vec::new();
+            for id in [with_subs, without, preset, empty] {
+                let data = text_of(&db, r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#, id)
+                    .await
+                    .unwrap_or_default();
+                let value: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
+                flags.push(
+                    value
+                        .get("HasSubtitles")
+                        .and_then(Value::as_bool)
+                        .map_or("null".to_string(), |flag| flag.to_string()),
+                );
+            }
+            (flags.join(","), i64::try_from(stored).unwrap_or_default())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn reverse_virtual_paths_repairs_on_both_backends() {
+        both(|db| async move {
+            let paths = VirtualPathExpander::from_paths(std::sync::Arc::new(
+                crate::app_paths::FerrofinServerApplicationPaths::new(
+                    "/pd", "/pd/log", "/pd/c", "/pd/k", "/pd/w",
+                ),
+            ));
+            let movie = Uuid::from_u128(0x1901);
+            seed_item_on(
+                &db,
+                movie,
+                BaseItemKind::Movie,
+                Seed {
+                    path: Some("/pd/data/x.mkv".into()),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            let rewritten = reverse_stored_virtual_paths(&db, &paths)
+                .await
+                .expect("reverse");
+            let path = text_of(
+                &db,
+                r#"SELECT "Path" FROM "BaseItems" WHERE "Id" = ?1"#,
+                movie,
+            )
+            .await
+            .unwrap_or_default();
+            (path, i64::try_from(rewritten).unwrap_or_default())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn import_membership_repairs_on_both_backends() {
+        both(|db| async move {
+            db.record_adoption("10.11.8").await.expect("record");
+            let (playlist, a, b) = (
+                Uuid::from_u128(0x1a01),
+                Uuid::from_u128(0x1a02),
+                Uuid::from_u128(0x1a03),
+            );
+            seed_item_on(&db, a, BaseItemKind::Movie, Seed::default()).await;
+            seed_item_on(
+                &db,
+                b,
+                BaseItemKind::Movie,
+                Seed {
+                    path: Some("/m/b.mkv".into()),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            seed_item_on(
+                &db,
+                playlist,
+                BaseItemKind::Playlist,
+                Seed {
+                    data: Some(format!(
+                        r#"{{"LinkedChildren":[{{"Type":"Manual","ItemId":"{}"}},{{"Type":"Manual","Path":"/m/b.mkv"}}]}}"#,
+                        a.simple()
+                    )),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            let written = import_membership_once(&db, &VirtualPathExpander::identity())
+                .await
+                .expect("import");
+            let links = count_of(
+                &db,
+                r#"SELECT COUNT(*) FROM "LinkedChildren" WHERE "ParentId" = ?1"#,
+                playlist,
+            )
+            .await;
+            (String::new(), i64::try_from(written).unwrap_or_default() + links)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn reunite_repairs_on_both_backends() {
+        both(|db| async move {
+            let (primary, stale, standalone) = (
+                Uuid::from_u128(0x1b01),
+                Uuid::from_u128(0x1b02),
+                Uuid::from_u128(0x1b03),
+            );
+            seed_item_on(
+                &db,
+                primary,
+                BaseItemKind::Movie,
+                Seed {
+                    path: Some("/m/p.mkv".into()),
+                    data: Some("{}".into()),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            seed_item_on(
+                &db,
+                stale,
+                BaseItemKind::Video,
+                Seed {
+                    path: Some("/m/v.mkv".into()),
+                    owner: Some(primary),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            seed_item_on(
+                &db,
+                standalone,
+                BaseItemKind::Movie,
+                Seed {
+                    path: Some("/m/v.mkv".into()),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            let reunited = reunite_split_versions(&db).await.expect("reunite");
+            let left = count_of(
+                &db,
+                r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#,
+                stale,
+            )
+            .await;
+            let data = text_of(
+                &db,
+                r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#,
+                primary,
+            )
+            .await
+            .unwrap_or_default();
+            let listed = data.contains("/m/v.mkv");
+            (
+                if listed { "listed".into() } else { data },
+                i64::try_from(reunited).unwrap_or_default() + left,
+            )
+        })
+        .await;
+    }
+}
