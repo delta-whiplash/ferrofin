@@ -608,4 +608,416 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got.get("c"), Some(&Some("3".to_owned())));
     }
+
+    /// What one backend observed, to compare SQLite against PostgreSQL.
+    /// Surrogate ids are zeroed (identity relations are kept as id
+    /// differences), so the observations do not depend on either backend's
+    /// starting sequence value.
+    #[derive(Debug, PartialEq, Eq)]
+    struct DisplayObservations {
+        web_default: DisplayPreferencesEntity,
+        web_reread_id_diff: i64,
+        web_updated: DisplayPreferencesEntity,
+        web_nulled: DisplayPreferencesEntity,
+        tv_default: DisplayPreferencesEntity,
+        tv_id_diff: i64,
+        other_user_default: DisplayPreferencesEntity,
+        other_user_id_diff: i64,
+        item_default: ItemDisplayPreferencesEntity,
+        item_reread_id_diff: i64,
+        item_updated: ItemDisplayPreferencesEntity,
+        item_nulled: ItemDisplayPreferencesEntity,
+        item_tv_default: ItemDisplayPreferencesEntity,
+        item_tv_id_diff: i64,
+        item_other_user_default: ItemDisplayPreferencesEntity,
+        custom_missing: Vec<(String, Option<String>)>,
+        custom_web_initial: Vec<(String, Option<String>)>,
+        custom_tv: Vec<(String, Option<String>)>,
+        custom_web_after_tv: Vec<(String, Option<String>)>,
+        custom_web_final: Vec<(String, Option<String>)>,
+        custom_tv_final: Vec<(String, Option<String>)>,
+    }
+
+    /// Inserts one `Users` row through the neutral executor (the
+    /// `test_support::seed_user` fixture is SQLite-pool-only).
+    async fn seed_user_neutral(db: &ferrofin_db::Database, id: Uuid, username: &str) {
+        let mut connection = db.acquire().await.expect("acquire");
+        let mut sql = Sql::new(
+            r#"INSERT INTO "Users"
+               ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
+                "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
+                "EnableNextEpisodeAutoPlay", "EnableUserPreferenceAccess",
+                "HidePlayedInLatest", "InternalId", "InvalidLoginAttemptCount",
+                "MaxActiveSessions", "MustUpdatePassword",
+                "PasswordResetProviderId", "PlayDefaultAudioTrack",
+                "RememberAudioSelections", "RememberSubtitleSelections",
+                "RowVersion", "SubtitleMode", "SyncPlayAccess", "Username", "NormalizedUsername")
+               VALUES (?1, '', 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, '', 1, 1, 1, 0, 0, 0, ?2, ?3)"#,
+        );
+        sql.bind(Value::Text(guid_to_db(id)));
+        sql.bind(Value::Text(username.to_owned()));
+        sql.bind(Value::Text(
+            ferrofin_util::string_extensions::upper_invariant(username),
+        ));
+        connection.execute(&sql).await.expect("insert user");
+    }
+
+    /// `DisplayPreferencesEntity` with its surrogate id zeroed, for
+    /// cross-backend comparison.
+    fn display_without_id(mut entity: DisplayPreferencesEntity) -> DisplayPreferencesEntity {
+        entity.id = 0;
+        entity
+    }
+
+    /// `ItemDisplayPreferencesEntity` with its surrogate id zeroed.
+    fn item_without_id(mut entity: ItemDisplayPreferencesEntity) -> ItemDisplayPreferencesEntity {
+        entity.id = 0;
+        entity
+    }
+
+    /// One custom-preferences map as a sorted list (the read carries no
+    /// `ORDER BY`).
+    fn sorted_custom(map: &HashMap<String, Option<String>>) -> Vec<(String, Option<String>)> {
+        let mut entries: Vec<(String, Option<String>)> = map
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    /// Saves and reads display preferences through the manager, returning
+    /// everything observed: the auto-vivified defaults on missing rows,
+    /// updates (including back to `NULL`), client- and user-scoped rows,
+    /// and the custom key/value replacement.
+    #[allow(clippy::too_many_lines)] // one linear scenario over the manager
+    async fn exercise_display_preferences(db: &ferrofin_db::Database) -> DisplayObservations {
+        let user = Uuid::from_u128(0x11CE_3001);
+        let other_user = Uuid::from_u128(0x11CE_3002);
+        let item = Uuid::from_u128(0x11CE_3003);
+        let other_item = Uuid::from_u128(0x11CE_3004);
+        seed_user_neutral(db, user, "dispref").await;
+        seed_user_neutral(db, other_user, "dispref-other").await;
+
+        let mgr = FerrofinDisplayPreferencesManager::new(db.clone());
+
+        // Missing rows auto-vivify with the Jellyfin defaults and persist:
+        // the re-read returns the same row.
+        let web_default = mgr
+            .get_display_preferences(user, item, "web")
+            .await
+            .expect("get web defaults");
+        let web_reread = mgr
+            .get_display_preferences(user, item, "web")
+            .await
+            .expect("reread web defaults");
+        let web_reread_id_diff = web_reread.id - web_default.id;
+
+        // A full update round-trips…
+        let mut updated = web_default.clone();
+        updated.chromecast_version = 1;
+        updated.dashboard_theme = Some("dark".to_owned());
+        updated.enable_next_video_info_overlay = true;
+        updated.index_by = Some(2);
+        updated.scroll_direction = 1;
+        updated.show_backdrop = false;
+        updated.show_sidebar = true;
+        updated.skip_backward_length = 11_000;
+        updated.skip_forward_length = 22_000;
+        updated.tv_home = Some("home".to_owned());
+        mgr.update_display_preferences(&updated)
+            .await
+            .expect("update web");
+        let web_updated = mgr
+            .get_display_preferences(user, item, "web")
+            .await
+            .expect("reread updated web");
+
+        // …and nullable fields can be written back to NULL.
+        let mut nulled = web_updated.clone();
+        nulled.dashboard_theme = None;
+        nulled.index_by = None;
+        nulled.tv_home = None;
+        mgr.update_display_preferences(&nulled)
+            .await
+            .expect("null out web");
+        let web_nulled = mgr
+            .get_display_preferences(user, item, "web")
+            .await
+            .expect("reread nulled web");
+
+        // Another client and another user each get their own default row,
+        // leaving the web row untouched.
+        let tv_default = mgr
+            .get_display_preferences(user, item, "tv")
+            .await
+            .expect("get tv defaults");
+        let tv_id_diff = tv_default.id - web_default.id;
+        let other_user_default = mgr
+            .get_display_preferences(other_user, item, "web")
+            .await
+            .expect("get other user defaults");
+        let other_user_id_diff = other_user_default.id - web_default.id;
+
+        // Item preferences follow the same shape: defaults on a missing
+        // row, an update, then `index_by` back to NULL.
+        let item_default = mgr
+            .get_item_display_preferences(user, item, "web")
+            .await
+            .expect("get item defaults");
+        let item_reread = mgr
+            .get_item_display_preferences(user, item, "web")
+            .await
+            .expect("reread item defaults");
+        let item_reread_id_diff = item_reread.id - item_default.id;
+
+        let mut item_updated_row = item_default.clone();
+        item_updated_row.index_by = Some(1);
+        item_updated_row.remember_indexing = true;
+        item_updated_row.remember_sorting = true;
+        item_updated_row.sort_by = "DateAdded".to_owned();
+        item_updated_row.sort_order = 1;
+        item_updated_row.view_type = 2;
+        mgr.update_item_display_preferences(&item_updated_row)
+            .await
+            .expect("update item prefs");
+        let item_updated = mgr
+            .get_item_display_preferences(user, item, "web")
+            .await
+            .expect("reread updated item prefs");
+
+        let mut item_nulled_row = item_updated.clone();
+        item_nulled_row.index_by = None;
+        mgr.update_item_display_preferences(&item_nulled_row)
+            .await
+            .expect("null item index_by");
+        let item_nulled = mgr
+            .get_item_display_preferences(user, item, "web")
+            .await
+            .expect("reread nulled item prefs");
+
+        // Client- and user-scoped item rows start from the defaults too.
+        let item_tv_default = mgr
+            .get_item_display_preferences(user, item, "tv")
+            .await
+            .expect("get tv item defaults");
+        let item_tv_id_diff = item_tv_default.id - item_default.id;
+        let item_other_user_default = mgr
+            .get_item_display_preferences(other_user, item, "web")
+            .await
+            .expect("get other user item defaults");
+
+        // Custom preferences: empty on a missing row, scoped by client,
+        // and replaced wholesale.
+        let custom_missing = sorted_custom(
+            &mgr.list_custom_item_display_preferences(user, other_item, "web")
+                .await
+                .expect("list missing custom prefs"),
+        );
+        let mut custom = HashMap::new();
+        custom.insert("a".to_owned(), Some("1".to_owned()));
+        custom.insert("b".to_owned(), None);
+        mgr.set_custom_item_display_preferences(user, item, "web", &custom)
+            .await
+            .expect("set web custom prefs");
+        let custom_web_initial = sorted_custom(
+            &mgr.list_custom_item_display_preferences(user, item, "web")
+                .await
+                .expect("list web custom prefs"),
+        );
+
+        let mut custom_tv = HashMap::new();
+        custom_tv.insert("a".to_owned(), Some("tv".to_owned()));
+        mgr.set_custom_item_display_preferences(user, item, "tv", &custom_tv)
+            .await
+            .expect("set tv custom prefs");
+        let custom_tv = sorted_custom(
+            &mgr.list_custom_item_display_preferences(user, item, "tv")
+                .await
+                .expect("list tv custom prefs"),
+        );
+        let custom_web_after_tv = sorted_custom(
+            &mgr.list_custom_item_display_preferences(user, item, "web")
+                .await
+                .expect("list web custom prefs after tv"),
+        );
+
+        let mut custom_replacement = HashMap::new();
+        custom_replacement.insert("c".to_owned(), Some("3".to_owned()));
+        mgr.set_custom_item_display_preferences(user, item, "web", &custom_replacement)
+            .await
+            .expect("replace web custom prefs");
+        let custom_web_final = sorted_custom(
+            &mgr.list_custom_item_display_preferences(user, item, "web")
+                .await
+                .expect("list replaced web custom prefs"),
+        );
+        let custom_tv_final = sorted_custom(
+            &mgr.list_custom_item_display_preferences(user, item, "tv")
+                .await
+                .expect("list tv custom prefs after replace"),
+        );
+
+        DisplayObservations {
+            web_default: display_without_id(web_default.clone()),
+            web_reread_id_diff,
+            web_updated: display_without_id(web_updated),
+            web_nulled: display_without_id(web_nulled),
+            tv_default: display_without_id(tv_default),
+            tv_id_diff,
+            other_user_default: display_without_id(other_user_default),
+            other_user_id_diff,
+            item_default: item_without_id(item_default.clone()),
+            item_reread_id_diff,
+            item_updated: item_without_id(item_updated),
+            item_nulled: item_without_id(item_nulled),
+            item_tv_default: item_without_id(item_tv_default),
+            item_tv_id_diff,
+            item_other_user_default: item_without_id(item_other_user_default),
+            custom_missing,
+            custom_web_initial,
+            custom_tv,
+            custom_web_after_tv,
+            custom_web_final,
+            custom_tv_final,
+        }
+    }
+
+    /// The display-preferences round trip runs identically on SQLite and
+    /// PostgreSQL.
+    #[allow(clippy::too_many_lines)] // one linear scenario over both backends
+    #[tokio::test]
+    async fn display_preferences_runs_on_both_backends() {
+        use ferrofin_db::Database;
+        use ferrofin_db::executor::DbExec as _;
+        use sqlx::Connection as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
+
+        let sqlite = test_db().await;
+        let expected = exercise_display_preferences(&sqlite).await;
+        assert_eq!(expected.web_reread_id_diff, 0, "the default row persists");
+        assert_eq!(expected.web_default.chromecast_version, 0);
+        assert!(!expected.web_default.enable_next_video_info_overlay);
+        assert_eq!(expected.web_default.dashboard_theme, None);
+        assert_eq!(expected.web_default.index_by, None);
+        assert_eq!(expected.web_default.tv_home, None);
+        assert!(expected.web_default.show_backdrop);
+        assert!(!expected.web_default.show_sidebar);
+        assert_eq!(expected.web_default.skip_backward_length, 10_000);
+        assert_eq!(expected.web_default.skip_forward_length, 30_000);
+        assert_eq!(
+            expected.web_updated.dashboard_theme.as_deref(),
+            Some("dark")
+        );
+        assert_eq!(expected.web_updated.tv_home.as_deref(), Some("home"));
+        assert_eq!(expected.web_updated.index_by, Some(2));
+        assert!(expected.web_updated.show_sidebar);
+        assert!(!expected.web_updated.show_backdrop);
+        assert_eq!(expected.web_updated.skip_forward_length, 22_000);
+        assert_eq!(expected.web_nulled.dashboard_theme, None);
+        assert_eq!(expected.web_nulled.index_by, None);
+        assert_eq!(expected.web_nulled.tv_home, None);
+        assert_eq!(
+            expected.web_nulled.skip_backward_length, 11_000,
+            "nulling the nullable fields keeps the rest of the update"
+        );
+        assert_ne!(expected.tv_id_diff, 0, "each client has its own row");
+        assert_ne!(expected.other_user_id_diff, 0, "each user has its own row");
+        assert_eq!(expected.tv_default.dashboard_theme, None);
+        assert_eq!(expected.other_user_default.dashboard_theme, None);
+        assert_eq!(expected.item_reread_id_diff, 0);
+        assert_eq!(expected.item_default.sort_by, "SortName");
+        assert_eq!(expected.item_default.index_by, None);
+        assert!(!expected.item_default.remember_indexing);
+        assert!(!expected.item_default.remember_sorting);
+        assert_eq!(expected.item_default.sort_order, 0);
+        assert_eq!(expected.item_default.view_type, 0);
+        assert_eq!(expected.item_updated.index_by, Some(1));
+        assert!(expected.item_updated.remember_indexing);
+        assert!(expected.item_updated.remember_sorting);
+        assert_eq!(expected.item_updated.sort_by, "DateAdded");
+        assert_eq!(expected.item_updated.sort_order, 1);
+        assert_eq!(expected.item_updated.view_type, 2);
+        assert_eq!(expected.item_nulled.index_by, None);
+        assert_eq!(expected.item_nulled.sort_by, "DateAdded");
+        assert_ne!(expected.item_tv_id_diff, 0);
+        assert_eq!(expected.item_tv_default.sort_by, "SortName");
+        assert_eq!(expected.item_other_user_default.sort_by, "SortName");
+        assert!(
+            expected.custom_missing.is_empty(),
+            "a missing custom row reads as empty"
+        );
+        assert_eq!(
+            expected.custom_web_initial,
+            vec![
+                ("a".to_owned(), Some("1".to_owned())),
+                ("b".to_owned(), None)
+            ]
+        );
+        assert_eq!(
+            expected.custom_tv,
+            vec![("a".to_owned(), Some("tv".to_owned()))],
+            "custom prefs are scoped by client"
+        );
+        assert_eq!(
+            expected.custom_web_after_tv, expected.custom_web_initial,
+            "writing the tv client leaves the web prefs alone"
+        );
+        assert_eq!(
+            expected.custom_web_final,
+            vec![("c".to_owned(), Some("3".to_owned()))],
+            "replacing wipes the previous set"
+        );
+        assert_eq!(expected.custom_tv_final, expected.custom_tv);
+
+        let Ok(url) = std::env::var("FERROFIN_TEST_DATABASE_URL") else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        let schema = format!(
+            "disppref_{}_{}",
+            std::process::id(),
+            NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut admin = sqlx::PgConnection::connect(&url)
+            .await
+            .expect("admin connection");
+        for statement in [
+            format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"),
+            format!("CREATE SCHEMA \"{schema}\""),
+        ] {
+            admin
+                .execute(&Sql::new(statement))
+                .await
+                .expect("admin statement");
+        }
+        let pg_db = Database::connect_postgres_in_schema(&url, &schema)
+            .await
+            .expect("postgres database");
+        let model_db = Database::connect_in_memory().await.expect("sqlite model");
+        model_db.run_migrations().await.expect("migrate model");
+        let model = ferrofin_db::pg_schema::read_sqlite(model_db.pool())
+            .await
+            .expect("read schema");
+        {
+            let mut connection = pg_db.acquire().await.expect("acquire");
+            for statement in ferrofin_db::pg_schema::translate(&model) {
+                connection
+                    .execute(&Sql::new(statement))
+                    .await
+                    .expect("apply schema");
+            }
+        }
+        let actual = exercise_display_preferences(&pg_db).await;
+        drop(pg_db);
+        admin
+            .execute(&Sql::new(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+            .await
+            .ok();
+        assert_eq!(
+            expected, actual,
+            "the display-preferences round trip agrees"
+        );
+    }
 }
