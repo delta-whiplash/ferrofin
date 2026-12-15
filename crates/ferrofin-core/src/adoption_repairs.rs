@@ -1402,33 +1402,90 @@ pub async fn reunite_split_versions(db: &Database) -> Result<usize, ServiceError
         return Ok(0);
     }
     let video = stored_type_name(BaseItemKind::Video).unwrap_or_default();
-    // Reads before it writes: lock first (see `Database::writer`).
+    // Reads before it writes: lock first (see `Database::begin_write`).
     let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
+        .begin_write()
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     // (stale video, standalone row, primary, path, primary's path, primary's Data)
-    let splits: Vec<(String, String, String, String, String, Option<String>)> = sqlx::query_as(
-        r#"SELECT v."Id", m."Id", p."Id", v."Path", p."Path", p."Data"
-           FROM "BaseItems" v
-           JOIN "BaseItems" p ON p."Id" = v."OwnerId"
-           JOIN "BaseItems" m ON m."Path" = v."Path" AND m."Id" <> v."Id"
-           WHERE v."Type" = ?1 AND (v."ExtraType" IS NULL OR v."ExtraType" = 0)
-             AND p."Type" <> ?1 AND p."Path" IS NOT NULL AND p."Path" <> v."Path"
-             AND (p."ExtraType" IS NULL OR p."ExtraType" = 0)
-             AND m."Type" = p."Type" AND m."OwnerId" IS NULL
-             AND (m."ExtraType" IS NULL OR m."ExtraType" = 0)
-             AND NOT EXISTS (
-               SELECT 1 FROM json_each(CASE WHEN json_valid(p."Data") THEN p."Data" ELSE '{}' END,
-                                       '$.AdditionalParts') part
-               WHERE part."value" = v."Path")
-           ORDER BY p."Id", v."Path", m."Id""#,
-    )
-    .bind(video)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(db_err)?;
+    let splits: Vec<(String, String, String, String, String, Option<String>)> = {
+        let text = match tx.dialect() {
+            ferrofin_db::backend::DbDialect::Sqlite => {
+                r#"SELECT v."Id", m."Id", p."Id", v."Path", p."Path", p."Data"
+                   FROM "BaseItems" v
+                   JOIN "BaseItems" p ON p."Id" = v."OwnerId"
+                   JOIN "BaseItems" m ON m."Path" = v."Path" AND m."Id" <> v."Id"
+                   WHERE v."Type" = ?1 AND (v."ExtraType" IS NULL OR v."ExtraType" = 0)
+                     AND p."Type" <> ?1 AND p."Path" IS NOT NULL AND p."Path" <> v."Path"
+                     AND (p."ExtraType" IS NULL OR p."ExtraType" = 0)
+                     AND m."Type" = p."Type" AND m."OwnerId" IS NULL
+                     AND (m."ExtraType" IS NULL OR m."ExtraType" = 0)
+                     AND NOT EXISTS (
+                       SELECT 1 FROM json_each(CASE WHEN json_valid(p."Data") THEN p."Data" ELSE '{}' END,
+                                               '$.AdditionalParts') part
+                       WHERE part."value" = v."Path")
+                   ORDER BY p."Id", v."Path", m."Id""#
+            }
+            ferrofin_db::backend::DbDialect::Postgres => {
+                r#"SELECT v."Id", m."Id", p."Id", v."Path", p."Path", p."Data"
+                   FROM "BaseItems" v
+                   JOIN "BaseItems" p ON p."Id" = v."OwnerId"
+                   JOIN "BaseItems" m ON m."Path" = v."Path" AND m."Id" <> v."Id"
+                   WHERE v."Type" = ?1 AND (v."ExtraType" IS NULL OR v."ExtraType" = 0)
+                     AND p."Type" <> ?1 AND p."Path" IS NOT NULL AND p."Path" <> v."Path"
+                     AND (p."ExtraType" IS NULL OR p."ExtraType" = 0)
+                     AND m."Type" = p."Type" AND m."OwnerId" IS NULL
+                     AND (m."ExtraType" IS NULL OR m."ExtraType" = 0)
+                     AND NOT EXISTS (
+                       SELECT 1 FROM jsonb_array_elements_text(
+                         CASE WHEN p."Data" ~ '^\s*[\{\[]'
+                              THEN p."Data"::jsonb -> 'AdditionalParts'
+                              ELSE '[]'::jsonb END) AS part(value)
+                       WHERE part."value" = v."Path")
+                   ORDER BY p."Id", v."Path", m."Id""#
+            }
+        };
+        let mut sql = Sql::new(text);
+        sql.bind(DbValue::Text(video.to_owned()));
+        tx.fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .map(|row| {
+                (
+                    row.text("Id").unwrap_or_default().to_owned(),
+                    row.at(1)
+                        .and_then(|v| match v {
+                            DbValue::Text(t) => Some(t.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default(),
+                    row.at(2)
+                        .and_then(|v| match v {
+                            DbValue::Text(t) => Some(t.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default(),
+                    row.at(3)
+                        .and_then(|v| match v {
+                            DbValue::Text(t) => Some(t.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default(),
+                    row.at(4)
+                        .and_then(|v| match v {
+                            DbValue::Text(t) => Some(t.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default(),
+                    row.at(5).and_then(|v| match v {
+                        DbValue::Text(t) => Some(t.clone()),
+                        _ => None,
+                    }),
+                )
+            })
+            .collect()
+    };
     let mut folded: BTreeSet<String> = BTreeSet::new();
     let mut gone: Vec<DeletedRow> = Vec::new();
     let mut lists: BTreeMap<String, (Option<String>, Vec<String>)> = BTreeMap::new();
@@ -1466,15 +1523,18 @@ pub async fn reunite_split_versions(db: &Database) -> Result<usize, ServiceError
             }
         }
         data["LocalAlternateVersions"] = serde_json::Value::Array(versions);
-        sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
-            .bind(&primary)
-            .bind(data.to_string())
-            .execute(&mut *tx)
+        let mut update = Sql::new(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#);
+        update
+            .bind(DbValue::Text(primary.clone()))
+            .bind(DbValue::Text(data.to_string()));
+        tx.execute(&update)
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
     }
     note_deleted_rows(&mut tx, gone).await?;
-    tx.commit().await.map_err(db_err)?;
+    tx.commit()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     done(db, KEY).await?;
     Ok(folded.len())
 }
@@ -1561,13 +1621,28 @@ pub async fn repair_alternate_version_links(db: &Database) -> Result<(usize, usi
     if !once(db, KEY).await? {
         return Ok((0, 0));
     }
-    let links: Vec<(String, String, i64)> = sqlx::query_as(
-        r#"SELECT "ParentId", "ChildId", "ChildType" FROM "LinkedChildren"
-           WHERE "ChildType" IN (2, 3) ORDER BY "ChildId", "ChildType", "ParentId""#,
-    )
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)?;
+    let links: Vec<(String, String, i64)> = {
+        let mut connection = db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        connection
+            .fetch_all(&Sql::new(
+                r#"SELECT "ParentId", "ChildId", "ChildType" FROM "LinkedChildren"
+                   WHERE "ChildType" IN (2, 3) ORDER BY "ChildId", "ChildType", "ParentId""#,
+            ))
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .map(|row| {
+                (
+                    row.text("ParentId").unwrap_or_default().to_owned(),
+                    row.text("ChildId").unwrap_or_default().to_owned(),
+                    row.integer("ChildType").unwrap_or_default(),
+                )
+            })
+            .collect()
+    };
     // Local(2) beats Linked(3) for a child under two parents — the ORDER BY
     // puts it first, so the first row per child wins.
     let mut primary_by_child: BTreeMap<Uuid, Uuid> = BTreeMap::new();
@@ -1596,26 +1671,28 @@ pub async fn repair_alternate_version_links(db: &Database) -> Result<(usize, usi
         .collect();
     item_ids.sort_unstable();
     item_ids.dedup();
-    // Reads before it writes: lock first (see `Database::writer`).
+    // Reads before it writes: lock first (see `Database::begin_write`).
     let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
+        .begin_write()
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     let (mut repaired, mut promoted) = (0usize, 0usize);
     for id in item_ids {
-        let Some((primary_version_id, key, owner_id)) =
-            sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>)>(
-                r#"SELECT "PrimaryVersionId", "PresentationUniqueKey", "OwnerId"
-                   FROM "BaseItems" WHERE "Id" = ?1"#,
-            )
-            .bind(guid_to_db(id))
-            .fetch_optional(&mut *tx)
+        let mut read = Sql::new(
+            r#"SELECT "PrimaryVersionId", "PresentationUniqueKey", "OwnerId"
+               FROM "BaseItems" WHERE "Id" = ?1"#,
+        );
+        read.bind(DbValue::Text(guid_to_db(id)));
+        let read_rows = tx
+            .fetch_all(&read)
             .await
-            .map_err(db_err)?
-        else {
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let Some(row) = read_rows.first() else {
             continue;
         };
+        let primary_version_id = row.text("PrimaryVersionId").map(str::to_owned);
+        let key = row.text("PresentationUniqueKey").map(str::to_owned);
+        let owner_id = row.text("OwnerId").map(str::to_owned);
         let stored_primary = primary_version_id
             .as_deref()
             .and_then(|p| Uuid::parse_str(p).ok());
@@ -1644,34 +1721,43 @@ pub async fn repair_alternate_version_links(db: &Database) -> Result<(usize, usi
             promoted += 1;
         }
     }
-    sqlx::query(
+    let mut meta = Sql::new(
         r#"INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, '1')
            ON CONFLICT("Key") DO UPDATE SET "Value" = '1'"#,
-    )
-    .bind(KEY)
-    .execute(&mut *tx)
-    .await
-    .map_err(db_err)?;
-    tx.commit().await.map_err(db_err)?;
+    );
+    meta.bind(DbValue::Text(KEY.to_owned()));
+    tx.execute(&meta)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok((repaired, promoted))
 }
 
 async fn set_primary(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut dyn DbExec,
     id: Uuid,
     primary: Option<Uuid>,
     key: &str,
 ) -> Result<(), ServiceError> {
-    sqlx::query(
+    let mut sql = Sql::new(
         r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?2, "PresentationUniqueKey" = ?3
            WHERE "Id" = ?1"#,
-    )
-    .bind(guid_to_db(id))
-    .bind(primary.map(guid_to_db))
-    .bind(key)
-    .execute(tx)
-    .await
-    .map_err(db_err)?;
+    );
+    sql.bind(DbValue::Text(guid_to_db(id)));
+    match primary.map(guid_to_db) {
+        Some(primary) => {
+            sql.bind(DbValue::Text(primary));
+        }
+        None => {
+            sql.bind_typed(DbValue::Null, "text");
+        }
+    }
+    sql.bind(DbValue::Text(key.to_owned()));
+    tx.execute(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 
@@ -1754,19 +1840,74 @@ pub async fn strip_embedded_linked_children(db: &Database) -> Result<u64, Servic
     if !once(db, KEY).await? {
         return Ok(0);
     }
-    let updated = sqlx::query(
-        r#"UPDATE "BaseItems"
-           SET "Data" = json_remove("Data", '$.LinkedChildren', '$.ExtraIds', '$.SupportsExternalTransfer')
-           WHERE "Data" IS NOT NULL
-             AND json_valid("Data") = 1
-             AND ("Data" LIKE '%"LinkedChildren"%'
-               OR "Data" LIKE '%"ExtraIds"%'
-               OR "Data" LIKE '%"SupportsExternalTransfer"%')"#,
-    )
-    .execute(db.writer())
-    .await
-    .map_err(db_err)?
-    .rows_affected();
+    let updated = {
+        let mut connection = db
+            .acquire_writer()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        match connection.dialect() {
+            ferrofin_db::backend::DbDialect::Sqlite => connection
+                .execute(&Sql::new(
+                    r#"UPDATE "BaseItems"
+                       SET "Data" = json_remove("Data", '$.LinkedChildren', '$.ExtraIds', '$.SupportsExternalTransfer')
+                       WHERE "Data" IS NOT NULL
+                         AND json_valid("Data") = 1
+                         AND ("Data" LIKE '%"LinkedChildren"%'
+                           OR "Data" LIKE '%"ExtraIds"%'
+                           OR "Data" LIKE '%"SupportsExternalTransfer"%')"#,
+                ))
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?,
+            ferrofin_db::backend::DbDialect::Postgres => {
+                // No json_remove: strip in Rust so the surviving JSON text is
+                // byte-identical to SQLite's (jsonb would respell it).
+                let candidates = connection
+                    .fetch_all(&Sql::new(
+                        r#"SELECT "Id", "Data" FROM "BaseItems"
+                           WHERE "Data" IS NOT NULL
+                             AND (position('"LinkedChildren"' in "Data") > 0
+                               OR position('"ExtraIds"' in "Data") > 0
+                               OR position('"SupportsExternalTransfer"' in "Data") > 0)"#,
+                    ))
+                    .await
+                    .map_err(|e| ServiceError::Backend(e.to_string()))?
+                    .iter()
+                    .filter_map(|row| {
+                        Some((
+                            row.text("Id")?.to_owned(),
+                            row.text("Data")?.to_owned(),
+                        ))
+                    })
+                    .collect::<Vec<_>>();
+                let mut updated = 0u64;
+                for (id, data) in candidates {
+                    let Ok(mut value) = serde_json::from_str::<Value>(&data) else {
+                        continue;
+                    };
+                    let Some(object) = value.as_object_mut() else {
+                        continue;
+                    };
+                    let mut removed = false;
+                    for key in ["LinkedChildren", "ExtraIds", "SupportsExternalTransfer"] {
+                        removed |= object.remove(key).is_some();
+                    }
+                    if !removed {
+                        continue;
+                    }
+                    let mut update =
+                        Sql::new(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#);
+                    update
+                        .bind(DbValue::Text(id))
+                        .bind(DbValue::Text(value.to_string()));
+                    updated += connection
+                        .execute(&update)
+                        .await
+                        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+                }
+                updated
+            }
+        }
+    };
     done(db, KEY).await?;
     Ok(updated)
 }
