@@ -128,20 +128,28 @@ impl LinkedChildrenService for FerrofinLinkedChildrenService {
         // (`?1`) and anonymous placeholders in one statement, and this query
         // builds a dynamic `IN (?, …)` list.
         let mut sql =
-            String::from(r#"SELECT * FROM "BaseItems" WHERE "Type" = ? AND "CleanName" IN ("#);
+            Sql::new(r#"SELECT * FROM "BaseItems" WHERE "Type" = ? AND "CleanName" IN ("#);
         for i in 0..clean_names.len() {
             if i > 0 {
-                sql.push_str(", ");
+                sql.push(", ");
             }
-            sql.push('?');
+            sql.push("?");
         }
-        sql.push(')');
-        let mut query =
-            sqlx::query_as::<_, BaseItemEntity>(sqlx::AssertSqlSafe(sql)).bind(artist_type);
+        sql.push(")");
+        sql.bind(DbValue::Text(artist_type.to_owned()));
         for name in &clean_names {
-            query = query.bind(name.clone());
+            sql.bind(DbValue::Text(name.clone()));
         }
-        let rows = query.fetch_all(self.db.pool()).await.map_err(db_err)?;
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let db_rows = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let rows: Vec<BaseItemEntity> = db_rows.iter().map(BaseItemEntity::from_db_row).collect();
 
         let mut by_clean: HashMap<&str, Vec<BaseItemEntity>> = HashMap::new();
         for row in &rows {
