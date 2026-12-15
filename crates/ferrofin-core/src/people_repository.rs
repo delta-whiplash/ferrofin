@@ -376,7 +376,7 @@ impl FerrofinPeopleRepository {
         let ids: Vec<&String> = candidates.iter().flatten().collect();
         let mut stored: HashSet<String> = HashSet::new();
         for binds in ferrofin_db::padded_in_chunks(&ids) {
-            let mut sql = Sql::new(person_items_by_ids_sql(binds.len()));
+            let mut sql = Sql::new(person_items_by_ids_sql(binds.len(), conn.dialect()));
             sql.bind(Value::Text(PERSON_TYPE_NAME.to_owned()));
             for id in binds {
                 sql.bind(Value::Text((*id).clone()));
@@ -1322,9 +1322,14 @@ fn peoples_by_names_sql(count: usize, dialect: DbDialect) -> String {
 /// The stored items of type `?1` among `count` ids (`?2`…). `+"Type"` keeps
 /// the read on the primary key, one seek per id; it comes first so the text
 /// differs from other id reads, which `scan_statements` counts by prefix.
-fn person_items_by_ids_sql(count: usize) -> String {
+/// PostgreSQL has no unary `+` on text, so the pin is SQLite-only.
+fn person_items_by_ids_sql(count: usize, dialect: DbDialect) -> String {
+    let pin: &str = match dialect {
+        DbDialect::Sqlite => "+",
+        DbDialect::Postgres => "",
+    };
     format!(
-        r#"SELECT "Id" FROM "BaseItems" WHERE +"Type" = ?1 AND "Id" IN ({})"#,
+        r#"SELECT "Id" FROM "BaseItems" WHERE {pin}"Type" = ?1 AND "Id" IN ({})"#,
         ferrofin_db::numbered_placeholders(2..=count + 1)
     )
 }
@@ -5802,7 +5807,10 @@ mod tests {
                 super::peoples_by_names_sql(4, ferrofin_db::backend::DbDialect::Sqlite),
                 "FerrofinIX_Peoples_NameNoCase_Cover",
             ),
-            (super::person_items_by_ids_sql(4), "(Id=?)"),
+            (
+                super::person_items_by_ids_sql(4, ferrofin_db::backend::DbDialect::Sqlite),
+                "(Id=?)",
+            ),
             (
                 super::person_items_by_clean_names_sql(4),
                 "Type=? AND CleanName=?",
@@ -5888,5 +5896,413 @@ mod tests {
             rows[0].0, PERSON_TYPE_NAME,
             "the stored row was kept: {rows:?}"
         );
+    }
+
+    /// One people lifecycle on whichever backend `db` is, as observations the
+    /// two backends must agree on verbatim: credits written and read back
+    /// (item-scoped and batch), the by-name listing under its name-range,
+    /// substring and type filters (non-ASCII name included), paging past the
+    /// end, a rename that drops the uncredited rows, the metadata write, the
+    /// partition read, and — through an identity-wired repository — the
+    /// id-unification collapse, item creation and SortName repair.
+    #[allow(clippy::too_many_lines)] // one linear scenario over the repository
+    async fn exercise_people_lifecycle(db: &ferrofin_db::Database) -> Vec<String> {
+        use ferrofin_db::dialect::Sql as NeutralSql;
+        use ferrofin_db::transfer::Value as NeutralValue;
+
+        let mut out: Vec<String> = Vec::new();
+        let mut note = |label: &str, value: String| out.push(format!("{label}: {value}"));
+
+        let movie = Uuid::from_u128(0xC001);
+        let mut conn = db.acquire_writer().await.expect("writer");
+        let mut insert_item = NeutralSql::new(
+            r#"INSERT INTO "BaseItems"
+               ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+                "IsSeries", "IsVirtualItem", "Type")
+               VALUES (?, 0, 0, 0, 0, 0, 0, 0, ?)"#,
+        );
+        insert_item
+            .bind(NeutralValue::Text(guid_to_db(movie)))
+            .bind(NeutralValue::Text("Movie".to_owned()));
+        conn.execute(&insert_item).await.expect("movie");
+        drop(conn);
+
+        let repo = FerrofinPeopleRepository::new(db.clone());
+        let cast = [
+            PeopleEntity {
+                name: "Alice".to_owned(),
+                person_type: Some("Actor".to_owned()),
+                role: Some("Hero".to_owned()),
+                sort_order: Some(1),
+                ..PeopleEntity::default()
+            },
+            PeopleEntity {
+                name: "Élodie".to_owned(),
+                person_type: Some("Director".to_owned()),
+                role: Some("Maker".to_owned()),
+                ..PeopleEntity::default()
+            },
+            PeopleEntity {
+                name: "bob".to_owned(),
+                person_type: Some("Actor".to_owned()),
+                ..PeopleEntity::default()
+            },
+        ];
+        let written = repo
+            .update_people(movie, &cast)
+            .await
+            .expect("write credits");
+        note("written", written.len().to_string());
+        note(
+            "written needs details",
+            written
+                .iter()
+                .map(|w| w.needs_details.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+
+        let scoped = repo
+            .get_people(&InternalPeopleQuery {
+                item_id: movie,
+                ..Default::default()
+            })
+            .await
+            .expect("item people");
+        note(
+            "item people",
+            scoped
+                .items
+                .iter()
+                .map(|p| format!("{}|{:?}|{:?}", p.name, p.role, p.sort_order))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        note("item total", scoped.total_record_count.to_string());
+
+        let batch = repo.get_people_batch(&[movie]).await.expect("batch");
+        note(
+            "batch",
+            batch[&movie]
+                .iter()
+                .map(|p| format!("{}|{:?}", p.name, p.role))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+
+        let by_name = |filter: InternalPeopleQuery| filter;
+        // A Vec, not an array literal: twelve whole filters on the stack
+        // would trip clippy's local-array ceiling.
+        for (label, filter) in vec![
+            (
+                "all",
+                by_name(InternalPeopleQuery {
+                    must_have_item: true,
+                    ..Default::default()
+                }),
+            ),
+            (
+                "contains ALI",
+                by_name(InternalPeopleQuery {
+                    must_have_item: true,
+                    name_contains: Some("ALI".to_owned()),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "contains élo",
+                by_name(InternalPeopleQuery {
+                    must_have_item: true,
+                    name_contains: Some("élo".to_owned()),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "prefix ÉL",
+                by_name(InternalPeopleQuery {
+                    must_have_item: true,
+                    name_starts_with: Some("ÉL".to_owned()),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "prefix b",
+                by_name(InternalPeopleQuery {
+                    must_have_item: true,
+                    name_starts_with: Some("b".to_owned()),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "less than C",
+                by_name(InternalPeopleQuery {
+                    must_have_item: true,
+                    name_less_than: Some("C".to_owned()),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "at or past B",
+                by_name(InternalPeopleQuery {
+                    must_have_item: true,
+                    name_starts_with_or_greater: Some("B".to_owned()),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "actors",
+                by_name(InternalPeopleQuery {
+                    must_have_item: true,
+                    person_types: vec!["Actor".to_owned()],
+                    ..Default::default()
+                }),
+            ),
+            (
+                "not actors",
+                by_name(InternalPeopleQuery {
+                    must_have_item: true,
+                    exclude_person_types: vec!["Actor".to_owned()],
+                    ..Default::default()
+                }),
+            ),
+            (
+                "page 2 of 2",
+                by_name(InternalPeopleQuery {
+                    must_have_item: true,
+                    limit: 2,
+                    start_index: Some(2),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "past the end",
+                by_name(InternalPeopleQuery {
+                    must_have_item: true,
+                    start_index: Some(9),
+                    limit: 2,
+                    ..Default::default()
+                }),
+            ),
+            (
+                "contains past the end",
+                by_name(InternalPeopleQuery {
+                    must_have_item: true,
+                    name_contains: Some("o".to_owned()),
+                    start_index: Some(9),
+                    limit: 2,
+                    ..Default::default()
+                }),
+            ),
+        ] {
+            let page = repo.get_people(&filter).await.expect("by-name page");
+            note(
+                label,
+                format!(
+                    "total={} [{}]",
+                    page.total_record_count,
+                    page.items
+                        .iter()
+                        .map(|p| p.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            );
+        }
+        note(
+            "names",
+            repo.get_people_names(&InternalPeopleQuery {
+                must_have_item: true,
+                ..Default::default()
+            })
+            .await
+            .expect("names")
+            .join(", "),
+        );
+
+        // Rename: Alice becomes Alicia; the uncredited rows are deleted.
+        repo.update_people(
+            movie,
+            &[PeopleEntity {
+                name: "Alicia".to_owned(),
+                person_type: Some("Actor".to_owned()),
+                role: Some("Lead".to_owned()),
+                ..PeopleEntity::default()
+            }],
+        )
+        .await
+        .expect("rename credits");
+        let after = repo
+            .get_people(&InternalPeopleQuery {
+                must_have_item: true,
+                ..Default::default()
+            })
+            .await
+            .expect("after rename");
+        note(
+            "after rename",
+            format!(
+                "total={} [{}]",
+                after.total_record_count,
+                after
+                    .items
+                    .iter()
+                    .map(|p| p.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
+        let mut conn = db.acquire().await.expect("acquire");
+        let rows = conn
+            .fetch_all(&NeutralSql::new(r#"SELECT COUNT(*) AS "N" FROM "Peoples""#))
+            .await
+            .expect("count");
+        note(
+            "people rows",
+            rows[0].integer("N").unwrap_or_default().to_string(),
+        );
+
+        // The metadata write lands on Alicia's Person item. The held
+        // connection is dropped first: an in-memory pool has exactly one.
+        drop(conn);
+        let alicia = after.items[0].clone();
+        let alicia_id = Uuid::parse_str(&alicia.id).expect("person id");
+        repo.set_person_metadata(
+            alicia_id,
+            PersonMetadata {
+                overview: Some("A biography.".to_owned()),
+                premiere_date: None,
+                end_date: None,
+                birthplace: Some("Paris".to_owned()),
+            },
+        )
+        .await
+        .expect("metadata");
+        let mut conn = db.acquire().await.expect("acquire");
+        let mut read = NeutralSql::new(
+            r#"SELECT "Overview", "ProductionLocations" FROM "BaseItems" WHERE "Id" = ?"#,
+        );
+        read.bind(NeutralValue::Text(guid_to_db(alicia_id)));
+        let rows = conn.fetch_all(&read).await.expect("read metadata");
+        note(
+            "metadata",
+            format!(
+                "{:?}|{:?}",
+                rows[0].text("Overview"),
+                rows[0].text("ProductionLocations")
+            ),
+        );
+        drop(conn);
+        note(
+            "found ids",
+            repo.find_person_item_ids(&["Alicia".to_owned(), "Nobody".to_owned()])
+                .await
+                .expect("find ids")
+                .iter()
+                .map(|id| id.is_some().to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+
+        let partition = repo.partition_person_items().await.expect("partition");
+        let mut dead: Vec<String> = partition
+            .dead
+            .iter()
+            .filter_map(|p| p.name.clone())
+            .collect();
+        dead.sort();
+        note("partition dead", dead.join(", "));
+        note("partition new", partition.new_names.join(", "));
+        note("partition locked", partition.locked.to_string());
+
+        // Through an identity-wired repository: collapse onto the derived ids,
+        // create a missing item, then repair a cleared SortName.
+        let identity_repo = FerrofinPeopleRepository::new(db.clone()).with_identity(
+            crate::item_type_lookup::IdDerivation::Jellyfin {
+                program_data_path: Some("/data".to_owned()),
+            },
+            "/data/metadata/People".to_owned(),
+        );
+        let collapsed = identity_repo
+            .unify_person_identities()
+            .await
+            .expect("unify");
+        note("collapsed", collapsed.to_string());
+        let collapsed_again = identity_repo
+            .unify_person_identities()
+            .await
+            .expect("unify again");
+        note("collapsed again", collapsed_again.to_string());
+        let created = identity_repo
+            .create_person_items(&["New Person".to_owned()])
+            .await
+            .expect("create items");
+        note("created", created.to_string());
+        let created_again = identity_repo
+            .create_person_items(&["New Person".to_owned()])
+            .await
+            .expect("create again");
+        note("created again", created_again.to_string());
+
+        let mut conn = db.acquire_writer().await.expect("writer");
+        conn.execute(&NeutralSql::new(
+            r#"UPDATE "BaseItems" SET "SortName" = NULL WHERE "Name" = 'Alicia'"#,
+        ))
+        .await
+        .expect("clear sort name");
+        drop(conn);
+        let repaired = identity_repo.repair_person_items().await.expect("repair");
+        note("repaired", repaired.to_string());
+
+        let mut conn = db.acquire().await.expect("acquire");
+        let mut by_type = NeutralSql::new(
+            r#"SELECT "Name", "SortName" FROM "BaseItems" WHERE "Type" = ? ORDER BY "Name""#,
+        );
+        by_type.bind(NeutralValue::Text(PERSON_TYPE_NAME.to_owned()));
+        let rows = conn.fetch_all(&by_type).await.expect("person items");
+        // Sorted in Rust: this read's own ORDER BY is a test query, and the
+        // backends sort text differently (PG-15) — the rows must agree, not
+        // the collations.
+        let mut items: Vec<String> = rows
+            .iter()
+            .map(|r| {
+                format!(
+                    "{}|{:?}",
+                    r.text("Name").unwrap_or_default(),
+                    r.text("SortName")
+                )
+            })
+            .collect();
+        items.sort();
+        note("person items", items.join(", "));
+        out
+    }
+
+    /// The people repository answers the same on both backends: credit writes
+    /// and reads, by-name filters (substring, prefix, range, types, paging)
+    /// over a non-ASCII name, counts past the end, a rename dropping
+    /// uncredited rows, the metadata write, the partition read, and the
+    /// identity collapse/create/repair passes.
+    #[tokio::test]
+    async fn people_lifecycle_runs_on_both_backends() {
+        use crate::postgres_backend_tests::PostgresTest;
+
+        let sqlite = test_db().await;
+        let expected = Box::pin(exercise_people_lifecycle(&sqlite)).await;
+        assert!(
+            expected.contains(&"contains élo: total=1 [Élodie]".to_owned()),
+            "the non-ASCII substring filter matched on SQLite: {expected:?}"
+        );
+        assert!(
+            expected.contains(&"collapsed: 4".to_owned()),
+            "four pre-unification items collapsed: {expected:?}"
+        );
+
+        let Some(test) = PostgresTest::new().await else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        let actual = Box::pin(exercise_people_lifecycle(&test.db)).await;
+        test.cleanup().await;
+        assert_eq!(expected, actual, "people answer the same on both backends");
     }
 }
