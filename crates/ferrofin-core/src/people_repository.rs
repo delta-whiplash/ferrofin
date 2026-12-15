@@ -1446,6 +1446,8 @@ fn push_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalPeopleQuery, 
         qb.push_bind(i64::from(max_order));
         qb.push(")");
     }
+    // PG note: ferrofin_{upper,lower}_invariant are locale upper()/lower() on
+    // PostgreSQL; non-ASCII divergence documented in ferrofin-db pg_schema.rs.
     if let Some(contains) = filter
         .name_contains
         .as_ref()

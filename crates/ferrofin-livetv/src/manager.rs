@@ -8423,7 +8423,8 @@ fn push_program_filters(
     {
         // Upstream compares the item's CleanName with `GetCleanValue(name)`
         // (`TranslateQuery.cs:476-477`); the guide cache has no cleaned
-        // column, so the title is cleaned here.
+        // column, so the title is cleaned here. PG note: the PG form cannot
+        // strip diacritics — divergence documented in ferrofin-db pg_schema.rs.
         push_separator(qb, &mut first);
         qb.push(r#"ferrofin_clean_value(p."Title") = "#)
             .push_bind(ferrofin_util::string_extensions::get_clean_value(name));
@@ -8492,7 +8493,8 @@ fn push_program_genres(
     if !query.genres.is_empty() {
         // `Genres` holds the XMLTV `<category>` list as a JSON array; upstream
         // matches any one of the requested genres by clean value
-        // (`TranslateQuery.cs:658-662`).
+        // (`TranslateQuery.cs:658-662`). PG note: ferrofin_clean_value's PG
+        // form cannot strip diacritics — see ferrofin-db pg_schema.rs.
         push_separator(qb, first);
         qb.push(format!(
             r#"EXISTS (SELECT 1 FROM {} WHERE ferrofin_clean_value("value") IN ("#,

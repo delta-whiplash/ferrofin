@@ -1938,6 +1938,8 @@ fn append_name_predicates<S: QuerySink>(
 
     if let Some(contains) = non_blank(filter.name_contains.as_ref()) {
         let clean = format!("%{}%", get_clean_value(contains).trim_matches('%'));
+        // PG note: ferrofin_lower_invariant is locale lower() on PostgreSQL;
+        // non-ASCII divergence documented in ferrofin-db pg_schema.rs.
         sink.push(r#" AND (bi."CleanName" LIKE "#)
             .push_bind_owned(clean)
             .push(r#" OR ferrofin_lower_invariant(bi."OriginalTitle") LIKE "#)
@@ -1962,7 +1964,9 @@ fn append_name_predicates<S: QuerySink>(
 /// wildcard, and its `LIKE` is the literal contains upstream's `Contains` is
 /// (both sides lower-cased). The `OriginalTitle` side lower-cases both sides
 /// (Unicode), where upstream's SQLite `LIKE` folds ASCII case only; that
-/// difference is kept and recorded in the divergence lists.
+/// difference is kept and recorded in the divergence lists. On PostgreSQL the
+/// fold is locale `lower()` (see ferrofin-db `pg_schema.rs`), a further
+/// non-ASCII divergence from the SQLite fold.
 pub(crate) fn push_search_term<S: QuerySink>(sink: &mut S, term: &str) {
     sink.push(r#" AND (bi."CleanName" LIKE "#)
         .push_bind_owned(format!("%{}%", get_clean_value(term)))
