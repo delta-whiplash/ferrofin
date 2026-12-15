@@ -575,7 +575,7 @@ mod tests {
             end_hour: 10.5,
             ..Default::default()
         };
-        crate::access_schedule_repository::replace(db.writer(), &guid_to_db(id), &[schedule])
+        crate::access_schedule_repository::replace(&db, &guid_to_db(id), &[schedule])
             .await
             .unwrap();
         let local = chrono::NaiveDate::from_ymd_opt(2026, 10, 5)
