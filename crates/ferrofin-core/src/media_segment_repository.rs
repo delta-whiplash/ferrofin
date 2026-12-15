@@ -6,7 +6,9 @@
 //! (migration 0052); without it each one scanned the whole table (gl-1409).
 
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::transfer::Value as DbValue;
 use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentType};
 use ferrofin_traits::error::ServiceError;
 use uuid::Uuid;
@@ -61,33 +63,31 @@ pub(crate) async fn replace_rows(
         ));
     }
     let delete = replace_delete_sql(type_filter.is_some());
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db.begin().await.map_err(|e| db_err(e.into()))?;
     for namespace in namespaces {
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(delete.clone()))
-            .bind(guid_to_db(item))
-            .bind(namespace);
+        let mut statement = Sql::new(delete.clone());
+        statement.bind(DbValue::Text(guid_to_db(item)));
+        statement.bind(DbValue::Text(namespace.clone()));
         if let Some(kind) = type_filter {
-            query = query.bind(kind.json_value());
+            statement.bind(DbValue::Integer(i64::from(kind.json_value())));
         }
-        query.execute(&mut *tx).await.map_err(db_err)?;
+        tx.execute(&statement).await.map_err(|e| db_err(e.into()))?;
     }
     for segment in segments {
-        sqlx::query(
+        let mut statement = Sql::new(
             r#"INSERT INTO "MediaSegments"
                ("Id", "EndTicks", "ItemId", "SegmentProviderId", "StartTicks", "Type")
                VALUES (?1, ?2, ?3, ?4, ?5, ?6)"#,
-        )
-        .bind(guid_to_db(segment.id))
-        .bind(segment.end_ticks)
-        .bind(guid_to_db(segment.item_id))
-        .bind(provider_id)
-        .bind(segment.start_ticks)
-        .bind(segment.type_.json_value())
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        );
+        statement.bind(DbValue::Text(guid_to_db(segment.id)));
+        statement.bind(DbValue::Integer(segment.end_ticks));
+        statement.bind(DbValue::Text(guid_to_db(segment.item_id)));
+        statement.bind(DbValue::Text(provider_id.to_owned()));
+        statement.bind(DbValue::Integer(segment.start_ticks));
+        statement.bind(DbValue::Integer(i64::from(segment.type_.json_value())));
+        tx.execute(&statement).await.map_err(|e| db_err(e.into()))?;
     }
-    tx.commit().await.map_err(db_err)
+    tx.commit().await.map_err(|e| db_err(e.into()))
 }
 
 /// Deletes every item's rows stored under each of `namespaces` (only those of
