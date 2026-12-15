@@ -1373,7 +1373,7 @@ pub(crate) struct ImportedMembership {
 /// keeps one row per child, a `LocalAlternateVersion` before a
 /// `LinkedAlternateVersion` before the rest, each at its own ordinal.
 pub(crate) async fn import_membership(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut dyn DbExec,
     container_db: &str,
     containing_folder: Option<&str>,
     keep_repeats: bool,
@@ -1412,23 +1412,24 @@ pub(crate) async fn import_membership(
         let mut seen = std::collections::HashSet::new();
         resolved.retain(|(_, child, _)| seen.insert(child.clone()));
     }
-    sqlx::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1"#)
-        .bind(container_db)
-        .execute(&mut *tx)
+    let mut delete = Sql::new(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1"#);
+    delete.bind(DbValue::Text(container_db.to_owned()));
+    tx.execute(&delete)
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     for (order, child_db, discriminant) in &resolved {
-        sqlx::query(
+        let mut insert = Sql::new(
             r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
                VALUES (?1, ?2, ?3, ?4)"#,
-        )
-        .bind(container_db)
-        .bind(order)
-        .bind(child_db)
-        .bind(discriminant)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        );
+        insert
+            .bind(DbValue::Text(container_db.to_owned()))
+            .bind(DbValue::Integer(*order))
+            .bind(DbValue::Text(child_db.clone()))
+            .bind(DbValue::Integer(*discriminant));
+        tx.execute(&insert)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
     }
     Ok(ImportedMembership {
         written: resolved.len(),
@@ -1442,7 +1443,7 @@ pub(crate) async fn import_membership(
 /// (10.x resolved entries relative to their container), then `LibraryItemId`
 /// while its row exists. `None` when nothing resolves.
 pub(crate) async fn resolve_linked_child(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut dyn DbExec,
     child: &LinkedChildJson,
     containing_folder: Option<&str>,
     virtual_paths: &crate::virtual_paths::VirtualPathExpander,
@@ -1474,18 +1475,18 @@ pub(crate) async fn resolve_linked_child(
 }
 
 /// `raw` as a stored id when it parses as a GUID whose row exists.
-async fn live_item(
-    tx: &mut sqlx::SqliteConnection,
-    raw: Option<&str>,
-) -> Result<Option<String>, ServiceError> {
+async fn live_item(tx: &mut dyn DbExec, raw: Option<&str>) -> Result<Option<String>, ServiceError> {
     let Some(id) = raw.and_then(|r| Uuid::parse_str(r).ok()) else {
         return Ok(None);
     };
-    sqlx::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Id" = ?1"#)
-        .bind(guid_to_db(id))
-        .fetch_optional(&mut *tx)
+    let mut sql = Sql::new(r#"SELECT "Id" FROM "BaseItems" WHERE "Id" = ?1"#);
+    sql.bind(DbValue::Text(guid_to_db(id)));
+    Ok(tx
+        .fetch_all(&sql)
         .await
-        .map_err(db_err)
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .first()
+        .and_then(|row| row.text("Id").map(str::to_owned)))
 }
 
 /// The id of an item stored at exactly `path` (the lowest id on a tie):
@@ -1493,18 +1494,20 @@ async fn live_item(
 /// Jellyfin stores a row under its data or metadata directory, and the
 /// resolved one too (gl-1581).
 pub(crate) async fn item_by_path(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut dyn DbExec,
     path: &str,
     virtual_paths: &crate::virtual_paths::VirtualPathExpander,
 ) -> Result<Option<String>, ServiceError> {
-    sqlx::query_scalar(
-        r#"SELECT "Id" FROM "BaseItems" WHERE "Path" IN (?1, ?2) ORDER BY "Id" LIMIT 1"#,
-    )
-    .bind(virtual_paths.reverse(path))
-    .bind(path)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(db_err)
+    let mut sql =
+        Sql::new(r#"SELECT "Id" FROM "BaseItems" WHERE "Path" IN (?1, ?2) ORDER BY "Id" LIMIT 1"#);
+    sql.bind(DbValue::Text(virtual_paths.reverse(path)))
+        .bind(DbValue::Text(path.to_owned()));
+    Ok(tx
+        .fetch_all(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .first()
+        .and_then(|row| row.text("Id").map(str::to_owned)))
 }
 
 /// Upserts a playlist's owner / open-access row and replaces its shares from
