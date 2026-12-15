@@ -323,13 +323,18 @@ impl FerrofinMediaSegmentManager {
         &self,
         segment_id: Uuid,
     ) -> Result<Option<MediaSegmentEntity>, ServiceError> {
-        sqlx::query_as::<_, MediaSegmentEntity>(
-            r#"DELETE FROM "MediaSegments" WHERE "Id" = ?1 RETURNING *"#,
-        )
-        .bind(guid_to_db(segment_id))
-        .fetch_optional(self.db.writer())
-        .await
-        .map_err(db_err)
+        let mut statement = Sql::new(r#"DELETE FROM "MediaSegments" WHERE "Id" = ?1 RETURNING *"#);
+        statement.bind(DbValue::Text(guid_to_db(segment_id)));
+        let mut connection = self
+            .db
+            .acquire_writer()
+            .await
+            .map_err(|e| db_err(e.into()))?;
+        let rows = connection
+            .fetch_all(&statement)
+            .await
+            .map_err(|e| db_err(e.into()))?;
+        rows.first().map(media_segment_row).transpose()
     }
     async fn clear_all_provider(
         &self,
