@@ -6,10 +6,13 @@
 //! seam, used only by the similar-items manager.
 
 use ferrofin_db::Database;
+use ferrofin_db::dialect::{Sql, nocase};
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::{PermissionKind, PreferenceKind};
+use ferrofin_db::executor::{DbRow, ExecError};
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::transfer::Value;
 use uuid::Uuid;
 
 use ferrofin_traits::error::ServiceError;
@@ -17,6 +20,18 @@ use ferrofin_traits::error::ServiceError;
 use crate::db_error::db_err;
 use crate::translate_query::ALTERNATE_VERSION_HIDDEN;
 use crate::user_entity_ext::{cached_guid_preference, cached_permission};
+
+/// The neutral executor's error as the trait-level service error.
+fn exec_err(error: ExecError) -> ServiceError {
+    ServiceError::Db(error.into())
+}
+
+/// A NOT NULL text column of a row, or an error naming it.
+fn required_text(row: &DbRow, name: &str) -> Result<String, ServiceError> {
+    row.text(name)
+        .map(str::to_owned)
+        .ok_or_else(|| ServiceError::Backend(format!("a similar-items row lost column `{name}`")))
+}
 
 /// A score-pass row: the candidate and its weighted-overlap score.
 #[derive(sqlx::FromRow)]
@@ -134,15 +149,21 @@ impl SimilarItemsRepository {
         &self,
         item_id: Uuid,
     ) -> Result<std::collections::HashMap<String, String>, ServiceError> {
-        let rows = sqlx::query_as::<_, (String, String)>(
+        let mut connection = self.db.acquire().await.map_err(exec_err)?;
+        let mut sql = Sql::new(
             r#"SELECT "ProviderId", "ProviderValue" FROM "BaseItemProviders"
                WHERE "ItemId" = ?1"#,
-        )
-        .bind(guid_to_db(item_id))
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
-        Ok(rows.into_iter().collect())
+        );
+        sql.bind(Value::Text(guid_to_db(item_id)));
+        let rows = connection.fetch_all(&sql).await.map_err(exec_err)?;
+        rows.iter()
+            .map(|row| {
+                Ok((
+                    required_text(row, "ProviderId")?,
+                    required_text(row, "ProviderValue")?,
+                ))
+            })
+            .collect()
     }
 
     /// The items whose `provider_key` id is one of `values`, as
@@ -160,24 +181,34 @@ impl SimilarItemsRepository {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
+        let mut connection = self.db.acquire().await.map_err(exec_err)?;
+        let dialect = connection.dialect();
         for chunk in ferrofin_db::padded_in_chunks(values) {
-            let placeholders = ferrofin_db::numbered_placeholders(2..=chunk.len() + 1);
-            let sql = format!(
-                // COLLATE binds to the whole comparison, so it must sit on the
-                // *operand* to apply to each `IN` element — `IN (…) COLLATE
-                // NOCASE` is a silent no-op. And a collation on `ProviderId`
-                // defeats the ("ProviderId","ProviderValue","ItemId") index,
-                // turning every resolve into a full table scan.
+            // `COLLATE NOCASE` binds to the whole comparison, so it must sit
+            // on *both operands* to apply to each `IN` element — `IN (…)
+            // COLLATE NOCASE` is a silent no-op. On PostgreSQL `nocase` is
+            // the ASCII `translate` fold, which folds only what it names, so
+            // both sides are folded there too. And a collation on
+            // `ProviderId` would defeat the
+            // ("ProviderId","ProviderValue","ItemId") index, turning every
+            // resolve into a full table scan.
+            let column = nocase(r#""ProviderValue""#, dialect);
+            let placeholders = (2..=chunk.len() + 1)
+                .map(|number| nocase(&format!("?{number}"), dialect))
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut sql = Sql::new(format!(
                 r#"SELECT "ItemId", "ProviderValue" FROM "BaseItemProviders"
                    WHERE "ProviderId" = ?1
-                     AND "ProviderValue" COLLATE NOCASE IN ({placeholders})"#,
-            );
-            let mut query =
-                sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql)).bind(provider_key);
+                     AND {column} IN ({placeholders})"#,
+            ));
+            sql.bind(Value::Text(provider_key.to_owned()));
             for value in chunk {
-                query = query.bind(value);
+                sql.bind(Value::Text(value.clone()));
             }
-            for (item_id, value) in query.fetch_all(self.db.pool()).await.map_err(db_err)? {
+            for row in connection.fetch_all(&sql).await.map_err(exec_err)? {
+                let item_id = required_text(&row, "ItemId")?;
+                let value = required_text(&row, "ProviderValue")?;
                 if let Ok(id) = Uuid::parse_str(&item_id) {
                     out.push((id, value));
                 }
@@ -192,11 +223,15 @@ impl SimilarItemsRepository {
         &self,
         user_id: Uuid,
     ) -> Result<Option<UserEntity>, ServiceError> {
-        sqlx::query_as::<_, UserEntity>(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
-            .bind(guid_to_db(user_id))
-            .fetch_optional(self.db.pool())
+        let mut connection = self.db.acquire().await.map_err(exec_err)?;
+        let mut sql = Sql::new(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#);
+        sql.bind(Value::Text(guid_to_db(user_id)));
+        Ok(connection
+            .fetch_all(&sql)
             .await
-            .map_err(db_err)
+            .map_err(exec_err)?
+            .first()
+            .map(UserEntity::from_db_row))
     }
 
     /// The libraries `user` may see, as the `TopParentId`s a query is scoped
@@ -272,15 +307,27 @@ impl SimilarItemsRepository {
         }
         sql.push(')');
 
-        let mut query =
-            sqlx::query_as::<_, (String, Option<String>, Option<i64>)>(sqlx::AssertSqlSafe(sql));
+        let mut query = Sql::new(sql);
         for id in binds {
-            query = query.bind(id);
+            query.bind(Value::Text(id.to_owned()));
         }
         for t in person_types {
-            query = query.bind((*t).to_owned());
+            query.bind(Value::Text((*t).to_owned()));
         }
-        let mut rows = query.fetch_all(self.db.pool()).await.map_err(db_err)?;
+        let mut connection = self.db.acquire().await.map_err(exec_err)?;
+        let mut rows: Vec<(String, Option<String>, Option<i64>)> = connection
+            .fetch_all(&query)
+            .await
+            .map_err(exec_err)?
+            .iter()
+            .map(|row| {
+                Ok((
+                    required_text(row, "ItemId")?,
+                    row.text("Name").map(str::to_owned),
+                    row.integer("ListOrder"),
+                ))
+            })
+            .collect::<Result<_, ServiceError>>()?;
 
         // `GetPeopleNamesByItems`: credits in billing (`ListOrder`) order,
         // grouped per item in first-appearance order. Equal `ListOrder`s across
@@ -319,19 +366,31 @@ impl SimilarItemsRepository {
         item_ids: &[Uuid],
     ) -> Result<std::collections::HashMap<Uuid, String>, ServiceError> {
         let mut out = std::collections::HashMap::new();
+        let mut connection = self.db.acquire().await.map_err(exec_err)?;
         // The client's `ItemLimit` is unbounded, so the ids are chunked like
         // every other bound list in this file.
         for chunk in ferrofin_db::padded_in_chunks(item_ids) {
             let placeholders = vec!["?"; chunk.len()].join(",");
-            let sql = format!(
+            let mut sql = Sql::new(format!(
                 r#"SELECT "ItemId", "ProviderValue" FROM "BaseItemProviders"
                    WHERE "ProviderId" = 'Imdb' AND "ItemId" IN ({placeholders})"#
-            );
-            let mut query = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql));
+            ));
             for id in chunk {
-                query = query.bind(guid_to_db(*id));
+                sql.bind(Value::Text(guid_to_db(*id)));
             }
-            for (item, value) in query.fetch_all(self.db.pool()).await.map_err(db_err)? {
+            let fetched: Vec<(String, String)> = connection
+                .fetch_all(&sql)
+                .await
+                .map_err(exec_err)?
+                .iter()
+                .map(|row| {
+                    Ok((
+                        required_text(row, "ItemId")?,
+                        required_text(row, "ProviderValue")?,
+                    ))
+                })
+                .collect::<Result<_, ServiceError>>()?;
+            for (item, value) in fetched {
                 // `GetProviderId` treats an empty value as absent.
                 if let (Ok(id), false) = (Uuid::parse_str(&item), value.is_empty()) {
                     out.insert(id, value);
@@ -466,13 +525,16 @@ fn weighted_scores_sql(seed_count: usize, type_count: usize) -> String {
 #[cfg(test)]
 pub(crate) mod test_hooks {
     use ferrofin_db::Database;
+    use ferrofin_db::dialect::Sql;
+    use ferrofin_db::transfer::Value;
 
     /// Drops `PeopleBaseItemMap`, so the score pass fails while the item and
     /// provider-id reads still work: a database error confined to the local
     /// scorer.
     pub(crate) async fn break_the_score_pass(db: &Database) {
-        sqlx::query(r#"DROP TABLE "PeopleBaseItemMap""#)
-            .execute(db.writer())
+        let mut connection = db.acquire_writer().await.expect("writer");
+        connection
+            .execute(&Sql::new(r#"DROP TABLE "PeopleBaseItemMap""#))
             .await
             .expect("drop PeopleBaseItemMap");
     }
@@ -481,9 +543,12 @@ pub(crate) mod test_hooks {
     /// for a guide programme and an adopted row can carry. The writer always
     /// fills the key in, so a test needs the raw update.
     pub(crate) async fn clear_presentation_key(db: &Database, id: uuid::Uuid) {
-        sqlx::query(r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = NULL WHERE "Id" = ?1"#)
-            .bind(ferrofin_db::store::guid_to_db(id))
-            .execute(db.writer())
+        let mut connection = db.acquire_writer().await.expect("writer");
+        let mut sql =
+            Sql::new(r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = NULL WHERE "Id" = ?1"#);
+        sql.bind(Value::Text(ferrofin_db::store::guid_to_db(id)));
+        connection
+            .execute(&sql)
             .await
             .expect("clear presentation key");
     }
@@ -492,6 +557,12 @@ pub(crate) mod test_hooks {
 #[cfg(test)]
 mod tests {
     use ferrofin_db::Database;
+    use ferrofin_db::dialect::Sql;
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_db::transfer::Value;
+    use uuid::Uuid;
+
+    use super::SimilarItemsRepository;
 
     /// The people arm reads the seed's distinct people straight off the
     /// `PeopleBaseItemMap` primary key (`ItemId`, `PeopleId`, `Role`), whose
@@ -578,5 +649,198 @@ mod tests {
                     .any(|scan| d == scan || d.starts_with(&format!("{scan} ")))),
             "{plan:#?}"
         );
+    }
+
+    /// One labelled observation, so the two backends can be compared.
+    fn note(out: &mut Vec<String>, label: &str, value: impl std::fmt::Debug) {
+        out.push(format!("{label}: {value:?}"));
+    }
+
+    /// Seeds items, providers, people credits and one user, then runs the
+    /// ported simple reads against `db`, returning labelled observations.
+    #[allow(clippy::too_many_lines)] // one linear scenario over the repository
+    async fn exercise_simple(db: &Database) -> Vec<String> {
+        let seed = Uuid::from_u128(0x51);
+        let candidate = Uuid::from_u128(0x52);
+        let other = Uuid::from_u128(0x53);
+        let user = Uuid::from_u128(0x54);
+
+        let mut connection = db.acquire_writer().await.expect("writer");
+        for id in [seed, candidate, other] {
+            let mut insert = Sql::new(
+                r#"INSERT INTO "BaseItems"
+                   ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+                    "IsSeries", "IsVirtualItem", "Type")
+                   VALUES (?, 0, 0, 0, 0, 0, 0, 0, 'Movie')"#,
+            );
+            insert.bind(Value::Text(guid_to_db(id)));
+            connection.execute(&insert).await.expect("item");
+        }
+        for (item, provider, value) in [
+            (seed, "Tmdb", "42"),
+            (seed, "Imdb", "tt-seed"),
+            (candidate, "Tmdb", "43"),
+            (candidate, "Imdb", "tt-cand"),
+            (other, "Imdb", ""),
+        ] {
+            let mut insert = Sql::new(
+                r#"INSERT INTO "BaseItemProviders" ("ItemId", "ProviderId", "ProviderValue")
+                   VALUES (?, ?, ?)"#,
+            );
+            insert
+                .bind(Value::Text(guid_to_db(item)))
+                .bind(Value::Text(provider.to_owned()))
+                .bind(Value::Text(value.to_owned()));
+            connection.execute(&insert).await.expect("provider");
+        }
+        for (id, name, kind) in [
+            ("person-director", "Dee Director", "Director"),
+            ("person-actor", "Ann Actor", "Actor"),
+        ] {
+            let mut insert =
+                Sql::new(r#"INSERT INTO "Peoples" ("Id", "Name", "PersonType") VALUES (?, ?, ?)"#);
+            insert
+                .bind(Value::Text(id.to_owned()))
+                .bind(Value::Text(name.to_owned()))
+                .bind(Value::Text(kind.to_owned()));
+            connection.execute(&insert).await.expect("person");
+        }
+        for (item, person, role, order) in [
+            (seed, "person-actor", "Hero", 0_i64),
+            (seed, "person-director", "Director", 1),
+            (candidate, "person-actor", "Hero", 0),
+        ] {
+            let mut insert = Sql::new(
+                r#"INSERT INTO "PeopleBaseItemMap"
+                   ("ItemId", "PeopleId", "Role", "ListOrder", "SortOrder")
+                   VALUES (?, ?, ?, ?, ?)"#,
+            );
+            insert
+                .bind(Value::Text(guid_to_db(item)))
+                .bind(Value::Text(person.to_owned()))
+                .bind(Value::Text(role.to_owned()))
+                .bind(Value::Integer(order))
+                .bind(Value::Integer(order));
+            connection.execute(&insert).await.expect("credit");
+        }
+        let mut insert_user = Sql::new(
+            r#"INSERT INTO "Users"
+               ("Id", "AuthenticationProviderId", "DisplayCollectionsView", "DisplayMissingEpisodes",
+                "EnableAutoLogin", "EnableLocalPassword", "EnableNextEpisodeAutoPlay",
+                "EnableUserPreferenceAccess", "HidePlayedInLatest", "InternalId",
+                "InvalidLoginAttemptCount", "MaxActiveSessions", "MustUpdatePassword",
+                "PasswordResetProviderId", "PlayDefaultAudioTrack", "RememberAudioSelections",
+                "RememberSubtitleSelections", "RowVersion", "SubtitleMode", "SyncPlayAccess",
+                "Username", "NormalizedUsername")
+               VALUES (?, 'Default', 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 'Default', 0, 0, 0, 0, 0, 0, ?, ?)"#,
+        );
+        insert_user
+            .bind(Value::Text(guid_to_db(user)))
+            .bind(Value::Text("sim-user".to_owned()))
+            .bind(Value::Text("sim-user".to_owned()));
+        connection.execute(&insert_user).await.expect("user");
+        drop(connection);
+
+        let repository = SimilarItemsRepository::new(db.clone());
+        let mut out = Vec::new();
+
+        let mut providers: Vec<(String, String)> = repository
+            .provider_ids(seed)
+            .await
+            .expect("provider ids")
+            .into_iter()
+            .collect();
+        providers.sort();
+        note(&mut out, "providers", providers);
+
+        let mut by_tmdb: Vec<(String, String)> = repository
+            .items_with_provider_values("Tmdb", &["42".to_owned(), "43".to_owned()])
+            .await
+            .expect("by tmdb")
+            .into_iter()
+            .map(|(id, value)| (id.to_string(), value))
+            .collect();
+        by_tmdb.sort();
+        note(&mut out, "by tmdb", by_tmdb);
+
+        // ASCII case-insensitive on the value, on both backends.
+        let by_imdb: Vec<(String, String)> = repository
+            .items_with_provider_values("Imdb", &["TT-SEED".to_owned()])
+            .await
+            .expect("by imdb")
+            .into_iter()
+            .map(|(id, value)| (id.to_string(), value))
+            .collect();
+        note(&mut out, "by imdb folded", by_imdb);
+
+        note(
+            &mut out,
+            "user",
+            repository
+                .fetch_user(user)
+                .await
+                .expect("user")
+                .map(|row| row.username),
+        );
+        note(
+            &mut out,
+            "user absent",
+            repository
+                .fetch_user(Uuid::from_u128(0x999))
+                .await
+                .expect("absent")
+                .is_some(),
+        );
+
+        note(
+            &mut out,
+            "people names",
+            repository
+                .people_names_of(&[seed, candidate], &["Director", "Actor"])
+                .await
+                .expect("people names"),
+        );
+
+        let mut imdb: Vec<(String, String)> = repository
+            .imdb_ids_of(&[seed, candidate, other])
+            .await
+            .expect("imdb ids")
+            .into_iter()
+            .map(|(id, value)| (id.to_string(), value))
+            .collect();
+        imdb.sort();
+        note(&mut out, "imdb ids", imdb);
+
+        out
+    }
+
+    #[tokio::test]
+    async fn simple_reads_round_trip_on_both_backends() {
+        let sqlite = Database::connect_in_memory().await.expect("sqlite");
+        sqlite.run_migrations().await.expect("migrate");
+        let expected = exercise_simple(&sqlite).await;
+        assert!(
+            expected.contains(
+                &"by imdb folded: [(\"00000000-0000-0000-0000-000000000051\", \"tt-seed\")]"
+                    .to_owned()
+            ),
+            "{expected:?}"
+        );
+        assert!(
+            expected.contains(&"people names: [\"Ann Actor\", \"Dee Director\"]".to_owned()),
+            "{expected:?}"
+        );
+        assert!(
+            expected.contains(&"user: Some(\"sim-user\")".to_owned()),
+            "{expected:?}"
+        );
+
+        let Some(test) = crate::postgres_backend_tests::PostgresTest::new().await else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        let actual = exercise_simple(&test.db).await;
+        test.cleanup().await;
+        assert_eq!(expected, actual, "the simple reads answer the same on both");
     }
 }
