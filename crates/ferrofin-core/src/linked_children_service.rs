@@ -18,8 +18,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::transfer::Value as DbValue;
 use ferrofin_model::data::BaseItemKind;
 use uuid::Uuid;
 
@@ -80,19 +82,27 @@ impl LinkedChildrenService for FerrofinLinkedChildrenService {
         parent_id: Uuid,
         child_type: Option<i32>,
     ) -> Result<Vec<Uuid>, ServiceError> {
-        let mut sql =
-            String::from(r#"SELECT "ChildId" FROM "LinkedChildren" WHERE "ParentId" = ?1"#);
-        if child_type.is_some() {
-            sql.push_str(r#" AND "ChildType" = ?2"#);
-        }
-        sql.push_str(r#" ORDER BY "SortOrder""#);
-        let mut query =
-            sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql)).bind(guid_to_db(parent_id));
+        let mut sql = Sql::new(r#"SELECT "ChildId" FROM "LinkedChildren" WHERE "ParentId" = ?1"#);
+        sql.bind(DbValue::Text(guid_to_db(parent_id)));
         if let Some(ct) = child_type {
-            query = query.bind(i64::from(ct));
+            sql.push(r#" AND "ChildType" = ?2"#);
+            sql.bind(DbValue::Integer(i64::from(ct)));
         }
-        let ids = query.fetch_all(self.db.pool()).await.map_err(db_err)?;
-        Ok(ids.iter().filter_map(|s| Uuid::parse_str(s).ok()).collect())
+        sql.push(r#" ORDER BY "SortOrder""#);
+        let mut connection = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let rows = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        Ok(rows
+            .iter()
+            .filter_map(|row| row.text("ChildId"))
+            .filter_map(|s| Uuid::parse_str(s).ok())
+            .collect())
     }
 
     /// `LinkedChildrenService.FindArtists` (v12.4 `:83-108`): the artist
