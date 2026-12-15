@@ -2376,12 +2376,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
                 // writes, so it takes the lock first: the boot repair of
                 // orphaned playlists runs it while the previous version can
                 // still be writing.
-                let mut tx = self
-                    .db
-                    .writer()
-                    .begin_with("BEGIN IMMEDIATE")
-                    .await
-                    .map_err(db_err)?;
+                let mut tx = self.db.begin_write().await.map_err(|e| db_err(e.into()))?;
                 item_data::import_playlist_meta_if_missing_in(&mut tx, playlist).await?;
                 let Some(permissions) =
                     item_data::playlist_permissions_in(&mut tx, playlist).await?
@@ -2402,7 +2397,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
                 if let Some(heir) = heir {
                     item_data::hand_playlist_to_in(&mut tx, playlist, heir).await?;
                 }
-                tx.commit().await.map_err(db_err)?;
+                tx.commit().await.map_err(|e| db_err(e.into()))?;
                 if heir.is_some() {
                     self.announce_updated(playlist).await;
                 }
