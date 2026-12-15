@@ -86,7 +86,6 @@ use ferrofin_traits::persistence::{
 use ferrofin_db::enums::LinkedChildType;
 use sqlx::{QueryBuilder, Sqlite};
 
-use crate::db_error::db_err;
 use crate::item_repository::{
     has_linked_children, library_top_parents_by_view, resolve_descendant_query,
     scope_to_user_libraries, view_top_parent_ids,
@@ -735,16 +734,27 @@ impl FerrofinNextUpService {
         series_keys: &[String],
         access: &Access<'_>,
     ) -> Result<HashMap<String, Vec<NextUpEpisode>>, ServiceError> {
-        let rows: Vec<SpecialRow> = specials_query(episode_type, series_keys, access)
-            .build_query_as()
-            .fetch_all(self.db.pool())
+        let mut sql = Sql::new("").with_dialect(self.db.dialect());
+        specials_query_into(&mut sql, episode_type, series_keys, access);
+        let mut connection = self
+            .db
+            .acquire()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let rows = connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         let mut out: HashMap<String, Vec<NextUpEpisode>> = HashMap::new();
-        for (key, id, season, episode, premiere, data) in rows {
-            let Some(key) = key else {
+        for row in &rows {
+            let premiere = strict_row_date(row, 4, "PremiereDate")?;
+            let Some(key) = row_text_at(row, 0).map(str::to_owned) else {
                 continue;
             };
+            let id = row_text_at(row, 1).unwrap_or_default().to_owned();
+            let season = row_int_at(row, 2);
+            let episode = row_int_at(row, 3);
+            let data = row_text_at(row, 5).map(str::to_owned);
             let [before_season, after_season, before_episode] = airs_numbers(data.as_deref());
             out.entry(key).or_default().push(NextUpEpisode {
                 id,
@@ -1029,17 +1039,6 @@ pub fn next_up_projection_sql(
         .to_owned()
 }
 
-/// A row of the specials statement: `(series key, id, season, episode,
-/// premiere date, Data)`.
-type SpecialRow = (
-    Option<String>,
-    String,
-    Option<i64>,
-    Option<i64>,
-    Option<DateTime<Utc>>,
-    Option<String>,
-);
-
 /// The specials statement of [`FerrofinNextUpService`]'s batch (see
 /// `fetch_specials`): C#'s `specialsQuery` filter, selecting only the columns
 /// the specials merge reads. It reads `Data` whole, not its three `Airs*`
@@ -1047,21 +1046,32 @@ type SpecialRow = (
 /// makes, and SQLite's JSON functions disagree on some blobs (a repeated
 /// member, `-0`, `true`, an integer past `i64`, a blob `serde_json` rejects
 /// elsewhere), and a blob that is no JSON at all would fail the statement.
-fn specials_query(
+fn specials_query_into<S: QuerySink>(
+    sink: &mut S,
     episode_type: &'static str,
     series_keys: &[String],
     access: &Access<'_>,
-) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+) {
+    sink.push(
         r#"SELECT bi."SeriesPresentationUniqueKey", bi."Id",
                   bi."ParentIndexNumber", bi."IndexNumber", bi."PremiereDate",
                   bi."Data"
            FROM "BaseItems" bi WHERE bi."Type" = "#,
     );
-    qb.push_bind(episode_type)
+    sink.push_bind_str(episode_type)
         .push(r#" AND bi."ParentIndexNumber" = 0 AND bi."IsVirtualItem" = 0"#);
-    push_series_keys(&mut qb, series_keys);
-    push_access(&mut qb, access);
+    push_series_keys(sink, series_keys);
+    push_access(sink, access);
+}
+
+/// [`specials_query_into`] on a SQLite builder, for the plan pin.
+fn specials_query(
+    episode_type: &'static str,
+    series_keys: &[String],
+    access: &Access<'_>,
+) -> QueryBuilder<Sqlite> {
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("");
+    specials_query_into(&mut qb, episode_type, series_keys, access);
     qb
 }
 
