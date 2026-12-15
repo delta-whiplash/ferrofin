@@ -12515,6 +12515,7 @@ mod postgres_repairs_tests {
     use ferrofin_db::store::guid_to_db;
     use ferrofin_db::transfer::Value as DbValue;
     use ferrofin_model::data::BaseItemKind;
+    use ferrofin_traits::system::ServerApplicationPaths as _;
     use uuid::Uuid;
 
     use super::*;
@@ -13635,6 +13636,218 @@ mod postgres_repairs_tests {
                     owner.unwrap_or_default()
                 },
                 i64::try_from(out.versions).unwrap_or_default(),
+            )
+        })
+        .await;
+    }
+    #[tokio::test]
+    async fn rekey_pathless_box_sets_on_both_backends() {
+        both(|db| async move {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let derivation = derivation_on();
+            let box_set = Uuid::from_u128(0x2801);
+            seed_item_on(
+                &db,
+                box_set,
+                BaseItemKind::BoxSet,
+                Seed {
+                    name: Some("Coll".into()),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            let moved = rekey_pathless_box_sets(
+                &db,
+                &derivation,
+                (
+                    &dir.path().join("data").to_string_lossy(),
+                    &dir.path().join("root").to_string_lossy(),
+                ),
+                &VirtualPathExpander::identity(),
+                None,
+                None,
+            )
+            .await
+            .expect("rekey");
+            let mut conn = db.acquire().await.expect("acquire");
+            let mut query = Sql::new(r#"SELECT "Path" AS "P" FROM "BaseItems" WHERE "Name" = ?1"#);
+            query.bind(DbValue::Text("Coll".to_owned()));
+            let path = conn
+                .fetch_all(&query)
+                .await
+                .expect("read")
+                .first()
+                .and_then(|row| row.text("P").map(str::to_owned));
+            (
+                if path.is_some() {
+                    "filed".into()
+                } else {
+                    "pathless".into()
+                },
+                i64::try_from(moved).unwrap_or_default(),
+            )
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_deleted_item_data_on_both_backends() {
+        both(|db| async move {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let paths = crate::app_paths::test_paths(dir.path());
+            let gone = Uuid::from_u128(0x2901);
+            let folder = std::path::PathBuf::from(paths.internal_metadata_path())
+                .join("library")
+                .join(&gone.simple().to_string()[..2])
+                .join(gone.simple().to_string());
+            std::fs::create_dir_all(&folder).expect("folder");
+            std::fs::write(folder.join("art.jpg"), b"x").expect("art");
+            let note = serde_json::json!([{
+                "Id": guid_to_db(gone), "Path": "/m/gone.mkv", "IsFolder": false
+            }])
+            .to_string();
+            db.meta_set(DELETED_ROWS_KEY, &note).await.expect("note");
+            let cleanup = ItemDataCleanup::new(paths);
+            let removed = cleanup_deleted_item_data(&db, &cleanup)
+                .await
+                .expect("cleanup");
+            let left = folder.exists();
+            let noted = db.meta_get(DELETED_ROWS_KEY).await.expect("meta");
+            (
+                format!("{}:{}", left, noted.is_some()),
+                i64::try_from(removed).unwrap_or_default(),
+            )
+        })
+        .await;
+    }
+
+    fn playlist_manager_on(
+        db: &Database,
+        root: &std::path::Path,
+    ) -> crate::FerrofinPlaylistManager {
+        crate::FerrofinPlaylistManager::new(
+            db.clone(),
+            crate::test_support::library_manager_over(db.clone()),
+            crate::test_support::item_repository_over(db.clone()),
+            std::sync::Arc::new(crate::app_paths::FerrofinServerApplicationPaths::new(
+                root,
+                root.join("log"),
+                root.join("config"),
+                root.join("cache"),
+                root.join("web"),
+            )),
+        )
+    }
+
+    #[tokio::test]
+    async fn remove_orphaned_playlists_on_both_backends() {
+        both(|db| async move {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let manager = playlist_manager_on(&db, dir.path());
+            let (alice, bob, playlist) = (
+                Uuid::from_u128(0x2a01),
+                Uuid::from_u128(0x2a02),
+                Uuid::from_u128(0x2a03),
+            );
+            seed_user_on(&db, bob, "bob").await;
+            seed_item_on(
+                &db,
+                playlist,
+                BaseItemKind::Playlist,
+                Seed {
+                    name: Some("P".into()),
+                    data: Some("{}".into()),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            {
+                let mut conn = db.acquire().await.expect("acquire");
+                let mut sql = Sql::new(
+                    r#"INSERT INTO "FerrofinPlaylists" ("PlaylistId", "OwnerUserId", "OpenAccess")
+                       VALUES (?, ?, 0)"#,
+                );
+                sql.bind(DbValue::Text(guid_to_db(playlist)))
+                    .bind(DbValue::Text(guid_to_db(alice)));
+                conn.execute(&sql).await.expect("seed owner");
+                let mut share = Sql::new(
+                    r#"INSERT INTO "FerrofinPlaylistShares"
+                       ("PlaylistId", "UserId", "CanEdit", "SortOrder") VALUES (?, ?, 1, 0)"#,
+                );
+                share
+                    .bind(DbValue::Text(guid_to_db(playlist)))
+                    .bind(DbValue::Text(guid_to_db(bob)));
+                conn.execute(&share).await.expect("seed share");
+            }
+            let disposed = remove_orphaned_playlists(&db, &manager)
+                .await
+                .expect("repair");
+            let mut conn = db.acquire().await.expect("acquire");
+            let mut query = Sql::new(
+                r#"SELECT "OwnerUserId" AS "O" FROM "FerrofinPlaylists" WHERE "PlaylistId" = ?1"#,
+            );
+            query.bind(DbValue::Text(guid_to_db(playlist)));
+            let owner = conn
+                .fetch_all(&query)
+                .await
+                .expect("read")
+                .first()
+                .and_then(|row| row.text("O").map(str::to_owned));
+            (
+                if owner == Some(guid_to_db(bob)) {
+                    "bob".into()
+                } else {
+                    owner.unwrap_or_default()
+                },
+                i64::try_from(disposed).unwrap_or_default(),
+            )
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn expand_saved_playlist_containers_on_both_backends() {
+        both(|db| async move {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let paths = std::sync::Arc::new(crate::app_paths::FerrofinServerApplicationPaths::new(
+                dir.path(),
+                dir.path().join("log"),
+                dir.path().join("config"),
+                dir.path().join("cache"),
+                dir.path().join("web"),
+            ));
+            let manager = crate::FerrofinPlaylistManager::new(
+                db.clone(),
+                crate::test_support::library_manager_over(db.clone()),
+                crate::test_support::item_repository_over(db.clone()),
+                std::sync::Arc::clone(&paths)
+                    as std::sync::Arc<dyn ferrofin_traits::system::ServerApplicationPaths>,
+            );
+            let playlist = Uuid::from_u128(0x2b01);
+            seed_item_on(
+                &db,
+                playlist,
+                BaseItemKind::Playlist,
+                Seed {
+                    name: Some("Made".into()),
+                    path: Some(format!("{}/playlists/Made", paths.data_path())),
+                    ..Seed::default()
+                },
+            )
+            .await;
+            let result = expand_saved_playlist_containers(&db, &manager)
+                .await
+                .expect("expand");
+            let media_type = text_of(
+                &db,
+                r#"SELECT "MediaType" FROM "BaseItems" WHERE "Id" = ?1"#,
+                playlist,
+            )
+            .await
+            .unwrap_or_default();
+            (
+                media_type,
+                i64::try_from(result.stamped + result.expanded).unwrap_or_default(),
             )
         })
         .await;

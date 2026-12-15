@@ -11,7 +11,6 @@ use ferrofin_traits::error::ServiceError;
 use uuid::Uuid;
 
 use super::{Entry, FerrofinPlaylistManager, LINKED_CHILD_MANUAL, read_entries, write_entries_in};
-use crate::db_error::db_err;
 use crate::item_data;
 use crate::item_type_lookup::kind_from_type_name;
 
@@ -155,7 +154,7 @@ impl FerrofinPlaylistManager {
         }))
     }
 
-    /// Writes `plan` in one `BEGIN IMMEDIATE` transaction, the entries and the
+    /// Writes `plan` in one write transaction, the entries and the
     /// media type together (in the column and in `Data`, as a create does).
     /// `false`, writing nothing, when the entries are no longer the ones the
     /// plan read: the previous version, still serving during a rolling
@@ -169,11 +168,10 @@ impl FerrofinPlaylistManager {
         let edit = self.entry_edits.lock().await;
         let mut tx = self
             .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
+            .begin_write()
             .await
-            .map_err(db_err)?;
-        if read_entries(&mut *tx, &pid).await? != plan.entries {
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        if read_entries(&mut tx, &pid).await? != plan.entries {
             return Ok(false);
         }
         if let Some(expanded) = &plan.expanded {
@@ -191,7 +189,9 @@ impl FerrofinPlaylistManager {
             .await?;
             item_data::set_data_key_in(&mut tx, plan.playlist, "PlaylistMediaType", value).await?;
         }
-        tx.commit().await.map_err(db_err)?;
+        tx.commit()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         if plan.expands() {
             if let Err(err) = self.update_rating_to_items(plan.playlist).await {
                 tracing::warn!(%err, item_id = %plan.playlist, "could not re-rate a playlist from its expanded entries");
