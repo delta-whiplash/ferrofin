@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 
 use ferrofin_db::Database;
+use ferrofin_db::backend::DbDialect;
 use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::security::{DeviceEntity, DeviceOptionsEntity};
 use ferrofin_db::executor::DbRow;
@@ -70,7 +71,11 @@ impl DeviceRepository {
             .await
             .map_err(|e| ServiceError::Backend(e.to_string()))?;
         connection
-            .fetch_all(&matching_statement(user_id, device_id))
+            .fetch_all(&matching_statement(
+                user_id,
+                device_id,
+                connection.dialect(),
+            ))
             .await
             .map_err(|e| ServiceError::Backend(e.to_string()))?
             .iter()
@@ -154,8 +159,18 @@ impl DeviceRepository {
 }
 
 /// The statement behind [`DeviceRepository::matching`].
-fn matching_statement(user_id: Option<&str>, device_id: Option<&str>) -> Sql {
-    let mut sql = Sql::new(r#"SELECT * FROM "Devices" WHERE 1"#);
+///
+/// The dummy predicate each optional filter hangs off: `1` on SQLite (whose
+/// text stays byte-identical), `true` on PostgreSQL, which rejects an integer
+/// where a boolean is required. The statement names its dialect so a shared
+/// builder reading it branches the same way.
+fn matching_statement(user_id: Option<&str>, device_id: Option<&str>, dialect: DbDialect) -> Sql {
+    let always_true = match dialect {
+        DbDialect::Sqlite => "1",
+        DbDialect::Postgres => "true",
+    };
+    let mut sql =
+        Sql::new(format!(r#"SELECT * FROM "Devices" WHERE {always_true}"#)).with_dialect(dialect);
     if let Some(user_id) = user_id {
         sql.push(r#" AND "UserId" = ?"#);
         sql.bind(Value::Text(user_id.to_owned()));
@@ -285,7 +300,7 @@ mod tests {
             (Some("U"), None, "IX_Devices_UserId_DeviceId (UserId=?)"),
             (None, Some("D"), "(DeviceId=?)"),
         ] {
-            let statement = matching_statement(user_id, device_id);
+            let statement = matching_statement(user_id, device_id, DbDialect::Sqlite);
             let binds: Vec<&str> = statement
                 .binds()
                 .iter()
@@ -300,5 +315,16 @@ mod tests {
                 "{user_id:?}/{device_id:?}: {plan}"
             );
         }
+        // The PostgreSQL spelling swaps the integer dummy for `true` (and the
+        // placeholders for `$n`); the SQLite text above is unchanged.
+        let statement = matching_statement(Some("U"), Some("D"), DbDialect::Postgres);
+        assert_eq!(
+            statement.render(DbDialect::Postgres),
+            r#"SELECT * FROM "Devices" WHERE true AND "UserId" = $1 AND "DeviceId" = $2 ORDER BY "Id""#
+        );
+        assert_eq!(
+            matching_statement(None, None, DbDialect::Sqlite).text(),
+            r#"SELECT * FROM "Devices" WHERE 1 ORDER BY "Id""#
+        );
     }
 }

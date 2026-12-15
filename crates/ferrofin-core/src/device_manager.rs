@@ -1145,11 +1145,17 @@ mod tests {
         options_after_insert: Option<String>,
         custom_name_via_get_device: Option<String>,
         after_update: (String, String, String, String, String, bool),
-        /// Read back through `get_device` after the update: SQLite SQL for
-        /// `get_devices`' repository read lives in `device_repository.rs`
-        /// (`WHERE 1 AND …`, invalid on PostgreSQL) and is out of this port's
-        /// scope, so the listing read-back is observed via `get_device`.
+        /// Read back through `get_device` after the update.
         read_after_update: (Option<String>, Option<String>, Option<String>),
+        /// `get_devices` listings after the update: unfiltered as
+        /// `(device_id, access_token)` pairs, then device ids by user, by
+        /// device id and by both, and the two filter misses.
+        listed_unfiltered: Vec<(String, String)>,
+        listed_by_user: Vec<String>,
+        listed_by_device: Vec<String>,
+        listed_by_both: Vec<String>,
+        listed_wrong_device: Vec<String>,
+        listed_wrong_user: Vec<String>,
         options_after_update_leg: Option<String>,
         options_null_insert_present: bool,
         options_null_insert_name: Option<String>,
@@ -1268,6 +1274,59 @@ mod tests {
             read_back.last_user_name.clone(),
         );
 
+        // The listing read (`get_devices`, the repository's `matching`
+        // statement) under every filter combination.
+        let mgr_ref = &mgr;
+        let listed = |query: DeviceQuery| async move {
+            mgr_ref
+                .get_devices(&query)
+                .await
+                .expect("list devices")
+                .items
+                .iter()
+                .map(|d| (d.device_id.clone(), d.access_token.clone()))
+                .collect::<Vec<(String, String)>>()
+        };
+        let listed_ids =
+            |rows: &[(String, String)]| rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+        let listed_unfiltered = listed(DeviceQuery::default()).await;
+        let listed_by_user = listed_ids(
+            &listed(DeviceQuery {
+                user_id: Some(uid),
+                ..Default::default()
+            })
+            .await,
+        );
+        let listed_by_device = listed_ids(
+            &listed(DeviceQuery {
+                device_id: Some("dev-1".to_owned()),
+                ..Default::default()
+            })
+            .await,
+        );
+        let listed_by_both = listed_ids(
+            &listed(DeviceQuery {
+                user_id: Some(uid),
+                device_id: Some("dev-1".to_owned()),
+                ..Default::default()
+            })
+            .await,
+        );
+        let listed_wrong_device = listed_ids(
+            &listed(DeviceQuery {
+                device_id: Some("no-such-device".to_owned()),
+                ..Default::default()
+            })
+            .await,
+        );
+        let listed_wrong_user = listed_ids(
+            &listed(DeviceQuery {
+                user_id: Some(Uuid::from_u128(0xDE71_0002)),
+                ..Default::default()
+            })
+            .await,
+        );
+
         // The conflict leg of the upsert, plus a NULL-name insert leg.
         mgr.update_device_options("dev-1", Some("Bedroom"))
             .await
@@ -1308,6 +1367,12 @@ mod tests {
             custom_name_via_get_device,
             after_update,
             read_after_update,
+            listed_unfiltered,
+            listed_by_user,
+            listed_by_device,
+            listed_by_both,
+            listed_wrong_device,
+            listed_wrong_user,
             options_after_update_leg,
             options_null_insert_present,
             options_null_insert_name,
@@ -1386,6 +1451,15 @@ mod tests {
                 Some("deviceton".to_owned())
             )
         );
+        assert_eq!(
+            expected.listed_unfiltered,
+            vec![("dev-1".to_owned(), "tok-2".to_owned())]
+        );
+        assert_eq!(expected.listed_by_user, vec!["dev-1".to_owned()]);
+        assert_eq!(expected.listed_by_device, vec!["dev-1".to_owned()]);
+        assert_eq!(expected.listed_by_both, vec!["dev-1".to_owned()]);
+        assert_eq!(expected.listed_wrong_device, [] as [String; 0]);
+        assert_eq!(expected.listed_wrong_user, [] as [String; 0]);
         assert_eq!(
             expected.options_after_update_leg.as_deref(),
             Some("Bedroom")
