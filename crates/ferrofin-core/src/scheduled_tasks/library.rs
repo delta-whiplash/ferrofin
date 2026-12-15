@@ -33,8 +33,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::Utc;
 use ferrofin_db::Database;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::store::datetime_to_db;
+use ferrofin_db::transfer::Value as DbValue;
 #[cfg(test)]
 use ferrofin_model::configuration::LibraryOptions;
 use ferrofin_model::data::{BaseItemKind, MediaType};
@@ -405,12 +407,18 @@ impl AudioNormalizationTask {
 
     /// Stores a measured LUFS value on an item.
     async fn save_lufs(&self, item_id: &str, lufs: f64) -> Result<(), ServiceError> {
-        sqlx::query(r#"UPDATE "BaseItems" SET "LUFS" = ?1 WHERE "Id" = ?2"#)
-            .bind(lufs)
-            .bind(item_id)
-            .execute(self.db.writer())
+        let mut sql = Sql::new(r#"UPDATE "BaseItems" SET "LUFS" = ?1 WHERE "Id" = ?2"#);
+        sql.bind(DbValue::Real(lufs));
+        sql.bind(DbValue::Text(item_id.to_owned()));
+        let mut connection = self
+            .db
+            .acquire_writer()
             .await
-            .map_err(db_err)?;
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
         Ok(())
     }
 
