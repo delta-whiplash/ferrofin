@@ -39,7 +39,6 @@ use ferrofin_db::store::{guid_to_db, opt_datetime_to_db};
 use ferrofin_db::transfer::Value as DbValue;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::error::ServiceError;
-use sqlx::{Sqlite, Transaction};
 use uuid::Uuid;
 
 use crate::db_error::db_err;
@@ -171,17 +170,18 @@ pub async fn consolidate_localized_user_views(
 /// .GroupBy(view => view.ViewType)`. Groups are keyed by the enum's own
 /// (lowercase) name, which is what `viewType.ToString()` yields.
 async fn typed_views(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut dyn DbExec,
 ) -> Result<BTreeMap<String, Vec<BaseItemEntity>>, ServiceError> {
     let Some(user_view) = stored_type_name(BaseItemKind::UserView) else {
         return Ok(BTreeMap::new());
     };
-    let rows: Vec<BaseItemEntity> =
-        sqlx::query_as(r#"SELECT * FROM "BaseItems" WHERE "Type" = ?1 ORDER BY "Id""#)
-            .bind(user_view)
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(db_err)?;
+    let mut select = Sql::new(r#"SELECT * FROM "BaseItems" WHERE "Type" = ?1 ORDER BY "Id""#);
+    select.bind(DbValue::Text(user_view.to_owned()));
+    let db_rows = tx
+        .fetch_all(&select)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let rows: Vec<BaseItemEntity> = db_rows.iter().map(BaseItemEntity::from_db_row).collect();
     let mut groups: BTreeMap<String, Vec<BaseItemEntity>> = BTreeMap::new();
     for row in rows {
         if let Some(view_type) = view_type_of(row.data.as_deref()) {
