@@ -65,9 +65,9 @@ use std::collections::{HashMap, HashSet};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ferrofin_db::Database;
-use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::backend::DbDialect;
 use ferrofin_db::dialect::Sql;
+use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::executor::DbRow;
 use ferrofin_db::store::{datetime_from_db, datetime_to_db, guid_to_db};
@@ -794,7 +794,14 @@ impl FerrofinNextUpService {
         rewatching: bool,
     ) -> Result<Vec<ProjectedEpisode>, ServiceError> {
         let mut sql = Sql::new("").with_dialect(self.db.dialect());
-        projection_query_into(&mut sql, episode_type, user_id, series_keys, access, rewatching);
+        projection_query_into(
+            &mut sql,
+            episode_type,
+            user_id,
+            series_keys,
+            access,
+            rewatching,
+        );
         let mut connection = self
             .db
             .acquire()
@@ -945,7 +952,9 @@ fn projection_query_into<S: QuerySink>(
     )
     .push_bind_i64(i64::from(i32::from(LinkedChildType::LocalAlternateVersion)))
     .push(", ")
-    .push_bind_i64(i64::from(i32::from(LinkedChildType::LinkedAlternateVersion)))
+    .push_bind_i64(i64::from(i32::from(
+        LinkedChildType::LinkedAlternateVersion,
+    )))
     .push(r#") AND cu."UserId" = "#)
     .push_bind_owned(user_id.to_owned())
     .push(r#" AND cu."Played" = 1),"#);
@@ -1013,7 +1022,14 @@ fn projection_query(
     rewatching: bool,
 ) -> QueryBuilder<Sqlite> {
     let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("");
-    projection_query_into(&mut qb, episode_type, user_id, series_keys, access, rewatching);
+    projection_query_into(
+        &mut qb,
+        episode_type,
+        user_id,
+        series_keys,
+        access,
+        rewatching,
+    );
     qb
 }
 
@@ -1345,16 +1361,13 @@ pub fn next_up_series_keys_sql(parents: usize, descendants: bool, limited: bool)
     series_keys_sql(parents, descendants, limited, DbDialect::Sqlite)
 }
 
-/// [`next_up_series_keys_sql`] spelled for `dialect`: only the descendant
+/// [`next_up_series_keys_sql`] spelled for `dialect`: the descendant
 /// set's JSON-array expansion differs (`json_each` on SQLite,
 /// `jsonb_array_elements_text(?::jsonb)` on PostgreSQL, as
-/// `translate_query`'s linked-descendant fragments spell it).
-fn series_keys_sql(
-    parents: usize,
-    descendants: bool,
-    limited: bool,
-    dialect: DbDialect,
-) -> String {
+/// `translate_query`'s linked-descendant fragments spell it), and
+/// PostgreSQL repeats the `MAX` aggregate in `HAVING` instead of naming
+/// the `last_played` alias there.
+fn series_keys_sql(parents: usize, descendants: bool, limited: bool, dialect: DbDialect) -> String {
     let mut sql = String::from(
         r#"SELECT bi."SeriesPresentationUniqueKey" AS key,
                   MAX(ud."LastPlayedDate") AS last_played
@@ -1388,11 +1401,21 @@ fn series_keys_sql(
         }
         sql.push_str("?)");
     }
-    sql.push_str(
-        r#" GROUP BY bi."SeriesPresentationUniqueKey"
+    // PostgreSQL cannot reference the `last_played` output alias in `HAVING`;
+    // repeating the aggregate there loses nothing (`MAX(...) >= ?` already
+    // excludes the NULL group) and keeps the single cutoff bind.
+    match dialect {
+        DbDialect::Sqlite => sql.push_str(
+            r#" GROUP BY bi."SeriesPresentationUniqueKey"
            HAVING last_played IS NOT NULL AND last_played >= ?
            ORDER BY last_played DESC"#,
-    );
+        ),
+        DbDialect::Postgres => sql.push_str(
+            r#" GROUP BY bi."SeriesPresentationUniqueKey"
+           HAVING MAX(ud."LastPlayedDate") >= ?
+           ORDER BY last_played DESC"#,
+        ),
+    }
     if limited {
         sql.push_str(" LIMIT ?");
     }
@@ -3229,5 +3252,262 @@ mod tests {
             Some(guid_to_db(e3))
         );
         assert!(series.specials.is_empty(), "{:?}", series.specials);
+    }
+
+    /// What one run of [`exercise_next_up`] observed.
+    #[derive(Debug, PartialEq, Eq)]
+    struct NextUpObservations {
+        keys: Vec<String>,
+        last_watched: Option<String>,
+        next_up: Option<String>,
+        specials: Vec<String>,
+        last_watched_for_rewatching: Option<String>,
+        next_played_for_rewatching: Option<String>,
+        episode_rows: Vec<(String, Option<i64>)>,
+    }
+
+    /// Seeds one episode row through the neutral executor, so the same
+    /// fixture runs on SQLite and PostgreSQL.
+    async fn seed_episode_neutral(
+        db: &Database,
+        id: Uuid,
+        series_key: &str,
+        season: i64,
+        episode: i64,
+        top_parent: Uuid,
+    ) {
+        use ferrofin_db::dialect::Sql;
+        use ferrofin_db::transfer::Value as DbValue;
+
+        let mut connection = db.acquire_writer().await.expect("writer");
+        let mut insert = Sql::new(
+            r#"INSERT INTO "BaseItems"
+               ("Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+                "IsSeries", "IsVirtualItem", "Type", "TopParentId",
+                "SeriesPresentationUniqueKey", "ParentIndexNumber", "IndexNumber")
+               VALUES (?, 0, 0, 0, 0, 0, 0, 0, ?, ?, ?, ?, ?)"#,
+        );
+        insert.bind(DbValue::Text(guid_to_db(id)));
+        insert.bind(DbValue::Text(
+            crate::item_type_lookup::stored_type_name(BaseItemKind::Episode)
+                .expect("episode has a stored type name")
+                .to_owned(),
+        ));
+        insert.bind(DbValue::Text(guid_to_db(top_parent)));
+        insert.bind(DbValue::Text(series_key.to_owned()));
+        insert.bind(DbValue::Integer(season));
+        insert.bind(DbValue::Integer(episode));
+        connection.execute(&insert).await.expect("seed episode");
+    }
+
+    /// Seeds one user through the neutral executor and reads it back, so the
+    /// same fixture runs on SQLite and PostgreSQL.
+    async fn seed_user_neutral(db: &Database, id: Uuid) -> UserEntity {
+        use ferrofin_db::dialect::Sql;
+        use ferrofin_db::transfer::Value as DbValue;
+
+        let mut connection = db.acquire_writer().await.expect("writer");
+        let mut insert = Sql::new(
+            r#"INSERT INTO "Users"
+               ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
+                "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
+                "EnableNextEpisodeAutoPlay", "EnableUserPreferenceAccess",
+                "HidePlayedInLatest", "InternalId", "InvalidLoginAttemptCount",
+                "MaxActiveSessions", "MustUpdatePassword",
+                "PasswordResetProviderId", "PlayDefaultAudioTrack",
+                "RememberAudioSelections", "RememberSubtitleSelections",
+                "RowVersion", "SubtitleMode", "SyncPlayAccess", "Username", "NormalizedUsername")
+               VALUES (?1, '', 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, '', 1, 1, 1, 0, 0, 0, ?2, ?3)"#,
+        );
+        insert.bind(DbValue::Text(guid_to_db(id)));
+        insert.bind(DbValue::Text("u".to_owned()));
+        insert.bind(DbValue::Text("U".to_owned()));
+        connection.execute(&insert).await.expect("insert user");
+        let mut fetch = Sql::new(r#"SELECT * FROM "Users" WHERE "Id" = ?"#);
+        fetch.bind(DbValue::Text(guid_to_db(id)));
+        let rows = connection.fetch_all(&fetch).await.expect("fetch user");
+        UserEntity::from_db_row(&rows[0])
+    }
+
+    /// Seeds one played user-data row through the neutral executor.
+    async fn seed_user_data_neutral(
+        db: &Database,
+        user: Uuid,
+        item: Uuid,
+        played_at: DateTime<Utc>,
+    ) {
+        use ferrofin_db::dialect::Sql;
+        use ferrofin_db::transfer::Value as DbValue;
+
+        let mut connection = db.acquire_writer().await.expect("writer");
+        let mut insert = Sql::new(
+            r#"INSERT INTO "UserData"
+               ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "LastPlayedDate",
+                "PlayCount", "PlaybackPositionTicks", "Played")
+               VALUES (?, ?, ?, 0, ?, 0, 0, 1)"#,
+        );
+        insert.bind(DbValue::Text(guid_to_db(item)));
+        insert.bind(DbValue::Text(guid_to_db(user)));
+        insert.bind(DbValue::Text(item.simple().to_string()));
+        insert.bind(DbValue::Text(datetime_to_db(played_at)));
+        connection.execute(&insert).await.expect("seed user data");
+    }
+
+    /// Runs the next-up keys, batch (specials and rewatching on) and episode
+    /// rows over one seeded library, returning everything observed.
+    async fn exercise_next_up(db: &Database) -> NextUpObservations {
+        let id = |n: u128| Uuid::from_u128(0x4E45_5854_0000 + n);
+        let (user_id, top) = (id(1), id(2));
+        let (a1, a2, a3, special) = (id(10), id(11), id(12), id(13));
+        let (b1, b2) = (id(20), id(21));
+        let user = seed_user_neutral(db, user_id).await;
+        for (episode, key, season, number) in [
+            (a1, "series-a", 1, 1),
+            (a2, "series-a", 1, 2),
+            (a3, "series-a", 1, 3),
+            (special, "series-a", 0, 1),
+            (b1, "series-b", 1, 1),
+            (b2, "series-b", 1, 2),
+        ] {
+            seed_episode_neutral(db, episode, key, season, number, top).await;
+        }
+        // series-a watched through episode 2, episode 1 re-watched most
+        // recently; series-b's first episode watched between the two.
+        seed_user_data_neutral(db, user_id, a2, ts("2021-01-02T00:00:00Z")).await;
+        seed_user_data_neutral(db, user_id, b1, ts("2021-03-01T00:00:00Z")).await;
+        seed_user_data_neutral(db, user_id, a1, ts("2021-06-01T00:00:00Z")).await;
+
+        let svc = FerrofinNextUpService::new(db.clone());
+        let query = query_for(user, top);
+        let keys = svc
+            .get_next_up_series_keys(&query, ts("2000-01-01T00:00:00Z"))
+            .await
+            .expect("keys");
+        let batch = svc
+            .get_next_up_episodes_batch(&query, &["series-a".to_owned()], true, true)
+            .await
+            .expect("batch")
+            .remove("series-a")
+            .expect("series present");
+        let mut episode_rows: Vec<(String, Option<i64>)> = svc
+            .get_next_up_episode_rows(&[a2, a3, special])
+            .await
+            .expect("episode rows")
+            .into_values()
+            .map(|row| (row.id, row.index_number))
+            .collect();
+        episode_rows.sort();
+        NextUpObservations {
+            keys,
+            last_watched: batch.last_watched.as_ref().map(|e| e.id.clone()),
+            next_up: batch.next_up.as_ref().map(|e| e.id.clone()),
+            specials: batch.specials.iter().map(|e| e.id.clone()).collect(),
+            last_watched_for_rewatching: batch
+                .last_watched_for_rewatching
+                .as_ref()
+                .map(|e| e.id.clone()),
+            next_played_for_rewatching: batch
+                .next_played_for_rewatching
+                .as_ref()
+                .map(|e| e.id.clone()),
+            episode_rows,
+        }
+    }
+
+    /// The next-up round trip runs identically on SQLite and PostgreSQL.
+    #[tokio::test]
+    async fn next_up_runs_on_both_backends() {
+        use ferrofin_db::Database;
+        use ferrofin_db::backend::DbDialect;
+        use ferrofin_db::dialect::Sql;
+        use ferrofin_db::executor::DbExec as _;
+        use sqlx::Connection as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
+
+        // The descendant set's JSON expansion is the one dialect spelling in
+        // the keys statement: SQLite keeps the pinned text byte for byte.
+        let sqlite_keys = super::series_keys_sql(1, true, false, DbDialect::Sqlite);
+        assert!(sqlite_keys.contains("json_each(?)"), "{sqlite_keys}");
+        let postgres_keys = super::series_keys_sql(1, true, false, DbDialect::Postgres);
+        assert!(
+            postgres_keys.contains("jsonb_array_elements_text(?::jsonb)"),
+            "{postgres_keys}"
+        );
+        assert_eq!(
+            sqlite_keys,
+            super::next_up_series_keys_sql(1, true, false),
+            "the SQLite keys statement is the pinned one"
+        );
+
+        let id = |n: u128| Uuid::from_u128(0x4E45_5854_0000 + n);
+        let (a1, a2, a3, special) = (id(10), id(11), id(12), id(13));
+
+        let sqlite = test_db().await;
+        let expected = exercise_next_up(&sqlite).await;
+        assert_eq!(
+            expected.keys,
+            vec!["series-a".to_owned(), "series-b".to_owned()]
+        );
+        assert_eq!(expected.last_watched, Some(guid_to_db(a2)));
+        assert_eq!(expected.next_up, Some(guid_to_db(a3)));
+        assert_eq!(expected.specials, vec![guid_to_db(special)]);
+        assert_eq!(expected.last_watched_for_rewatching, Some(guid_to_db(a1)));
+        assert_eq!(expected.next_played_for_rewatching, Some(guid_to_db(a2)));
+        assert_eq!(
+            expected.episode_rows,
+            vec![
+                (guid_to_db(a2), Some(2)),
+                (guid_to_db(a3), Some(3)),
+                (guid_to_db(special), Some(1)),
+            ],
+            "episode rows by id on SQLite"
+        );
+
+        let Ok(url) = std::env::var("FERROFIN_TEST_DATABASE_URL") else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        let schema = format!(
+            "nextup_{}_{}",
+            std::process::id(),
+            NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut admin = sqlx::PgConnection::connect(&url)
+            .await
+            .expect("admin connection");
+        for statement in [
+            format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"),
+            format!("CREATE SCHEMA \"{schema}\""),
+        ] {
+            admin
+                .execute(&Sql::new(statement))
+                .await
+                .expect("admin statement");
+        }
+        let pg_db = Database::connect_postgres_in_schema(&url, &schema)
+            .await
+            .expect("postgres database");
+        let model_db = Database::connect_in_memory().await.expect("sqlite model");
+        model_db.run_migrations().await.expect("migrate model");
+        let model = ferrofin_db::pg_schema::read_sqlite(model_db.pool())
+            .await
+            .expect("read schema");
+        {
+            let mut connection = pg_db.acquire().await.expect("acquire");
+            for statement in ferrofin_db::pg_schema::translate(&model) {
+                connection
+                    .execute(&Sql::new(statement))
+                    .await
+                    .expect("apply schema");
+            }
+        }
+        let actual = exercise_next_up(&pg_db).await;
+        drop(pg_db);
+        admin
+            .execute(&Sql::new(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+            .await
+            .ok();
+        assert_eq!(expected, actual, "the next-up round trip agrees");
     }
 }
