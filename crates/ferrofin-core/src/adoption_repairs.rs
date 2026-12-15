@@ -2232,11 +2232,14 @@ async fn copy_to_versions(
     persistence
         .copy_metadata_to_owned_videos(&ids, true, false)
         .await?;
-    sqlx::query(r#"DELETE FROM "FerrofinMeta" WHERE "Key" = ?1"#)
-        .bind(COPY_KEY)
-        .execute(db.writer())
+    let mut delete = Sql::new(r#"DELETE FROM "FerrofinMeta" WHERE "Key" = ?1"#);
+    delete.bind(DbValue::Text(COPY_KEY.to_owned()));
+    db.acquire_writer()
         .await
-        .map_err(db_err)?;
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .execute(&delete)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     Ok(())
 }
 
@@ -2286,19 +2289,36 @@ pub async fn rederive_adopted_versions(db: &Database) -> Result<u64, ServiceErro
     if once(db, REHOME_KEY).await? || !once(db, KEY).await? || !adopted_from_10_11(db).await? {
         return Ok(0);
     }
-    let handed_back = sqlx::query(
-        r#"UPDATE "BaseItems" SET "DateLastRefreshed" = NULL
-           WHERE "DateLastRefreshed" IS NOT NULL
-             AND "Id" IN (SELECT link."ChildId" FROM "LinkedChildren" AS link
-                          JOIN "BaseItems" AS primary_item ON primary_item."Id" = link."ParentId"
-                          WHERE link."ChildType" = ?1 AND primary_item."Type" IS NOT ?2)"#,
-    )
-    .bind(LOCAL_ALTERNATE_VERSION)
-    .bind(stored_type_name(BaseItemKind::Video))
-    .execute(db.writer())
-    .await
-    .map_err(db_err)?
-    .rows_affected();
+    let handed_back = {
+        let mut connection = db
+            .acquire_writer()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let comparison = match connection.dialect() {
+            ferrofin_db::backend::DbDialect::Sqlite => "IS NOT",
+            ferrofin_db::backend::DbDialect::Postgres => "IS DISTINCT FROM",
+        };
+        let mut sql = Sql::new(format!(
+            r#"UPDATE "BaseItems" SET "DateLastRefreshed" = NULL
+               WHERE "DateLastRefreshed" IS NOT NULL
+                 AND "Id" IN (SELECT link."ChildId" FROM "LinkedChildren" AS link
+                              JOIN "BaseItems" AS primary_item ON primary_item."Id" = link."ParentId"
+                              WHERE link."ChildType" = ?1 AND primary_item."Type" {comparison} ?2)"#
+        ));
+        sql.bind(DbValue::Integer(LOCAL_ALTERNATE_VERSION));
+        match stored_type_name(BaseItemKind::Video) {
+            Some(video) => {
+                sql.bind(DbValue::Text(video.to_owned()));
+            }
+            None => {
+                sql.bind_typed(DbValue::Null, "text");
+            }
+        }
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+    };
     done(db, KEY).await?;
     Ok(handed_back)
 }
@@ -2313,12 +2333,26 @@ async fn adopted_from_10_11(db: &Database) -> Result<bool, ServiceError> {
     if let Some(adoption) = db.adoption_state().await? {
         return Ok(adoption.generation.starts_with("10.11."));
     }
-    let jellyfin: Option<i64> = sqlx::query_scalar(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '__EFMigrationsHistory'",
-    )
-    .fetch_optional(db.pool())
-    .await
-    .map_err(db_err)?;
+    let jellyfin: Option<i64> = {
+        let mut connection = db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let text = match connection.dialect() {
+            ferrofin_db::backend::DbDialect::Sqlite => {
+                r#"SELECT 1 AS "One" FROM sqlite_master WHERE type = 'table' AND name = '__EFMigrationsHistory'"#
+            }
+            ferrofin_db::backend::DbDialect::Postgres => {
+                r#"SELECT 1 AS "One" FROM pg_tables WHERE tablename = '__EFMigrationsHistory'"#
+            }
+        };
+        connection
+            .fetch_all(&Sql::new(text))
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .first()
+            .and_then(|row| row.integer("One"))
+    };
     Ok(jellyfin.is_some()
         && !db
             .jellyfin_migration_applied("20260113120000_MigrateLinkedChildren")
@@ -2401,15 +2435,32 @@ pub async fn rekey_virtual_seasons(
         return Ok(0);
     }
     let season_type = stored_type_name(BaseItemKind::Season).unwrap_or_default();
-    let rows: Vec<(String, String, Option<i64>, String)> = sqlx::query_as(
-        r#"SELECT s."Id", s."ParentId", s."IndexNumber", p."Path"
-           FROM "BaseItems" s JOIN "BaseItems" p ON p."Id" = s."ParentId"
-           WHERE s."Type" = ?1 AND s."Path" IS NULL AND p."Path" IS NOT NULL"#,
-    )
-    .bind(season_type)
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)?;
+    let rows: Vec<(String, String, Option<i64>, String)> = {
+        let mut connection = db
+            .acquire()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(
+            r#"SELECT s."Id", s."ParentId", s."IndexNumber", p."Path"
+               FROM "BaseItems" s JOIN "BaseItems" p ON p."Id" = s."ParentId"
+               WHERE s."Type" = ?1 AND s."Path" IS NULL AND p."Path" IS NOT NULL"#,
+        );
+        sql.bind(DbValue::Text(season_type.to_owned()));
+        connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?
+            .iter()
+            .map(|row| {
+                (
+                    row.text("Id").unwrap_or_default().to_owned(),
+                    row.text("ParentId").unwrap_or_default().to_owned(),
+                    row.integer("IndexNumber"),
+                    row.text("Path").unwrap_or_default().to_owned(),
+                )
+            })
+            .collect()
+    };
     let mut targets: Vec<(Uuid, Uuid)> = Vec::new();
     for (id, series, number, series_path) in rows {
         let (Ok(from), Ok(series_id)) = (Uuid::parse_str(&id), Uuid::parse_str(&series)) else {
@@ -2686,23 +2737,48 @@ async fn plan_by_name_moves(
         };
         // A genre or studio is Ferrofin's when its id is its value's
         // `ItemValueId`; a music genre has no value row of its own.
-        let rows: Vec<(String, Option<String>, bool)> = match value_type {
-            Some(value_type) => sqlx::query_as(
-                r#"SELECT b."Id", b."Name",
-                          EXISTS (SELECT 1 FROM "ItemValues" v
-                                  WHERE v."ItemValueId" = b."Id" AND v."Type" = ?2)
-                   FROM "BaseItems" b WHERE b."Type" = ?1 ORDER BY b.rowid"#,
-            )
-            .bind(type_name)
-            .bind(value_type),
-            None => sqlx::query_as(
-                r#"SELECT "Id", "Name", 0 FROM "BaseItems" WHERE "Type" = ?1 ORDER BY rowid"#,
-            )
-            .bind(type_name),
-        }
-        .fetch_all(db.pool())
-        .await
-        .map_err(db_err)?;
+        let rows: Vec<(String, Option<String>, bool)> = {
+            let mut connection = db
+                .acquire()
+                .await
+                .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            // PostgreSQL has no rowid: order by the id (see
+            // `listed_playlist_entries`).
+            let order = match connection.dialect() {
+                ferrofin_db::backend::DbDialect::Sqlite => "rowid",
+                ferrofin_db::backend::DbDialect::Postgres => r#""Id""#,
+            };
+            let rows = match value_type {
+                Some(value_type) => {
+                    let mut sql = Sql::new(format!(
+                        r#"SELECT b."Id", b."Name",
+                                  EXISTS (SELECT 1 FROM "ItemValues" v
+                                          WHERE v."ItemValueId" = b."Id" AND v."Type" = ?2) AS "IsValueId"
+                           FROM "BaseItems" b WHERE b."Type" = ?1 ORDER BY b.{order}"#
+                    ));
+                    sql.bind(DbValue::Text(type_name.to_owned()))
+                        .bind(DbValue::Integer(i64::from(value_type)));
+                    connection.fetch_all(&sql).await
+                }
+                None => {
+                    let mut sql = Sql::new(format!(
+                        r#"SELECT "Id", "Name", 0 AS "IsValueId" FROM "BaseItems" WHERE "Type" = ?1 ORDER BY {order}"#
+                    ));
+                    sql.bind(DbValue::Text(type_name.to_owned()));
+                    connection.fetch_all(&sql).await
+                }
+            }
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+            rows.iter()
+                .map(|row| {
+                    (
+                        row.text("Id").unwrap_or_default().to_owned(),
+                        row.text("Name").map(str::to_owned),
+                        row.integer("IsValueId").is_some_and(|v| v != 0),
+                    )
+                })
+                .collect()
+        };
         let stored: HashSet<Uuid> = rows
             .iter()
             .filter_map(|(id, ..)| Uuid::parse_str(id).ok())
@@ -3456,15 +3532,24 @@ async fn give_box_set_its_folder(
     // members refreshes it at once in `FullRefresh`, which keeps the name.
     // TODO(gl-1717, open work item): queue that create-time refresh; the
     // stamp only keeps the scan's first refresh from renaming it.
-    sqlx::query(
-        r#"UPDATE "BaseItems" SET "DateLastRefreshed" = ?2
-           WHERE "Id" = ?1 AND "DateLastRefreshed" IS NULL"#,
-    )
-    .bind(guid_to_db(from))
-    .bind(ferrofin_db::store::datetime_to_db(chrono::Utc::now()))
-    .execute(db.writer())
-    .await
-    .map_err(db_err)?;
+    {
+        let mut connection = db
+            .acquire_writer()
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+        let mut sql = Sql::new(
+            r#"UPDATE "BaseItems" SET "DateLastRefreshed" = ?2
+               WHERE "Id" = ?1 AND "DateLastRefreshed" IS NULL"#,
+        );
+        sql.bind(DbValue::Text(guid_to_db(from)))
+            .bind(DbValue::Text(ferrofin_db::store::datetime_to_db(
+                chrono::Utc::now(),
+            )));
+        connection
+            .execute(&sql)
+            .await
+            .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    }
     let (path, to) =
         crate::collection_manager::new_box_set_folder_and_id(db, derivation, collections, name)
             .await?;
@@ -4738,7 +4823,10 @@ async fn needs_work(
     pairs: &[OwnedPair],
     kind: Option<BaseItemKind>,
 ) -> Result<bool, ServiceError> {
-    let mut conn = db.pool().acquire().await.map_err(db_err)?;
+    let mut conn = db
+        .acquire()
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
     for pair in pairs {
         if rekey_target(derivation, pair, kind).is_some()
             || place_differs(&mut conn, pair, kind.is_none()).await?
@@ -4751,12 +4839,17 @@ async fn needs_work(
 
 /// Whether the row `id` is stored.
 async fn stored(db: &Database, id: Uuid) -> Result<bool, ServiceError> {
-    let row: Option<String> = sqlx::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Id" = ?1"#)
-        .bind(guid_to_db(id))
-        .fetch_optional(db.pool())
+    let mut connection = db
+        .acquire()
         .await
-        .map_err(db_err)?;
-    Ok(row.is_some())
+        .map_err(|e| ServiceError::Backend(e.to_string()))?;
+    let mut sql = Sql::new(r#"SELECT "Id" FROM "BaseItems" WHERE "Id" = ?1"#);
+    sql.bind(DbValue::Text(guid_to_db(id)));
+    Ok(!connection
+        .fetch_all(&sql)
+        .await
+        .map_err(|e| ServiceError::Backend(e.to_string()))?
+        .is_empty())
 }
 
 /// Moves each pair's file to the id its owner's kind (`kind`, none: the
