@@ -860,67 +860,6 @@ impl FerrofinUserManager {
         Ok(rows.first().map(UserEntity::from_db_row))
     }
 
-    /// A user's access schedules, read on any executor.
-    async fn access_schedules_on(
-        conn: &mut dyn ferrofin_db::executor::DbExec,
-        user_id: &str,
-        uid: Uuid,
-    ) -> Result<Vec<AccessSchedule>, ServiceError> {
-        let mut sql = Sql::new(
-            r#"SELECT "Id", "DayOfWeek", "StartHour", "EndHour"
-               FROM "AccessSchedules" WHERE "UserId" = ?1"#,
-        );
-        sql.bind(DbValue::Text(user_id.to_owned()));
-        let rows = conn
-            .fetch_all(&sql)
-            .await
-            .map_err(|e| ServiceError::Backend(e.to_string()))?;
-        Ok(rows
-            .iter()
-            .map(|row| AccessSchedule {
-                id: row
-                    .integer("Id")
-                    .and_then(|v| i32::try_from(v).ok())
-                    .unwrap_or(i32::MAX),
-                user_id: uid,
-                day_of_week: crate::access_schedule_repository::day_from_i32(
-                    i32::try_from(row.integer("DayOfWeek").unwrap_or_default()).unwrap_or_default(),
-                ),
-                start_hour: real_column(row, "StartHour"),
-                end_hour: real_column(row, "EndHour"),
-            })
-            .collect())
-    }
-
-    /// Replaces a user's access-schedule rows on any executor.
-    async fn replace_access_schedules_on(
-        conn: &mut dyn ferrofin_db::executor::DbExec,
-        user_id: &str,
-        schedules: &[AccessSchedule],
-    ) -> Result<(), ServiceError> {
-        let mut delete = Sql::new(r#"DELETE FROM "AccessSchedules" WHERE "UserId" = ?1"#);
-        delete.bind(DbValue::Text(user_id.to_owned()));
-        conn.execute(&delete)
-            .await
-            .map_err(|e| ServiceError::Backend(e.to_string()))?;
-        for schedule in schedules {
-            let mut insert = Sql::new(
-                r#"INSERT INTO "AccessSchedules" ("DayOfWeek", "StartHour", "EndHour", "UserId")
-                   VALUES (?1, ?2, ?3, ?4)"#,
-            );
-            insert.bind(DbValue::Integer(i64::from(
-                crate::access_schedule_repository::day_to_i32(schedule.day_of_week),
-            )));
-            insert.bind(DbValue::Real(schedule.start_hour));
-            insert.bind(DbValue::Real(schedule.end_hour));
-            insert.bind(DbValue::Text(user_id.to_owned()));
-            conn.execute(&insert)
-                .await
-                .map_err(|e| ServiceError::Backend(e.to_string()))?;
-        }
-        Ok(())
-    }
-
     /// Moves a user's profile image from `{dir}/{old_name}/` to `{dir}/{new_name}/`
     /// and rebases its `ImageInfos` row on `conn` (the rename's transaction). An
     /// image stored anywhere else (an adopted path, the earlier
@@ -1135,7 +1074,9 @@ impl FerrofinUserManager {
             set_permission_tx(&mut tx, &id, kind, value).await?;
         }
 
-        Self::replace_access_schedules_on(&mut tx, &id, &policy.access_schedules).await?;
+        crate::access_schedule_repository::replace_tx(&mut tx, &id, &policy.access_schedules)
+            .await
+            .map_err(schedule_backend_error)?;
 
         // `policy.BlockUnratedItems ?? Array.Empty<UnratedItem>()` and the six
         // list preferences; each stored as the delimited value list C# writes.
@@ -1979,7 +1920,9 @@ impl UserManager for FerrofinUserManager {
                 .await
                 .map_err(|e| ServiceError::Backend(e.to_string()))?;
             let maps = load_permission_and_preference_maps(&mut connection, id).await?;
-            let schedules = Self::access_schedules_on(&mut connection, id, user_uuid).await?;
+            let schedules = crate::access_schedule_repository::list(&mut connection, id, user_uuid)
+                .await
+                .map_err(schedule_backend_error)?;
             (maps.0, maps.1, schedules)
         };
 
@@ -2466,13 +2409,17 @@ fn build_user_policy(
     }
 }
 
-/// A real-valued column of a neutral row, whether stored as real or integer.
-#[allow(clippy::cast_precision_loss)]
-fn real_column(row: &ferrofin_db::executor::DbRow, name: &str) -> f64 {
-    match row.get(name) {
-        Some(DbValue::Real(v)) => *v,
-        Some(DbValue::Integer(v)) => *v as f64,
-        _ => 0.0,
+/// Maps an access-schedule repository failure back to the
+/// [`ServiceError::Backend`] the deleted `access_schedules_on` /
+/// `replace_access_schedules_on` locals produced from the neutral executor's
+/// error string, so this manager's user-visible error variant is unchanged
+/// even though the repository itself reports [`ServiceError::Db`].
+fn schedule_backend_error(error: ServiceError) -> ServiceError {
+    match error {
+        ServiceError::Db(ferrofin_db::DbError::Sqlx(error)) => {
+            ServiceError::Backend(error.to_string())
+        }
+        other => other,
     }
 }
 
