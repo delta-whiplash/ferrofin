@@ -12853,19 +12853,19 @@ mod postgres_repairs_tests {
     async fn cleanup_orphaned_extras_on_both_backends() {
         both(|db| async move {
             let extra = Uuid::from_u128(0x1401);
-            // The placeholder row Jellyfin's seed inserts (0001) — the
-            // translated PostgreSQL schema starts empty, so seed it here.
+            // The placeholder row Jellyfin's seed inserts (0001) arrived
+            // with the harness schema; this extra's OwnerId references it.
             let placeholder = Uuid::parse_str(PLACEHOLDER_ID).expect("placeholder");
-            if count_of(
-                &db,
-                r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#,
-                placeholder,
-            )
-            .await
-                == 0
-            {
-                seed_item_on(&db, placeholder, BaseItemKind::Folder, Seed::default()).await;
-            }
+            assert_eq!(
+                count_of(
+                    &db,
+                    r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#,
+                    placeholder,
+                )
+                .await,
+                1,
+                "the harness schema starts seeded"
+            );
             seed_item_on(
                 &db,
                 extra,
@@ -13878,20 +13878,19 @@ mod postgres_repairs_tests {
             )
             .expect("shortcut");
             db.record_adoption("10.11.11").await.expect("record");
-            // The placeholder row Jellyfin's seed inserts (0001), which the
-            // translated PostgreSQL schema starts without: detached user
-            // data is kept under it.
+            // The placeholder row Jellyfin's seed inserts (0001) arrived
+            // with the harness schema: detached user data is kept under it.
             let placeholder = Uuid::parse_str(PLACEHOLDER_ID).expect("placeholder");
-            if count_of(
-                &db,
-                r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#,
-                placeholder,
-            )
-            .await
-                == 0
-            {
-                seed_item_on(&db, placeholder, BaseItemKind::Folder, Seed::default()).await;
-            }
+            assert_eq!(
+                count_of(
+                    &db,
+                    r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#,
+                    placeholder,
+                )
+                .await,
+                1,
+                "the harness schema starts seeded"
+            );
             let user = Uuid::from_u128(0x2c01);
             seed_user_on(&db, user, "u").await;
             let (gone, here) = (Uuid::from_u128(0x2c02), Uuid::from_u128(0x2c03));

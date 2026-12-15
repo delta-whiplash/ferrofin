@@ -61,6 +61,21 @@ impl PostgresTest {
                 .await
                 .expect("apply schema");
         }
+        drop(connection);
+        // The translated DDL alone starts empty; a production baseline also
+        // carries the rows the chain seeds (the placeholder item,
+        // `FerrofinMeta`'s values). Copy them from the migrated SQLite side
+        // so this schema starts in the same seeded state.
+        {
+            let pool = db.postgres_pool().expect("postgres pool");
+            let mut pg_connection = pool.acquire().await.expect("acquire postgres");
+            ferrofin_db::transfer::copy_seeded_tables_to_postgres(
+                sqlite.pool(),
+                &mut pg_connection,
+            )
+            .await
+            .expect("copy seed rows");
+        }
         Some(Self { db, schema, url })
     }
 
@@ -135,6 +150,71 @@ async fn postgres_round_trips_a_transaction() {
     assert_eq!(test.db.dialect(), DbDialect::Postgres);
     exercise(&test.db).await;
     test.cleanup().await;
+}
+
+/// The rows the chain seeds must be there before any test body runs: the
+/// harness copies them from its migrated SQLite side, as a production
+/// baseline does, instead of starting from the translated DDL alone.
+#[tokio::test]
+async fn postgres_harness_schema_starts_seeded_like_sqlite() {
+    async fn seeded_rows(db: &Database) -> (Vec<String>, Vec<String>) {
+        let mut connection = db.acquire().await.expect("acquire");
+        let meta = connection
+            .fetch_all(&Sql::new(
+                r#"SELECT "Key" AS "K", "Value" AS "V" FROM "FerrofinMeta" ORDER BY "Key""#,
+            ))
+            .await
+            .expect("read meta");
+        let meta: Vec<String> = meta
+            .iter()
+            .map(|row| {
+                format!(
+                    "{}={}",
+                    row.text("K").unwrap_or_default(),
+                    row.text("V").unwrap_or_default()
+                )
+            })
+            .collect();
+        let placeholders = connection
+            .fetch_all(&Sql::new(
+                r#"SELECT "Id" AS "I", "Type" AS "T" FROM "BaseItems"
+                   WHERE "Type" = 'PLACEHOLDER' ORDER BY "Id""#,
+            ))
+            .await
+            .expect("read placeholder");
+        let placeholders: Vec<String> = placeholders
+            .iter()
+            .map(|row| {
+                format!(
+                    "{}:{}",
+                    row.text("I").unwrap_or_default(),
+                    row.text("T").unwrap_or_default()
+                )
+            })
+            .collect();
+        (meta, placeholders)
+    }
+
+    let sqlite = Database::connect_in_memory().await.expect("sqlite");
+    sqlite.run_migrations().await.expect("migrate");
+    let expected = seeded_rows(&sqlite).await;
+    assert_eq!(
+        expected.1.len(),
+        1,
+        "non-vacuity: SQLite seeds one placeholder"
+    );
+    assert!(
+        !expected.0.is_empty(),
+        "non-vacuity: SQLite seeds FerrofinMeta"
+    );
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let actual = seeded_rows(&test.db).await;
+    test.cleanup().await;
+    assert_eq!(expected, actual, "the harness schema is seeded like SQLite");
 }
 
 /// Seeds two people, maps one of them to an item, and deletes both through the
