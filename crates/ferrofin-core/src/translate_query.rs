@@ -1706,7 +1706,9 @@ fn push_versions_in_bucket<S: QuerySink>(
 ///
 /// The HD arm's "not itself 4K" is a `CASE … THEN 0 ELSE 1`, the form EF
 /// lowers it to: an unprobed row (NULL dimensions) reads as not 4K rather
-/// than as an unknown that drops the row.
+/// than as an unknown that drops the row. The use site compares it to 1:
+/// PostgreSQL rejects the bare integer `CASE` where `AND` wants a boolean,
+/// and SQLite reads both forms alike.
 fn push_resolution_buckets<S: QuerySink>(
     sink: &mut S,
     buckets: ResolutionBuckets,
@@ -1731,7 +1733,9 @@ fn push_resolution_buckets<S: QuerySink>(
     if buckets.high_def {
         sink.push(format!(r#"{separator}(({row}."Width" >= {HD_WIDTH} OR"#));
         push_versions_in_bucket(sink, id, false, High);
-        sink.push(format!(") AND CASE WHEN {row_is_4k} THEN 0 ELSE 1 END AND"));
+        sink.push(format!(
+            ") AND CASE WHEN {row_is_4k} THEN 0 ELSE 1 END = 1 AND"
+        ));
         push_versions_in_bucket(sink, id, true, Ultra);
         sink.push(")");
         separator = " OR ";
@@ -1762,7 +1766,10 @@ fn append_resolution_predicate<S: QuerySink>(sink: &mut S, filter: &InternalItem
         ultra_hd: filter.is_4k == Some(true),
     };
     if !(buckets.standard_def || buckets.high_def || buckets.ultra_hd) {
-        sink.push(" AND 0");
+        // `0 = 1`, not bare `0`: PostgreSQL rejects an integer where `AND`
+        // wants a boolean, SQLite reads both alike (as at the other
+        // no-bucket site, `append_linked_descendant_predicate`).
+        sink.push(" AND 0 = 1");
         return;
     }
     sink.push(r#" AND ((+bi."IsFolder" = 0 AND "#);
