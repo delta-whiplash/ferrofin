@@ -16,7 +16,7 @@ use ferrofin_db::dialect::{Sql, now_ms};
 use ferrofin_traits::session::SessionManager;
 use uuid::Uuid;
 
-use super::manager;
+use super::{manager, test_db};
 use crate::postgres_backend_tests::PostgresTest;
 
 /// The environment variable that turns this test binary into a pod.
@@ -251,6 +251,137 @@ async fn ha_01_sessions_survive_a_pod_process_restart() {
     assert_eq!(session_row_count(db).await, 0, "the sweep removed the row");
 
     test.cleanup().await;
+}
+
+/// What one run of [`exercise_access_token`] observed.
+#[derive(Debug, PartialEq, Eq)]
+struct TokenObservations {
+    devices_at_start: i64,
+    bogus_logout_ok: bool,
+    devices_after_bogus_logout: i64,
+    logout_ok: bool,
+    devices_after_logout: i64,
+    second_logout_ok: bool,
+    devices_after_second_logout: i64,
+}
+
+/// Seeds one `Users` row through the neutral executor, so the same fixture
+/// runs on SQLite and PostgreSQL (mirrors `seed_named_user`'s insert).
+async fn seed_user_neutral(db: &Database, id: Uuid, username: &str) {
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_db::transfer::Value;
+
+    let mut connection = db.acquire_writer().await.expect("writer");
+    let mut insert = Sql::new(
+        r#"INSERT INTO "Users"
+           ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
+            "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
+            "EnableNextEpisodeAutoPlay", "EnableUserPreferenceAccess",
+            "HidePlayedInLatest", "InternalId", "InvalidLoginAttemptCount",
+            "MaxActiveSessions", "MustUpdatePassword",
+            "PasswordResetProviderId", "PlayDefaultAudioTrack",
+            "RememberAudioSelections", "RememberSubtitleSelections",
+            "RowVersion", "SubtitleMode", "SyncPlayAccess", "Username", "NormalizedUsername")
+           VALUES (?1, '', 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, '', 1, 1, 1, 0, 0, 0, ?2, ?3)"#,
+    );
+    insert.bind(Value::Text(guid_to_db(id)));
+    insert.bind(Value::Text(username.to_owned()));
+    insert.bind(Value::Text(
+        ferrofin_util::string_extensions::upper_invariant(username),
+    ));
+    connection.execute(&insert).await.expect("seed user");
+}
+
+/// How many `Devices` rows there are, read through the neutral executor.
+async fn device_count(db: &Database) -> i64 {
+    let mut connection = db.acquire().await.expect("acquire");
+    let rows = connection
+        .fetch_all(&Sql::new(r#"SELECT COUNT(*) AS "Total" FROM "Devices""#))
+        .await
+        .expect("count devices");
+    rows.first()
+        .and_then(|row| row.integer("Total"))
+        .unwrap_or(-1)
+}
+
+/// Logs a fixed device out by token through the session manager: a bogus
+/// token leaves the row, the real token deletes it, and a second logout is
+/// a no-op — returning everything observed. This is the
+/// `device_by_access_token` port's both-backends exercise: the token,
+/// username and device fields are fixed, so only the backend varies. The
+/// exercise goes through `logout` rather than
+/// `get_session_by_authentication_token` because the latter's session
+/// upsert stamps user activity through `user_activity_repository.rs`, a
+/// separate unported site outside this port's scope.
+async fn exercise_access_token(db: &Database) -> TokenObservations {
+    use ferrofin_db::entities::security::DeviceEntity;
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_traits::devices::DeviceManager as _;
+
+    let user_id = Uuid::from_u128(0x5E55_0001);
+    seed_user_neutral(db, user_id, "tokenuser").await;
+    let stamp = chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
+        .expect("stamp")
+        .with_timezone(&chrono::Utc);
+    crate::device_manager::FerrofinDeviceManager::new(db.clone())
+        .create_device(&DeviceEntity {
+            id: 0,
+            access_token: "tok-session-1".to_owned(),
+            app_name: "Web".to_owned(),
+            app_version: "1.0".to_owned(),
+            date_created: stamp,
+            date_last_activity: stamp,
+            date_modified: stamp,
+            device_id: "dev-token".to_owned(),
+            device_name: "Chrome".to_owned(),
+            is_active: true,
+            user_id: guid_to_db(user_id),
+        })
+        .await
+        .expect("create device");
+
+    let mgr = manager(db);
+    let devices_at_start = device_count(db).await;
+    let bogus_logout_ok = mgr.logout("tok-bogus").await.is_ok();
+    let devices_after_bogus_logout = device_count(db).await;
+    let logout_ok = mgr.logout("tok-session-1").await.is_ok();
+    let devices_after_logout = device_count(db).await;
+    let second_logout_ok = mgr.logout("tok-session-1").await.is_ok();
+    let devices_after_second_logout = device_count(db).await;
+
+    TokenObservations {
+        devices_at_start,
+        bogus_logout_ok,
+        devices_after_bogus_logout,
+        logout_ok,
+        devices_after_logout,
+        second_logout_ok,
+        devices_after_second_logout,
+    }
+}
+
+/// `device_by_access_token` (the last direct-SQL site in
+/// `session_manager.rs`) finds the device bearing a token, misses a bogus
+/// one, and so logs out identically on SQLite and PostgreSQL.
+#[tokio::test]
+async fn device_by_access_token_agrees_on_both_backends() {
+    let sqlite = test_db().await;
+    let expected = exercise_access_token(&sqlite).await;
+    assert_eq!(expected.devices_at_start, 1);
+    assert!(expected.bogus_logout_ok);
+    assert_eq!(expected.devices_after_bogus_logout, 1);
+    assert!(expected.logout_ok);
+    assert_eq!(expected.devices_after_logout, 0);
+    assert!(expected.second_logout_ok);
+    assert_eq!(expected.devices_after_second_logout, 0);
+
+    let Some(test) = PostgresTest::new().await else {
+        eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+        return;
+    };
+    let actual = exercise_access_token(&test.db).await;
+    test.cleanup().await;
+    assert_eq!(expected, actual, "the token round trip agrees");
 }
 
 /// How many session rows there are.
