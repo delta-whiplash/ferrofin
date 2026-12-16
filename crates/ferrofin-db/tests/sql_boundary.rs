@@ -52,7 +52,7 @@ const CEILINGS: &[(&str, usize)] = &[
     ("crates/ferrofin-core/src/playback_metrics.rs", 0),
     ("crates/ferrofin-core/src/scheduled_tasks/library.rs", 9),
     ("crates/ferrofin-core/src/scheduled_tasks/maintenance.rs", 4),
-    ("crates/ferrofin-core/src/session_manager.rs", 1),
+    ("crates/ferrofin-core/src/session_manager.rs", 0),
     ("crates/ferrofin-core/src/session_manager/tests.rs", 5),
     ("crates/ferrofin-core/src/subtitle_manager.rs", 1),
     ("crates/ferrofin-core/src/test_support.rs", 8),

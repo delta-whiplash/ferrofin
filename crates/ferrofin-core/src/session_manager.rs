@@ -70,12 +70,14 @@ use uuid::Uuid;
 
 use ferrofin_db::Database;
 use ferrofin_db::cluster_sessions;
+use ferrofin_db::dialect::Sql;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::security::DeviceEntity;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::PermissionKind;
 use ferrofin_db::executor::{DbExec, ExecError};
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::transfer::Value as DbValue;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::{BaseItemDto, MediaSourceInfo, SessionInfoDto, SortOrder};
 use ferrofin_model::live_tv::ItemSortBy;
@@ -3699,13 +3701,17 @@ impl FerrofinSessionManager {
         &self,
         token: &str,
     ) -> Result<Option<DeviceEntity>, ServiceError> {
-        sqlx::query_as::<_, DeviceEntity>(
-            r#"SELECT * FROM "Devices" WHERE "AccessToken" = ?1 ORDER BY "Id" LIMIT 1"#,
-        )
-        .bind(token)
-        .fetch_optional(self.db.pool())
-        .await
-        .map_err(db_err)
+        let mut connection = self.db.acquire().await.map_err(|e| db_err(e.into()))?;
+        let mut sql =
+            Sql::new(r#"SELECT * FROM "Devices" WHERE "AccessToken" = ?1 ORDER BY "Id" LIMIT 1"#);
+        sql.bind(DbValue::Text(token.to_owned()));
+        connection
+            .fetch_all(&sql)
+            .await
+            .map_err(|e| db_err(e.into()))?
+            .first()
+            .map(crate::device_repository::device_row)
+            .transpose()
     }
 }
 
