@@ -1372,4 +1372,640 @@ mod tests {
             PathBuf::from("/config/metadata/views/livetv")
         );
     }
+
+    /// What one run of [`exercise_user_views`] observed.
+    #[derive(Debug, PartialEq, Eq)]
+    struct UserViewObservations {
+        dropped: u64,
+        second_run: u64,
+        canonical_name: Option<String>,
+        canonical_path: Option<String>,
+        canonical_created: Option<DateTime<Utc>>,
+        stale_named_exists: bool,
+        stale_windows_exists: bool,
+        per_user_exists: bool,
+        playlist_parent: Option<String>,
+        playlist_top_parent: Option<String>,
+        playlist_owner: Option<String>,
+        ancestors: Vec<(String, String)>,
+        display_ids: Vec<Vec<String>>,
+        ordered_views: String,
+        my_media_excludes: String,
+        user_data: Vec<(String, String)>,
+        linked_children: Vec<(String, String)>,
+        livetv_name: Option<String>,
+        livetv_path: Option<String>,
+        livetv_child_ids: Vec<String>,
+        livetv_stale: Vec<bool>,
+        meta: Option<String>,
+    }
+
+    /// Runs one statement through the neutral executor on `db`.
+    async fn neutral_exec(db: &Database, sql: &Sql) {
+        let mut connection = db.acquire_writer().await.expect("writer");
+        connection.execute(sql).await.expect("execute");
+    }
+
+    /// Binds one statement's values in order and runs it.
+    async fn neutral_run(db: &Database, mut sql: Sql, binds: Vec<DbValue>) {
+        for bind in binds {
+            sql.bind(bind);
+        }
+        neutral_exec(db, &sql).await;
+    }
+
+    fn text(value: &str) -> DbValue {
+        DbValue::Text(value.to_owned())
+    }
+
+    /// Seeds a user through the neutral executor, so the same fixture runs
+    /// on SQLite and PostgreSQL.
+    async fn seed_user_neutral(db: &Database, id: Uuid, username: &str) {
+        neutral_run(
+            db,
+            Sql::new(
+                r#"INSERT INTO "Users"
+                   ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
+                    "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
+                    "EnableNextEpisodeAutoPlay", "EnableUserPreferenceAccess",
+                    "HidePlayedInLatest", "InternalId", "InvalidLoginAttemptCount",
+                    "MaxActiveSessions", "MustUpdatePassword",
+                    "PasswordResetProviderId", "PlayDefaultAudioTrack",
+                    "RememberAudioSelections", "RememberSubtitleSelections",
+                    "RowVersion", "SubtitleMode", "SyncPlayAccess", "Username", "NormalizedUsername")
+                   VALUES (?, '', 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, '', 1, 1, 1, 0, 0, 0, ?, ?)"#,
+            ),
+            vec![
+                text(&guid_to_db(id)),
+                text(username),
+                text(&ferrofin_util::string_extensions::upper_invariant(username)),
+            ],
+        )
+        .await;
+    }
+
+    /// Seeds one `UserView` row through the neutral executor.
+    async fn seed_view_neutral(db: &Database, row: &ViewRow<'_>) {
+        neutral_run(
+            db,
+            Sql::new(
+                r#"INSERT INTO "BaseItems"
+                   ("Id", "Type", "Name", "SortName", "ForcedSortName", "Path", "DateCreated",
+                    "DateModified", "Data", "TopParentId", "IsFolder", "IsInMixedFolder",
+                    "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem")
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 0, 0, 0, 0, 0)"#,
+            ),
+            vec![
+                text(&guid_to_db(row.id)),
+                text(stored_type_name(BaseItemKind::UserView).unwrap()),
+                text(row.name),
+                text(&row.name.to_lowercase()),
+                text(row.name),
+                text(row.path),
+                text(&datetime_to_db(row.created)),
+                text(&datetime_to_db(row.created)),
+                text(&format!(r#"{{"ViewType":"{}"}}"#, row.view_type)),
+                text(&guid_to_db(row.id)),
+            ],
+        )
+        .await;
+    }
+
+    /// Seeds one child item (and its ancestor row) under `parent`.
+    async fn seed_child_neutral(
+        db: &Database,
+        id: Uuid,
+        kind: BaseItemKind,
+        parent: Uuid,
+        owner: Option<Uuid>,
+    ) {
+        let mut insert = Sql::new(
+            r#"INSERT INTO "BaseItems"
+               ("Id", "Type", "Name", "ParentId", "TopParentId", "OwnerId", "IsFolder",
+                "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem")
+               VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0)"#,
+        );
+        insert.bind(text(&guid_to_db(id)));
+        insert.bind(text(stored_type_name(kind).unwrap()));
+        insert.bind(text(&format!("child {id}")));
+        insert.bind(text(&guid_to_db(parent)));
+        insert.bind(text(&guid_to_db(parent)));
+        match owner {
+            Some(owner) => {
+                insert.bind(text(&guid_to_db(owner)));
+            }
+            None => {
+                insert.bind_typed(DbValue::Null, "text");
+            }
+        }
+        neutral_exec(db, &insert).await;
+        neutral_run(
+            db,
+            Sql::new(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?, ?)"#),
+            vec![text(&guid_to_db(id)), text(&guid_to_db(parent))],
+        )
+        .await;
+    }
+
+    /// Seeds the three per-user display-setting rows for one view.
+    async fn seed_display_neutral(db: &Database, user: Uuid, view: Uuid, client: &str) {
+        neutral_run(
+            db,
+            Sql::new(
+                r#"INSERT INTO "DisplayPreferences" ("ChromecastVersion", "Client",
+                    "EnableNextVideoInfoOverlay", "ItemId", "ScrollDirection", "ShowBackdrop",
+                    "ShowSidebar", "SkipBackwardLength", "SkipForwardLength", "UserId")
+                   VALUES (0, ?, 1, ?, 0, 0, 1, 10000, 30000, ?)"#,
+            ),
+            vec![
+                text(client),
+                text(&guid_to_db(view)),
+                text(&guid_to_db(user)),
+            ],
+        )
+        .await;
+        neutral_run(
+            db,
+            Sql::new(
+                r#"INSERT INTO "ItemDisplayPreferences" ("Client", "ItemId", "RememberIndexing",
+                    "RememberSorting", "SortBy", "SortOrder", "UserId", "ViewType")
+                   VALUES (?, ?, 0, 1, 'SortName', 0, ?, 4)"#,
+            ),
+            vec![
+                text(client),
+                text(&guid_to_db(view)),
+                text(&guid_to_db(user)),
+            ],
+        )
+        .await;
+        neutral_run(
+            db,
+            Sql::new(
+                r#"INSERT INTO "CustomItemDisplayPreferences" ("Client", "ItemId", "Key",
+                    "UserId", "Value") VALUES (?, ?, 'landing', ?, 'guide')"#,
+            ),
+            vec![
+                text(client),
+                text(&guid_to_db(view)),
+                text(&guid_to_db(user)),
+            ],
+        )
+        .await;
+    }
+
+    /// Seeds one `Preferences` row.
+    async fn seed_preference_neutral(db: &Database, user: Uuid, kind: PreferenceKind, value: &str) {
+        neutral_run(
+            db,
+            Sql::new(
+                r#"INSERT INTO "Preferences" ("Kind", "RowVersion", "UserId", "Value")
+                   VALUES (?, 1, ?, ?)"#,
+            ),
+            vec![
+                DbValue::Integer(i64::from(i32::from(kind))),
+                text(&guid_to_db(user)),
+                text(value),
+            ],
+        )
+        .await;
+    }
+
+    /// Reads one `BaseItems` row back through the neutral executor.
+    async fn fetch_item_neutral(db: &Database, id: Uuid) -> Option<BaseItemEntity> {
+        let mut connection = db.acquire().await.expect("acquire");
+        let mut select = Sql::new(r#"SELECT * FROM "BaseItems" WHERE "Id" = ?"#);
+        select.bind(text(&guid_to_db(id)));
+        let rows = connection.fetch_all(&select).await.expect("fetch item");
+        rows.first().map(BaseItemEntity::from_db_row)
+    }
+
+    /// Reads every row of `sql` through the neutral executor.
+    async fn neutral_query(db: &Database, sql: &Sql) -> Vec<ferrofin_db::executor::DbRow> {
+        let mut connection = db.acquire().await.expect("acquire");
+        connection.fetch_all(sql).await.expect("query")
+    }
+
+    /// Consolidates two view groups on whichever backend `db` is, returning
+    /// everything observed (order-normalized where the SQL carries no
+    /// `ORDER BY`).
+    #[allow(clippy::too_many_lines)] // one linear scenario over the routine
+    async fn exercise_user_views(db: &Database) -> UserViewObservations {
+        let user = Uuid::from_u128(0x71);
+        seed_user_neutral(db, user, "viewer").await;
+
+        // Playlists group: the canonical view already exists beside two
+        // stale ones, so nothing is promoted and the stale rows fold in.
+        let canonical = named_view_id(&mode(), &metadata_path(), "playlists").expect("id");
+        seed_view_neutral(
+            db,
+            &ViewRow {
+                id: canonical,
+                name: "Playlists",
+                path: "/config/metadata/views/playlists",
+                view_type: "playlists",
+                created: at(2026, 9, 1),
+            },
+        )
+        .await;
+        let stale_named = legacy_named_view_id("/config/metadata/views/Playlists", "Playlists");
+        seed_view_neutral(
+            db,
+            &ViewRow {
+                id: stale_named,
+                name: "Playlists",
+                path: "/config/metadata/views/Playlists",
+                view_type: "playlists",
+                created: at(2025, 1, 1),
+            },
+        )
+        .await;
+        let stale_windows = Uuid::from_u128(0xB2);
+        seed_view_neutral(
+            db,
+            &ViewRow {
+                id: stale_windows,
+                name: "Wiedergabelisten",
+                path: r"C:\ProgramData\Jellyfin\metadata\views\playlists\",
+                view_type: "playlists",
+                created: at(2025, 6, 1),
+            },
+        )
+        .await;
+        let per_user = Uuid::from_u128(0xB3);
+        seed_view_neutral(
+            db,
+            &ViewRow {
+                id: per_user,
+                name: "Playlists",
+                path: "/config/metadata/views/000000000000000000000000000000b3",
+                view_type: "playlists",
+                created: at(2025, 6, 1),
+            },
+        )
+        .await;
+        let playlist = Uuid::from_u128(0xC1);
+        seed_child_neutral(
+            db,
+            playlist,
+            BaseItemKind::Playlist,
+            stale_named,
+            Some(stale_named),
+        )
+        .await;
+        seed_display_neutral(db, user, canonical, "web").await;
+        seed_display_neutral(db, user, stale_named, "tv").await;
+        seed_display_neutral(db, user, stale_windows, "mobile").await;
+        // UserData recorded under the stale view moves to the canonical id.
+        {
+            let mut insert = Sql::new(
+                r#"INSERT INTO "UserData"
+                   ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "LastPlayedDate",
+                    "PlayCount", "PlaybackPositionTicks", "Played")
+                   VALUES (?, ?, ?, 0, ?, 0, 0, 1)"#,
+            );
+            insert.bind(text(&guid_to_db(stale_named)));
+            insert.bind(text(&guid_to_db(user)));
+            insert.bind(text(&stale_named.to_string()));
+            insert.bind_typed(DbValue::Null, "text");
+            neutral_exec(db, &insert).await;
+        }
+        // A linked-child edge naming the stale view is dropped.
+        neutral_run(
+            db,
+            Sql::new(
+                r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
+                   VALUES (?, 0, ?, 1)"#,
+            ),
+            vec![
+                text(&guid_to_db(stale_windows)),
+                text(&guid_to_db(playlist)),
+            ],
+        )
+        .await;
+        seed_preference_neutral(
+            db,
+            user,
+            PreferenceKind::OrderedViews,
+            &format!(
+                "{},{},{},{}",
+                canonical.as_hyphenated(),
+                stale_named.as_hyphenated(),
+                stale_windows.as_simple(),
+                per_user.as_hyphenated()
+            ),
+        )
+        .await;
+        seed_preference_neutral(db, user, PreferenceKind::MyMediaExcludes, "").await;
+
+        // Live TV group: no canonical view yet, so the stale view with the
+        // most direct children is promoted onto the canonical id (children
+        // beat age in `pick_source`).
+        let livetv_path = "/config/metadata/views/livetv";
+        let older_empty = legacy_named_view_id(livetv_path, "Live TV");
+        let newer_full = legacy_named_view_id(livetv_path, "TV en direct");
+        seed_view_neutral(
+            db,
+            &ViewRow {
+                id: older_empty,
+                name: "Live TV",
+                path: livetv_path,
+                view_type: "livetv",
+                created: at(2023, 1, 1),
+            },
+        )
+        .await;
+        seed_view_neutral(
+            db,
+            &ViewRow {
+                id: newer_full,
+                name: "TV en direct",
+                path: livetv_path,
+                view_type: "livetv",
+                created: at(2025, 1, 1),
+            },
+        )
+        .await;
+        let channel_a = Uuid::from_u128(0xE1);
+        let channel_b = Uuid::from_u128(0xE2);
+        seed_child_neutral(db, channel_a, BaseItemKind::LiveTvChannel, newer_full, None).await;
+        seed_child_neutral(db, channel_b, BaseItemKind::LiveTvChannel, newer_full, None).await;
+
+        let dropped = consolidate_localized_user_views(db, &mode(), &metadata_path())
+            .await
+            .expect("consolidate");
+        let second_run = consolidate_localized_user_views(db, &mode(), &metadata_path())
+            .await
+            .expect("second run is a no-op");
+
+        let canonical_row = fetch_item_neutral(db, canonical).await;
+        let playlist_row = fetch_item_neutral(db, playlist).await;
+        let livetv_canonical =
+            named_view_id(&mode(), &metadata_path(), "livetv").expect("livetv id");
+        let livetv_row = fetch_item_neutral(db, livetv_canonical).await;
+
+        let ancestor_rows = neutral_query(
+            db,
+            &Sql::new(
+                r#"SELECT "ItemId", "ParentItemId" FROM "AncestorIds" ORDER BY "ItemId", "ParentItemId""#,
+            ),
+        )
+        .await;
+        let ancestors: Vec<(String, String)> = ancestor_rows
+            .iter()
+            .filter_map(|row| {
+                row.text("ItemId")
+                    .zip(row.text("ParentItemId"))
+                    .map(|(item, parent)| (item.to_owned(), parent.to_owned()))
+            })
+            .collect();
+
+        let mut display_ids = Vec::new();
+        for table in DISPLAY_SETTING_TABLES {
+            let rows = neutral_query(
+                db,
+                &Sql::new(format!(
+                    r#"SELECT "ItemId" FROM "{table}" ORDER BY "ItemId""#
+                )),
+            )
+            .await;
+            display_ids.push(
+                rows.iter()
+                    .filter_map(|row| row.text("ItemId"))
+                    .map(str::to_owned)
+                    .collect(),
+            );
+        }
+
+        let preference_value = |rows: &[ferrofin_db::executor::DbRow]| {
+            rows.first()
+                .and_then(|row| row.text("Value"))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let mut ordered_sql =
+            Sql::new(r#"SELECT "Value" FROM "Preferences" WHERE "UserId" = ?1 AND "Kind" = ?2"#);
+        ordered_sql.bind(text(&guid_to_db(user)));
+        ordered_sql.bind(DbValue::Integer(i64::from(i32::from(
+            PreferenceKind::OrderedViews,
+        ))));
+        let ordered_views = preference_value(&neutral_query(db, &ordered_sql).await);
+        let mut excludes_sql =
+            Sql::new(r#"SELECT "Value" FROM "Preferences" WHERE "UserId" = ?1 AND "Kind" = ?2"#);
+        excludes_sql.bind(text(&guid_to_db(user)));
+        excludes_sql.bind(DbValue::Integer(i64::from(i32::from(
+            PreferenceKind::MyMediaExcludes,
+        ))));
+        let my_media_excludes = preference_value(&neutral_query(db, &excludes_sql).await);
+
+        let mut user_data_sql =
+            Sql::new(r#"SELECT "ItemId", "CustomDataKey" FROM "UserData" WHERE "UserId" = ?1"#);
+        user_data_sql.bind(text(&guid_to_db(user)));
+        let user_data_rows = neutral_query(db, &user_data_sql).await;
+        let user_data: Vec<(String, String)> = user_data_rows
+            .iter()
+            .filter_map(|row| {
+                row.text("ItemId")
+                    .zip(row.text("CustomDataKey"))
+                    .map(|(item, key)| (item.to_owned(), key.to_owned()))
+            })
+            .collect();
+
+        let linked_rows = neutral_query(
+            db,
+            &Sql::new(
+                r#"SELECT "ParentId", "ChildId" FROM "LinkedChildren" ORDER BY "ParentId", "ChildId""#,
+            ),
+        )
+        .await;
+        let linked_children: Vec<(String, String)> = linked_rows
+            .iter()
+            .filter_map(|row| {
+                row.text("ParentId")
+                    .zip(row.text("ChildId"))
+                    .map(|(parent, child)| (parent.to_owned(), child.to_owned()))
+            })
+            .collect();
+
+        let mut livetv_children_sql =
+            Sql::new(r#"SELECT "Id" FROM "BaseItems" WHERE "ParentId" = ?1 ORDER BY "Id""#);
+        livetv_children_sql.bind(text(&guid_to_db(livetv_canonical)));
+        let livetv_child_rows = neutral_query(db, &livetv_children_sql).await;
+        let livetv_child_ids: Vec<String> = livetv_child_rows
+            .iter()
+            .filter_map(|row| row.text("Id"))
+            .map(str::to_owned)
+            .collect();
+
+        UserViewObservations {
+            dropped,
+            second_run,
+            canonical_name: canonical_row.as_ref().and_then(|row| row.name.clone()),
+            canonical_path: canonical_row.as_ref().and_then(|row| row.path.clone()),
+            canonical_created: canonical_row.as_ref().and_then(|row| row.date_created),
+            stale_named_exists: fetch_item_neutral(db, stale_named).await.is_some(),
+            stale_windows_exists: fetch_item_neutral(db, stale_windows).await.is_some(),
+            per_user_exists: fetch_item_neutral(db, per_user).await.is_some(),
+            playlist_parent: playlist_row.as_ref().and_then(|row| row.parent_id.clone()),
+            playlist_top_parent: playlist_row
+                .as_ref()
+                .and_then(|row| row.top_parent_id.clone()),
+            playlist_owner: playlist_row.as_ref().and_then(|row| row.owner_id.clone()),
+            ancestors,
+            display_ids,
+            ordered_views,
+            my_media_excludes,
+            user_data,
+            linked_children,
+            livetv_name: livetv_row.as_ref().and_then(|row| row.name.clone()),
+            livetv_path: livetv_row.as_ref().and_then(|row| row.path.clone()),
+            livetv_child_ids,
+            livetv_stale: vec![
+                fetch_item_neutral(db, older_empty).await.is_some(),
+                fetch_item_neutral(db, newer_full).await.is_some(),
+            ],
+            meta: db
+                .meta_get(USER_VIEWS_CONSOLIDATED_META_KEY)
+                .await
+                .expect("meta"),
+        }
+    }
+
+    /// The localized-user-view consolidation runs identically on SQLite and
+    /// PostgreSQL.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one linear scenario over both backends
+    async fn user_view_repository_runs_on_both_backends() {
+        use ferrofin_db::Database;
+        use sqlx::Connection as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
+
+        let canonical =
+            named_view_id(&mode(), &metadata_path(), "playlists").expect("playlists id");
+        let livetv = named_view_id(&mode(), &metadata_path(), "livetv").expect("livetv id");
+        let per_user = Uuid::from_u128(0xB3);
+        let playlist = Uuid::from_u128(0xC1);
+        let channel_a = Uuid::from_u128(0xE1);
+        let channel_b = Uuid::from_u128(0xE2);
+
+        let sqlite = test_db().await;
+        let expected = exercise_user_views(&sqlite).await;
+        assert_eq!(
+            expected.dropped, 4,
+            "two playlists + two livetv stale views"
+        );
+        assert_eq!(expected.second_run, 0, "the marker makes a rerun a no-op");
+        assert_eq!(
+            expected.canonical_name.as_deref(),
+            Some("Playlists"),
+            "the pre-existing canonical view is not overwritten"
+        );
+        assert_eq!(expected.canonical_created, Some(at(2026, 9, 1)));
+        assert!(!expected.stale_named_exists && !expected.stale_windows_exists);
+        assert!(expected.per_user_exists, "not a candidate");
+        assert_eq!(
+            expected.playlist_parent.as_deref(),
+            Some(guid_to_db(canonical).as_str())
+        );
+        assert_eq!(
+            expected.playlist_top_parent.as_deref(),
+            Some(guid_to_db(canonical).as_str())
+        );
+        assert_eq!(
+            expected.playlist_owner.as_deref(),
+            Some(guid_to_db(canonical).as_str()),
+            "the stale owner is re-owned by the canonical view"
+        );
+        assert_eq!(
+            expected.ancestors,
+            vec![
+                (guid_to_db(playlist), guid_to_db(canonical)),
+                (guid_to_db(channel_a), guid_to_db(livetv)),
+                (guid_to_db(channel_b), guid_to_db(livetv)),
+            ]
+            .into_iter()
+            .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            expected.display_ids,
+            vec![vec![guid_to_db(canonical)]; 3],
+            "the canonical rows stay, the stale rows are dropped"
+        );
+        assert_eq!(
+            expected.ordered_views,
+            format!("{},{}", canonical.as_hyphenated(), per_user.as_hyphenated()),
+            "both stale ids fold into the canonical token already listed"
+        );
+        assert_eq!(expected.my_media_excludes, "");
+        assert_eq!(
+            expected.user_data,
+            vec![(guid_to_db(canonical), canonical.to_string())],
+            "user data moves onto the canonical id, key translated"
+        );
+        assert!(
+            expected.linked_children.is_empty(),
+            "linked-child edges naming a stale view are dropped"
+        );
+        assert_eq!(
+            expected.livetv_name.as_deref(),
+            Some("TV en direct"),
+            "the stale view with the most children is promoted, not the oldest"
+        );
+        assert_eq!(
+            expected.livetv_path.as_deref(),
+            Some("%MetadataPath%/views/livetv")
+        );
+        assert_eq!(
+            expected.livetv_child_ids,
+            vec![guid_to_db(channel_a), guid_to_db(channel_b)]
+        );
+        assert_eq!(expected.livetv_stale, vec![false, false]);
+        assert_eq!(expected.meta.as_deref(), Some("1"));
+
+        let Ok(url) = std::env::var("FERROFIN_TEST_DATABASE_URL") else {
+            eprintln!("FERROFIN_TEST_DATABASE_URL is unset; skipping the PostgreSQL leg");
+            return;
+        };
+        let schema = format!(
+            "userview_{}_{}",
+            std::process::id(),
+            NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut admin = sqlx::PgConnection::connect(&url)
+            .await
+            .expect("admin connection");
+        for statement in [
+            format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"),
+            format!("CREATE SCHEMA \"{schema}\""),
+        ] {
+            admin
+                .execute(&Sql::new(statement))
+                .await
+                .expect("admin statement");
+        }
+        let pg_db = Database::connect_postgres_in_schema(&url, &schema)
+            .await
+            .expect("postgres database");
+        let model_db = Database::connect_in_memory().await.expect("sqlite model");
+        model_db.run_migrations().await.expect("migrate model");
+        let model = ferrofin_db::pg_schema::read_sqlite(model_db.pool())
+            .await
+            .expect("read schema");
+        {
+            let mut connection = pg_db.acquire().await.expect("acquire");
+            for statement in ferrofin_db::pg_schema::translate(&model) {
+                connection
+                    .execute(&Sql::new(statement))
+                    .await
+                    .expect("apply schema");
+            }
+        }
+        let actual = exercise_user_views(&pg_db).await;
+        drop(pg_db);
+        admin
+            .execute(&Sql::new(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+            .await
+            .ok();
+        assert_eq!(expected, actual, "the user-view consolidation agrees");
+    }
 }
